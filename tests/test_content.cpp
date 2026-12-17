@@ -234,3 +234,81 @@ TEST_CASE("index handles more packages than the OS allows open at once")
     file_pool::close_all();
     std::filesystem::remove_all(dir);
 }
+
+#include "content/neighborhood.h"
+
+TEST_CASE("neighborhood info parses old and new versions")
+{
+    auto make = [](uint32_t version, const char* prefix, uint32_t id, uint32_t type, const char* sub) {
+        std::vector<uint8_t> d;
+        push32(d, version);
+        push32(d, static_cast<uint32_t>(std::strlen(prefix)));
+        d.insert(d.end(), prefix, prefix + std::strlen(prefix));
+        push32(d, id);
+        if (version >= 5) {
+            push32(d, type);
+            push32(d, static_cast<uint32_t>(std::strlen(sub)));
+            d.insert(d.end(), sub, sub + std::strlen(sub));
+        }
+        return d;
+    };
+    std::string err;
+    auto v3 = NeighborhoodInfo::parse(make(3, "N001", 7, 0, ""), err);
+    CHECK(v3 && v3->prefix == "N001" && v3->id == 7 && v3->type == NeighborhoodType::Main);
+    auto v6 = NeighborhoodInfo::parse(make(6, "N002", 9, 2, "C001"), err);
+    CHECK(v6 && v6->type == NeighborhoodType::Campus && v6->sub_prefix == "C001");
+    auto bad = make(6, "N002", 9, 2, "C001");
+    bad.resize(10);
+    CHECK(!NeighborhoodInfo::parse(bad, err));
+    // Length prefix larger than the data must not overrun.
+    std::vector<uint8_t> huge;
+    push32(huge, 1);
+    push32(huge, 0xFFFFFFF0);
+    CHECK(!NeighborhoodInfo::parse(huge, err));
+}
+
+#include "content/terrain.h"
+
+TEST_CASE("neighborhood terrain parses header and height grid")
+{
+    auto str = [](std::vector<uint8_t>& d, const char* s) {
+        push32(d, static_cast<uint32_t>(std::strlen(s)));
+        d.insert(d.end(), s, s + std::strlen(s));
+    };
+    auto f32 = [](std::vector<uint8_t>& d, float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        push32(d, u);
+    };
+    std::vector<uint8_t> d;
+    push32(d, type_ids::NeighborhoodTerrain);
+    push32(d, 4);
+    push32(d, 2); // width tiles
+    push32(d, 2); // height tiles
+    f32(d, 312.5f);
+    str(d, "Temperate");
+    push32(d, 0x12345678); // array id
+    push32(d, 1);          // array version
+    str(d, "heights");
+    push32(d, 3);
+    push32(d, 3);
+    for (int i = 0; i < 9; ++i) f32(d, 300.0f + i);
+
+    std::string err;
+    auto t = NeighborhoodTerrain::parse(d, err);
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK(t->terrain_type == "Temperate");
+    CHECK(t->sea_level == 312.5f);
+    CHECK(t->grid_w == 3 && t->grid_h == 3);
+    CHECK(t->height_at(0, 0) == 300.0f);
+    CHECK(t->height_at(2, 0) == 302.0f);
+    CHECK(t->height_at(0, 1) == 303.0f);
+    CHECK(t->height_at(2, 2) == 308.0f);
+
+    d.resize(d.size() - 8);
+    CHECK(!NeighborhoodTerrain::parse(d, err));
+    std::vector<uint8_t> wrong;
+    push32(wrong, 0xDEADBEEF);
+    CHECK(!NeighborhoodTerrain::parse(wrong, err));
+}

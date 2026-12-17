@@ -11,6 +11,27 @@ add_library(genie_core STATIC
     content/resource_index.cpp
     content/string_table.cpp
     content/image.cpp
+    ui/ui_script.cpp
+    ui/ui_view.cpp
+    ui/font.cpp
+    content/neighborhood.cpp
+    app/neighborhood_chooser.cpp
+    gfx/gl.cpp
+    gfx/renderer2d.cpp
+    gfx/terrain_renderer.cpp
+    gfx/model_renderer.cpp
+    content/terrain.cpp
+    content/property_set.cpp
+    content/scenegraph.cpp
+    content/model.cpp
+    content/neighborhood_decorations.cpp
+    content/lot.cpp
+    content/lot_architecture.cpp
+    content/lot_object.cpp
+    content/hash.cpp
+    content/dxt.cpp
+    content/scenegraph_texture.cpp
+    app/neighborhood_view.cpp
 )
 add_library(genie::core ALIAS genie_core)
 

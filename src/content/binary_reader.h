@@ -39,6 +39,33 @@ public:
         s.resize(std::strlen(s.c_str()));
         return s;
     }
+    // String prefixed by a 7-bit variable-length size (scenegraph/.NET style).
+    std::string var_string()
+    {
+        uint32_t len = 0;
+        int shift = 0;
+        while (m_ok) {
+            const uint8_t b = u8();
+            len |= static_cast<uint32_t>(b & 0x7F) << shift;
+            shift += 7;
+            if (!(b & 0x80) || shift > 28) break;
+        }
+        if (len > remaining()) {
+            m_ok = false;
+            return {};
+        }
+        return fixed_string(len);
+    }
+    // String prefixed by a u32 size.
+    std::string str32()
+    {
+        const uint32_t len = u32();
+        if (len > remaining()) {
+            m_ok = false;
+            return {};
+        }
+        return fixed_string(len);
+    }
     // NUL-terminated string.
     std::string c_string()
     {

@@ -1,6 +1,8 @@
 {
   "gameDataPath": "C:/private-servers/wowsims/content/sims2",
   "userDataPath": "",
+  "uiFont": "C:/Windows/Fonts/arial.ttf",
+  "language": 1,
   "window": {
     "width": 1280,
     "height": 720,

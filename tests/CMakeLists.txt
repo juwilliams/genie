@@ -1,4 +1,4 @@
-add_executable(genie_tests test_main.cpp test_config.cpp test_content.cpp)
+add_executable(genie_tests test_main.cpp test_config.cpp test_content.cpp test_ui_script.cpp test_textures.cpp test_scenegraph.cpp)
 target_link_libraries(genie_tests PRIVATE genie::core)
 add_test(NAME genie_tests COMMAND genie_tests)
 
@@ -11,4 +11,6 @@ if(GENIE_GAME_DATA)
     add_test(NAME decode_ui_images COMMAND genie-pkg images "${GENIE_GAME_DATA}/TSData/Res/UI/ui.package")
     add_test(NAME verify_all_packages COMMAND genie-pkg verify "${GENIE_GAME_DATA}/TSData/Res")
     set_tests_properties(verify_all_packages PROPERTIES TIMEOUT 1800)
+    add_test(NAME parse_scenegraph COMMAND genie-pkg scenegraph "${GENIE_GAME_DATA}/TSData/Res/Sims3D")
+    add_test(NAME load_n001_decorations COMMAND genie-pkg hood "${GENIE_GAME_DATA}" N001)
 endif()

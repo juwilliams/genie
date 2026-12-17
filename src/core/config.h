@@ -18,6 +18,10 @@ struct Config {
     std::filesystem::path game_data_path;
     // Optional user data folder (neighborhoods, saves). Empty = auto-detect later.
     std::filesystem::path user_data_path;
+    // TrueType font used for UI text until the game's own MXF fonts are supported.
+    std::filesystem::path ui_font_path;
+    // STR# language id (1 = US English).
+    int language = 1;
     WindowConfig window;
     std::string log_level = "info";
 

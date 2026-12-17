@@ -20,6 +20,8 @@ std::optional<Config> Config::parse(const std::string& json_text, std::string& e
         cfg.game_data_path = std::filesystem::path(j.value("gameDataPath", std::string{}));
         cfg.user_data_path = std::filesystem::path(j.value("userDataPath", std::string{}));
         cfg.log_level = j.value("logLevel", cfg.log_level);
+        cfg.ui_font_path = std::filesystem::path(j.value("uiFont", std::string{}));
+        cfg.language = j.value("language", cfg.language);
         if (auto it = j.find("window"); it != j.end() && it->is_object()) {
             cfg.window.width = it->value("width", cfg.window.width);
             cfg.window.height = it->value("height", cfg.window.height);
