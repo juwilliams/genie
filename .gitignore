@@ -1,0 +1,8 @@
+/build/
+/install/
+/out/
+/.vs/
+/.vscode/
+CMakeUserPresets.json
+config.json
+*.log

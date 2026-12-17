@@ -1,0 +1,10 @@
+{
+  "gameDataPath": "C:/private-servers/wowsims/content/sims2",
+  "userDataPath": "",
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "fullscreen": false
+  },
+  "logLevel": "info"
+}
