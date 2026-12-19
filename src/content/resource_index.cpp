@@ -7,35 +7,37 @@
 
 namespace genie {
 
-bool ResourceIndex::add_package(const std::filesystem::path& path, std::string& error)
+bool ResourceIndex::add_package(const std::filesystem::path& path, std::string& error, uint8_t layer)
 {
     auto pkg = DbpfPackage::open(path, error);
     if (!pkg) {
         ++m_failed;
         return false;
     }
-    return add_package(std::move(*pkg));
+    return add_package(std::move(*pkg), layer);
 }
 
-bool ResourceIndex::add_package(DbpfPackage&& package)
+bool ResourceIndex::add_package(DbpfPackage&& package, uint8_t layer)
 {
     m_packages.push_back(std::make_unique<DbpfPackage>(std::move(package)));
-    index_package(*m_packages.back());
+    index_package(*m_packages.back(), layer);
     return true;
 }
 
-void ResourceIndex::index_package(const DbpfPackage& pkg)
+void ResourceIndex::index_package(const DbpfPackage& pkg, uint8_t layer)
 {
     for (const auto& e : pkg.entries()) {
         if (e.key.type == type_ids::Directory) {
             continue;
         }
-        m_map[e.key] = Location{&pkg, &e};
+        Location& slot = m_map[e.key];
+        if (slot.package && slot.layer < layer) ++m_overridden;
+        slot = Location{&pkg, &e, layer};
         ++m_resources;
     }
 }
 
-void ResourceIndex::add_directory(const std::filesystem::path& root, std::vector<std::string>& failures)
+void ResourceIndex::add_directory(const std::filesystem::path& root, std::vector<std::string>& failures, uint8_t layer)
 {
     std::vector<std::filesystem::path> paths;
     std::error_code ec;
@@ -56,7 +58,7 @@ void ResourceIndex::add_directory(const std::filesystem::path& root, std::vector
 
     for (const auto& p : paths) {
         std::string error;
-        if (!add_package(p, error)) {
+        if (!add_package(p, error, layer)) {
             failures.push_back(error);
             log::warn("Skipping package: {}", error);
         }
@@ -98,7 +100,7 @@ std::vector<ResourceKey> ResourceIndex::keys_of_type(uint32_t type) const
 
 ResourceIndex::Stats ResourceIndex::stats() const
 {
-    return Stats{m_packages.size(), m_failed, m_resources, m_map.size()};
+    return Stats{m_packages.size(), m_failed, m_resources, m_map.size(), m_overridden};
 }
 
 } // namespace genie

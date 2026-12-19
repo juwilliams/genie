@@ -1,0 +1,182 @@
+#pragma once
+
+#include "content/model.h"
+#include "content/resource_index.h"
+#include "content/scenegraph.h"
+#include "content/sim_animation.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace genie {
+
+namespace type_ids {
+inline constexpr uint32_t SimAppearance = 0xAC598EAC;   // property set: age, gender, skin, outfit lists
+inline constexpr uint32_t ResourceKeyList = 0xAC506764; // 3IDR: keys that property sets point into by index
+inline constexpr uint32_t SkinEntry = 0xEBCF3E27;       // GZPS: one outfit or body part (shape + material overrides)
+inline constexpr uint32_t MeshOverlay = 0x0C1FE246;     // XMOL: glasses, beards and other meshes worn over the face
+inline constexpr uint32_t ObjectDefinition = 0x4F424A44; // OBJD: a Sim's object, with its GUID
+} // namespace type_ids
+
+// Row-major 3x4 affine transform (rotation in the first three columns,
+// translation in the last), in the game's Z-up space.
+struct SimTransform {
+    float m[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+
+    static SimTransform from(const sg::Transform& t);
+    static SimTransform rotation(const float axis[3], float radians, const float about[3]);
+    SimTransform operator*(const SimTransform& b) const; // apply b, then this
+    SimTransform inverse() const;
+    void point(const float* in, float* out) const;
+    void vector(const float* in, float* out) const;
+    const float* translation_column(float out[3]) const;
+};
+
+// A skeleton from a CRES: its transform nodes in tree order.
+struct SimSkeleton {
+    struct Bone {
+        std::string name;
+        int parent = -1;
+        int32_t bone_id = -1; // the joint index skinned vertices refer to
+        sg::Transform local;  // rest pose, relative to the parent
+        float orientation[4] = {0, 0, 0, 1}; // joint orientation (quaternion)
+        SimTransform world;   // rest pose
+    };
+    std::vector<Bone> bones;
+
+    int find(std::string_view name) const;
+    static SimSkeleton from(const sg::Collection& cres);
+};
+
+// What a Sim's model needs to be animated: its skeleton and each mesh's
+// bind-pose vertices with their bone weights. `meshes` lines up with the
+// model's meshes; a mesh without skinning has empty vectors.
+struct SimRig {
+    struct Mesh {
+        std::vector<float> positions; // xyz per vertex
+        std::vector<float> normals;   // xyz per vertex
+        std::vector<int16_t> bones;   // four skeleton bone ids per vertex, -1 unused
+        std::vector<float> weights;   // four per vertex
+        // By bone id: from the geometry's space into the joint's space as bound.
+        std::vector<SimTransform> inverse_bind;
+    };
+    SimSkeleton skeleton;
+    std::vector<Mesh> meshes;
+    char age = 'a'; // first letter of the outfit's names: b, p (toddler), c, t, a, e
+    char gender = 'm'; // second letter of the outfit's names: m or f
+
+    // The breathing idle this Sim's age plays, empty for none.
+    std::string idle_animation() const;
+    // The everyday walk for this Sim's age and gender, empty when it can't walk.
+    std::string walk_animation() const;
+};
+
+// The skeleton's bones in world space at `tick` of `animation`. Bones the
+// animation does not key keep their rest pose; legs (and arms the animation
+// leaves to hand targets) are bent by two-bone IK to reach the targets the
+// animation keys.
+std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick);
+
+// The posed bones (from pose_skeleton) by skeleton bone id, the ids skinned
+// vertices refer to.
+std::vector<SimTransform> joint_transforms(const SimSkeleton& skeleton, const std::vector<SimTransform>& world);
+
+// Skins one rig mesh to `joints` (from joint_transforms), writing the
+// positions and normals of the model mesh's vertices (uvs stay).
+void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh);
+
+// How far each joint of an object's skeleton has moved from its rest pose
+// at `tick` of `animation`, by bone id: what pose_object_mesh applies.
+// Where an animation has the Sim's root at `tick`, on the floor: position in
+// the animation's space and heading (radians, 0 = facing +Y, turning as
+// rotation about +Z does). `found` is false without a root bone.
+struct RootPlacement {
+    float x = 0, y = 0, yaw = 0;
+    bool found = false;
+};
+RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& animation, float tick);
+
+std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick);
+
+// Moves an object mesh's parts: each vertex of `rest` (as the model library
+// built it, in the rest pose) follows its joint (ModelMesh::joints) by
+// `deltas`, written to `out`'s positions and normals. Meshes without joints
+// are copied unchanged.
+void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out);
+
+// A neighborhood's Sims by object GUID: the GUID in each character file's
+// object definition, mapped to that file.
+std::unordered_map<uint32_t, std::filesystem::path> character_files_by_guid(const std::filesystem::path& characters_folder);
+
+// The character file of a person on a lot, found by the Sim GUID its object
+// record holds. Empty for a Sim with no character file here (a visitor from
+// another neighborhood). File names in the record are not used: a record also
+// names the Sims it knows.
+std::filesystem::path person_character_file(std::span<const uint8_t> record,
+    const std::unordered_map<uint32_t, std::filesystem::path>& by_guid);
+
+// A Sim's look as Create a Sim puts it together from the game's parts: each
+// part a skin entry (GZPS, or a SHPE/CRES key) by its outfit slot.
+struct SimLook {
+    char age = 'a';    // b, p (toddler), c, t, a or e
+    char gender = 'f'; // f or m
+    int skin_tone = 2; // the game's tones, 1 (lightest) to 4 (darkest); 5 is the alien green
+    struct Part {
+        std::string category; // hair, face, top, body, bottom, accessory
+        ResourceKey key;
+    };
+    std::vector<Part> parts;
+};
+
+// The game's age bit for an age letter (1 toddler, 2 child, 4 teen, 8 adult,
+// 16 elder, 32 baby), and back.
+uint32_t age_flag(char age);
+char age_letter(uint32_t flag);
+
+// Builds a neighborhood Sim's everyday look as one static model: the parts
+// their appearance lists (body, head, hair...), each with its texture layered
+// the way the game composites it (skin under clothes, face layers), posed
+// from the arms-out bind pose to arms at the sides.
+class SimBuilder {
+public:
+    struct Stats {
+        int parts = 0;
+        int missing_parts = 0;
+        int missing_textures = 0;
+        bool skeleton = false;
+    };
+
+    // Decoded textures of the game's own parts, kept between builds.
+    struct TextureCache {
+        struct Image {
+            std::vector<uint8_t> rgba;
+            int width = 0, height = 0;
+        };
+        std::unordered_map<std::string, std::shared_ptr<const Image>> images; // by lowercase name
+        size_t bytes = 0;
+    };
+
+    SimBuilder(const ResourceIndex& resources, ModelLibrary& library) : m_resources(resources), m_library(library) {}
+
+    // `character_file` is the Sim's package in the neighborhood's Characters folder.
+    // `rig`, when given, receives what it takes to animate the model.
+    std::shared_ptr<const Model> build(const std::filesystem::path& character_file, std::string& error, Stats* stats = nullptr,
+        SimRig* rig = nullptr);
+    // A Sim put together in Create a Sim, from the game's parts alone.
+    std::shared_ptr<const Model> build(const SimLook& look, std::string& error, Stats* stats = nullptr, SimRig* rig = nullptr);
+
+private:
+    const ResourceIndex& m_resources;
+    ModelLibrary& m_library;
+    // type -> (group << 32 | instance) -> full key; filled on first use.
+    std::unordered_map<uint32_t, std::unordered_map<uint64_t, ResourceKey>> m_low_keys;
+    TextureCache m_textures;
+};
+
+} // namespace genie

@@ -16,8 +16,12 @@ uniform mat4 u_vp;
 out vec3 v_normal;
 out float v_height;
 out vec2 v_uv;
+out vec2 v_ground;
+out vec3 v_world;
 void main() {
     v_normal = a_normal;
+    v_world = a_pos;
+    v_ground = a_pos.xz;
     v_height = a_pos.y;
     v_uv = a_pos.xz / 40.0;
     gl_Position = u_vp * vec4(a_pos, 1.0);
@@ -30,14 +34,22 @@ const char* kTerrainFS = R"(#version 450 core
 in vec3 v_normal;
 in float v_height;
 in vec2 v_uv;
+in vec2 v_ground;
+in vec3 v_world;
+uniform vec4 u_cutout;
+uniform float u_night;
+uniform vec4 u_points[32];
+uniform int u_point_count;
 uniform float u_sea;
-uniform vec3 u_light;
 uniform vec3 u_has;
+uniform float u_light_map;
 uniform sampler2D u_smooth;
 uniform sampler2D u_rough;
 uniform sampler2D u_beach;
+uniform sampler2D u_map;
 out vec4 o_color;
 void main() {
+    if (all(greaterThan(v_ground, u_cutout.xy)) && all(lessThan(v_ground, u_cutout.zw))) discard;
     vec3 n = normalize(v_normal);
     float h = v_height - u_sea;
     vec3 sand = u_has.z > 0.5 ? texture(u_beach, v_uv).rgb : vec3(0.76, 0.70, 0.50);
@@ -46,8 +58,24 @@ void main() {
     vec3 c = mix(sand, grass, smoothstep(2.0, 12.0, h));
     c = mix(c, rock, smoothstep(0.55, 0.85, 1.0 - n.y));
     c = mix(c, rock, smoothstep(120.0, 260.0, h));
-    float diffuse = max(dot(n, normalize(u_light)), 0.0);
-    o_color = vec4(c * (0.35 + 0.75 * diffuse), 1.0);
+    vec3 light;
+    if (u_light_map > 0.5) {
+        // The game's neighbourhood light map: its colour for each way the
+        // ground faces, looked up by the normal's slope along x and y.
+        light = texture(u_map, 0.5 + 0.5 * vec2(n.x, n.z)).rgb;
+    } else if (u_two_sided > 0.5) {
+        // A little more contrast than objects get: 0.35 + 0.75 * diffuse at noon.
+        float diffuse = max(dot(n, normalize(u_light)), 0.0);
+        light = u_ambient * (0.35 / 0.45) + u_sun * (0.75 / 0.65) * diffuse;
+    } else {
+        light = scene_light(n, v_world, 0.0);
+    }
+    // Lamps at night, as on objects and lot ground.
+    for (int i = 0; i < u_point_count; ++i) {
+        float fall = clamp(1.0 - length(u_points[i].xyz - v_world) / u_points[i].w, 0.0, 1.0);
+        light += vec3(1.0, 0.82, 0.58) * (0.9 * u_night * fall * fall);
+    }
+    o_color = vec4(c * (u_saturate > 0.5 ? min(light, vec3(1.0)) : light), 1.0);
 }
 )";
 
@@ -64,12 +92,14 @@ void main() {
 const char* kWaterFS = R"(#version 450 core
 in vec3 v_world;
 uniform vec3 u_eye;
+uniform vec3 u_sky;
+uniform float u_bright;
 out vec4 o_color;
 void main() {
     vec3 view = normalize(u_eye - v_world);
     float fresnel = pow(1.0 - max(view.y, 0.0), 3.0);
-    vec3 deep = vec3(0.10, 0.28, 0.42);
-    vec3 sky = vec3(0.60, 0.75, 0.90);
+    vec3 deep = vec3(0.10, 0.28, 0.42) * u_bright;
+    vec3 sky = u_sky * 1.07;
     o_color = vec4(mix(deep, sky, fresnel), 0.75);
 }
 )";
@@ -90,18 +120,19 @@ TerrainRenderer::~TerrainRenderer()
 
 bool TerrainRenderer::init(std::string& error)
 {
-    m_program = compile_program(kTerrainVS, kTerrainFS, error);
+    const std::string fs = with_scene_light(kTerrainFS);
+    m_program = compile_program(kTerrainVS, fs.c_str(), error);
     if (!m_program) return false;
     m_water_program = compile_program(kWaterVS, kWaterFS, error);
     if (!m_water_program) return false;
     m_u_vp = gl::GetUniformLocation(m_program, "u_vp");
     m_u_sea = gl::GetUniformLocation(m_program, "u_sea");
-    m_u_light = gl::GetUniformLocation(m_program, "u_light");
     m_u_has = gl::GetUniformLocation(m_program, "u_has");
     gl::UseProgram(m_program);
     gl::Uniform1i(gl::GetUniformLocation(m_program, "u_smooth"), 0);
     gl::Uniform1i(gl::GetUniformLocation(m_program, "u_rough"), 1);
     gl::Uniform1i(gl::GetUniformLocation(m_program, "u_beach"), 2);
+    gl::Uniform1i(gl::GetUniformLocation(m_program, "u_map"), 3);
     m_uw_vp = gl::GetUniformLocation(m_water_program, "u_vp");
     m_uw_eye = gl::GetUniformLocation(m_water_program, "u_eye");
     return true;
@@ -119,6 +150,12 @@ void TerrainRenderer::set_texture(Slot slot, int width, int height, const std::v
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, static_cast<GLint>(gl::LINEAR));
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, static_cast<GLint>(gl::REPEAT));
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, static_cast<GLint>(gl::REPEAT));
+    if (slot == LightMap) {
+        // Looked up by slope, edge to edge: no repeat, no blur between sizes.
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, static_cast<GLint>(gl::LINEAR));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, static_cast<GLint>(gl::CLAMP_TO_EDGE));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, static_cast<GLint>(gl::CLAMP_TO_EDGE));
+    }
     m_has[slot] = true;
 }
 
@@ -198,11 +235,11 @@ void TerrainRenderer::upload(const NeighborhoodTerrain& t)
 
 void TerrainRenderer::draw(const Mat4& vp, const Vec3& eye)
 {
-    draw_ground(vp);
-    draw_water(vp, eye);
+    draw_ground(vp, Lighting{});
+    draw_water(vp, eye, Lighting{});
 }
 
-void TerrainRenderer::draw_ground(const Mat4& vp)
+void TerrainRenderer::draw_ground(const Mat4& vp, const Lighting& lighting, const std::vector<PointLight>& lamps)
 {
     if (!loaded()) return;
     gl::Enable(gl::DEPTH_TEST);
@@ -213,7 +250,25 @@ void TerrainRenderer::draw_ground(const Mat4& vp)
     gl::UseProgram(m_program);
     gl::UniformMatrix4fv(m_u_vp, 1, gl::FALSE_, vp.m);
     gl::Uniform1f(m_u_sea, m_sea_level);
-    gl::Uniform3f(m_u_light, 0.4f, 0.8f, 0.3f);
+    gl::Uniform4f(gl::GetUniformLocation(m_program, "u_cutout"), m_cutout[0], m_cutout[1], m_cutout[2], m_cutout[3]);
+    float eye[4];
+    eye_of(vp, eye);
+    set_light_uniforms(m_program, lighting, eye);
+    gl::Uniform1f(gl::GetUniformLocation(m_program, "u_light_map"), lighting.terrain_light_map && m_has[LightMap] ? 1.0f : 0.0f);
+    const int count = lighting.night > 0.01f ? static_cast<int>(std::min<size_t>(lamps.size(), 32)) : 0;
+    if (count > 0) {
+        float points[32 * 4];
+        for (int i = 0; i < count; ++i) {
+            const PointLight& l = lamps[static_cast<size_t>(i)];
+            points[i * 4 + 0] = l.position.x;
+            points[i * 4 + 1] = l.position.y;
+            points[i * 4 + 2] = l.position.z;
+            points[i * 4 + 3] = l.radius;
+        }
+        gl::Uniform4fv(gl::GetUniformLocation(m_program, "u_points"), count, points);
+    }
+    gl::Uniform1i(gl::GetUniformLocation(m_program, "u_point_count"), count);
+    gl::Uniform1f(gl::GetUniformLocation(m_program, "u_night"), lighting.night);
     gl::Uniform3f(m_u_has, m_has[Smooth] ? 1.0f : 0.0f, m_has[Rough] ? 1.0f : 0.0f, m_has[Beach] ? 1.0f : 0.0f);
     for (int i = 0; i < SlotCount; ++i) {
         gl::ActiveTexture(gl::TEXTURE0 + i);
@@ -225,7 +280,7 @@ void TerrainRenderer::draw_ground(const Mat4& vp)
     gl::BindVertexArray(0);
 }
 
-void TerrainRenderer::draw_water(const Mat4& vp, const Vec3& eye)
+void TerrainRenderer::draw_water(const Mat4& vp, const Vec3& eye, const Lighting& lighting)
 {
     if (!loaded()) return;
     gl::Enable(gl::DEPTH_TEST);
@@ -236,6 +291,8 @@ void TerrainRenderer::draw_water(const Mat4& vp, const Vec3& eye)
     gl::UseProgram(m_water_program);
     gl::UniformMatrix4fv(m_uw_vp, 1, gl::FALSE_, vp.m);
     gl::Uniform3f(m_uw_eye, eye.x, eye.y, eye.z);
+    gl::Uniform3f(gl::GetUniformLocation(m_water_program, "u_sky"), lighting.sky.x, lighting.sky.y, lighting.sky.z);
+    gl::Uniform1f(gl::GetUniformLocation(m_water_program, "u_bright"), brightness(lighting));
     gl::BindVertexArray(m_water_vao);
     gl::DrawArrays(gl::TRIANGLES, 0, 6);
     gl::BindVertexArray(0);

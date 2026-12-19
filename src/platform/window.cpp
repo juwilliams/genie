@@ -34,7 +34,7 @@ bool Window::create(const std::string& title, const WindowConfig& config, std::s
         return false;
     }
     SDL_GL_MakeCurrent(m_window, m_gl);
-    SDL_GL_SetSwapInterval(1);
+    if (!SDL_GL_SetSwapInterval(config.vsync ? 1 : 0)) log::warn("Could not turn vsync {}: {}", config.vsync ? "on" : "off", SDL_GetError());
     std::string_view missing;
     if (!gl::load(missing)) {
         error = "OpenGL function missing: " + std::string(missing);

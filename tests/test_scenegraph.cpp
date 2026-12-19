@@ -2,15 +2,19 @@
 
 #include "content/lot.h"
 #include "content/lot_architecture.h"
+#include "content/lot_roof.h"
 #include "content/lot_object.h"
 #include "content/neighborhood_decorations.h"
 #include "content/property_set.h"
 #include "content/scenegraph.h"
+#include "content/sim.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace genie;
@@ -473,4 +477,200 @@ TEST_CASE("walls meeting at a corner close it, and free ends are capped")
     CHECK(highest == kWallHeight);
     // Both walls' outer faces reach the same outside corner (bottom and top vertices).
     CHECK(corner_hits == 4);
+}
+
+TEST_CASE("roofs parse, give heights for gable walls, and build shingles")
+{
+    Writer w;
+    for (int i = 0; i < 64; ++i) w.u8(0);
+    w.u32(type_ids::LotRoof);
+    w.u32(1); // version 1: no angle or style
+    w.u32(1);
+    w.u32(5);
+    w.f32(0);
+    w.f32(0);
+    w.u32(0);
+    w.f32(4);
+    w.f32(4);
+    w.u32(0);
+    w.u32(RoofEntry::Hip);
+    w.u32(0x1234);
+    std::string error;
+    auto entries = RoofEntry::parse_all(w.b, error);
+    CHECK(entries.has_value());
+    if (!entries) return;
+    CHECK(entries->size() == 1 && (*entries)[0].x_to == 4.0f && (*entries)[0].type == RoofEntry::Hip && (*entries)[0].angle == 0.5f);
+
+    const Array3D flat{5, 5, 1, 4, std::vector<uint8_t>(5 * 5 * 4, 0)};
+    const RoofCollection hip(*entries, flat, 0);
+    CHECK(hip.size() == 1 && hip.style() == 0x1234u);
+    // Rises one unit per tile from each eave to the peak in the middle.
+    CHECK(std::abs(hip.height_at(2, 2, 0, -1) - 2.0f) < 1e-4f);
+    CHECK(std::abs(hip.height_at(0.25f, 2, 0, -1) - 0.25f) < 1e-4f);
+    CHECK(hip.height_at(9, 9, 0, -1) == -1.0f);
+    CHECK(hip.height_at(2, 2, 1, -1) == -1.0f);
+
+    LotMesh top, edges, trim, under;
+    hip.build(top, edges, trim, under);
+    CHECK(!top.indices.empty() && !under.indices.empty() && !trim.indices.empty());
+    float lo = 1e9f, hi = -1e9f;
+    for (size_t v = 0; v + 8 <= top.vertices.size(); v += 8) {
+        lo = std::min(lo, top.vertices[v + 2]);
+        hi = std::max(hi, top.vertices[v + 2]);
+    }
+    CHECK(hi <= 2.0f + 0.075f + 1e-3f && lo < 0.0f); // eaves hang below the walls' tops
+
+    // A long gable over the same square: the walls at its ends become gables.
+    LotArchitecture arch;
+    arch.floor_patterns = Array3D{4, 4, 1, 8, std::vector<uint8_t>(4 * 4 * 8, 0)};
+    arch.elevation = flat;
+    arch.roofs = *entries;
+    arch.roofs[0].type = RoofEntry::LongGable;
+    arch.wall_map.entries = {{1, "a"}};
+    arch.wall_layer.walls[3] = WallLayer::Entry{3, WallLayer::Roof, 1, 1};
+    arch.wall_graph.positions = {{1, 0, 0, 0}, {2, 0, 4, 0}};
+    arch.wall_graph.lines = {{3, 1, 0, 2, 0}};
+    float peak = 0;
+    for (const auto& g : build_walls(arch, [](const std::string& v) { return v; })) {
+        for (size_t v = 0; v + 8 <= g.vertices.size(); v += 8) peak = std::max(peak, g.vertices[v + 2]);
+    }
+    CHECK(std::abs(peak - (2.0f - 0.1875f)) < 1e-3f);
+}
+
+TEST_CASE("a person's Sim is found by the GUID in its record")
+{
+    const std::unordered_map<uint32_t, std::filesystem::path> by_guid = {{0x8A61C3E5u, "N001_User00007.package"}};
+    std::vector<uint8_t> record(64, 0);
+    // A record also names other Sims' files; only the GUID counts. Unaligned on purpose.
+    const char* text = "N001_User00002";
+    std::memcpy(record.data() + 3, text, std::strlen(text));
+    const uint32_t guid = 0x8A61C3E5u;
+    std::memcpy(record.data() + 41, &guid, 4);
+    CHECK(genie::person_character_file(record, by_guid) == std::filesystem::path("N001_User00007.package"));
+    std::vector<uint8_t> other(64, 0);
+    std::memcpy(other.data() + 3, text, std::strlen(text));
+    CHECK(genie::person_character_file(other, by_guid).empty());
+}
+
+TEST_CASE("Sim posing turns about a point")
+{
+    // A quarter turn about +Y through (0, 0, 1): (1, 0, 1) goes to (0, 0, 0).
+    const float axis[3] = {0, 1, 0}, about[3] = {0, 0, 1}, p[3] = {1, 0, 1};
+    const genie::SimTransform r = genie::SimTransform::rotation(axis, 3.14159265f / 2, about);
+    float out[3];
+    r.point(p, out);
+    CHECK(std::abs(out[0]) < 1e-5f && std::abs(out[1]) < 1e-5f && std::abs(out[2]) < 1e-5f);
+    // Composition applies the right-hand transform first.
+    genie::sg::Transform t;
+    t.t[0] = 2;
+    const genie::SimTransform moved = r * genie::SimTransform::from(t); // move +2 x, then turn
+    const float origin[3] = {-1, 0, 1};
+    moved.point(origin, out);
+    CHECK(std::abs(out[0]) < 1e-5f && std::abs(out[2]) < 1e-5f);
+}
+
+TEST_CASE("Sim animation turns bones and skins vertices with them")
+{
+    genie::SimSkeleton skeleton;
+    genie::SimSkeleton::Bone root;
+    root.name = "root";
+    root.bone_id = 0;
+    genie::SimSkeleton::Bone arm;
+    arm.name = "arm";
+    arm.parent = 0;
+    arm.bone_id = 1;
+    arm.local.t[0] = 1;
+    arm.world = genie::SimTransform::from(arm.local);
+    skeleton.bones = {root, arm};
+
+    // The root turns a quarter about Z: the arm's end moves from +X to +Y.
+    genie::Animation animation;
+    animation.duration_ticks = 100;
+    genie::AnimationChannel turn;
+    turn.name = "ROOT"; // names match without regard to case
+    turn.attribute = genie::AnimationChannel::Rotation;
+    turn.kind = genie::AnimationChannel::EulerDegrees;
+    turn.components = {{{0, 0}}, {{0, 0}}, {{0, 0}, {100, 180}}};
+    animation.channels.push_back(turn);
+
+    const auto world = genie::pose_skeleton(skeleton, animation, 50); // halfway: 90 degrees
+    float at[3];
+    world[1].translation_column(at);
+    CHECK(std::abs(at[0]) < 1e-4f);
+    CHECK(std::abs(at[1] - 1) < 1e-4f);
+
+    genie::SimRig::Mesh mesh;
+    mesh.positions = {2, 0, 0};
+    mesh.normals = {1, 0, 0};
+    mesh.bones = {1, -1, -1, -1};
+    mesh.weights = {1, 0, 0, 0};
+    mesh.inverse_bind = {genie::SimTransform{}, skeleton.bones[1].world.inverse()};
+    genie::ModelMesh out;
+    out.vertices.assign(8, 0.0f);
+    out.vertices[6] = 0.25f;
+    genie::skin_sim_mesh(mesh, genie::joint_transforms(skeleton, world), out);
+    CHECK(std::abs(out.vertices[0]) < 1e-4f);
+    CHECK(std::abs(out.vertices[1] - 2) < 1e-4f);
+    CHECK(std::abs(out.vertices[4] - 1) < 1e-4f); // the normal turns too
+    CHECK(out.vertices[6] == 0.25f);              // uvs stay
+
+    // Inverse undoes a transform.
+    const genie::SimTransform both = world[1] * world[1].inverse();
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) CHECK(std::abs(both.m[r][c] - (r == c ? 1.0f : 0.0f)) < 1e-5f);
+    }
+}
+
+#include "content/model.h"
+
+TEST_CASE("material types without a blend mode draw as their type says")
+{
+    auto make = [](const char* type, std::vector<std::pair<std::string, std::string>> props) {
+        genie::sg::Block b;
+        b.material_type = type;
+        b.properties = std::move(props);
+        return b;
+    };
+    using Blend = genie::ModelMaterial::Blend;
+    // Ground shadows: texture alpha, unlit.
+    auto shadow = genie::material_from_definition(make("TextureAlpha", {{"stdMatBaseTextureName", "s-alpha"}, {"stdMatDiffCoef", "0,0,0,1"}}), "s");
+    CHECK(shadow.blend == Blend::Alpha && !shadow.lighting && shadow.texture == "s-alpha_txtr");
+    // Vertex-alpha shadows blend even when told "none", and carry their alpha per vertex.
+    auto fade = genie::material_from_definition(make("VertexAlpha", {{"stdMatAlphaBlendMode", "none"}, {"stdMatDiffCoef", "0,0,0,1"}}), "v");
+    CHECK(fade.blend == Blend::Alpha && fade.vertex_alpha);
+    auto grass = genie::material_from_definition(make("PhongTextureAlpha", {{"stdMatBaseTextureName", "g"}}), "g");
+    CHECK(grass.blend == Blend::Alpha);
+    auto patch = genie::material_from_definition(make("AdditiveTextureBlend", {{"stdMatBaseTextureName", "p"}}), "p");
+    CHECK(patch.blend == Blend::Additive);
+    // A plain material keeps its own blend mode.
+    auto plain = genie::material_from_definition(make("StandardMaterial", {{"stdMatAlphaBlendMode", "none"}, {"stdMatBaseTextureName", "t"}}), "t");
+    CHECK(plain.blend == Blend::None && !plain.vertex_alpha);
+}
+
+TEST_CASE("lot imposter materials draw as the game's imposters.matShad says")
+{
+    auto make = [](const char* type, std::vector<std::pair<std::string, std::string>> props) {
+        genie::sg::Block b;
+        b.material_type = type;
+        b.properties = std::move(props);
+        return b;
+    };
+    using Blend = genie::ModelMaterial::Blend;
+    using Filter = genie::ModelMaterial::Filter;
+    // Walls: point-sampled, kept above 64/255 alpha, blended pre-multiplied with depth writes.
+    auto wall = genie::material_from_definition(make("ImposterWallMaterial", {{"page", "3"}}), "wall3material");
+    CHECK(wall.texture == "walls_3_txtr" && wall.filter == Filter::Point);
+    CHECK(wall.alpha_test && std::abs(wall.alpha_ref - 64.0f / 255.0f) < 1e-6f);
+    CHECK(wall.blend == Blend::Premultiplied && wall.blend_with_opaque && !wall.lighting);
+    auto slice = genie::material_from_definition(make("ImposterDualPackedSliceMaterial", {{"page", "0"}}), "slicepage0material");
+    CHECK(slice.texture == "slices_0_txtr" && slice.filter == Filter::Point && slice.blend_with_opaque);
+    CHECK(std::abs(slice.alpha_ref - 127.0f / 255.0f) < 1e-6f);
+    // Roofs and ground: bilinear, clamped, no mipmaps; roofs from both sides.
+    auto roof = genie::material_from_definition(make("ImposterRoofMaterial", {}), "roofmaterial");
+    CHECK(roof.filter == Filter::Bilinear && roof.clamp_uv && roof.position_uv && !roof.cull_back_faces && roof.blend == Blend::None);
+    auto ground = genie::material_from_definition(make("ImposterTerrainMaterial", {}), "terrainmaterial");
+    CHECK(ground.filter == Filter::Bilinear && ground.clamp_uv && ground.blend == Blend::Premultiplied && !ground.blend_with_opaque);
+    // Everything else keeps its mipmaps.
+    auto plain = genie::material_from_definition(make("StandardMaterial", {{"stdMatBaseTextureName", "t"}}), "t");
+    CHECK(plain.filter == Filter::Mipmapped && !plain.clamp_uv && !plain.blend_with_opaque);
 }

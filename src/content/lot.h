@@ -26,6 +26,7 @@ struct LotInfo {
     int32_t lot_id = 0;
     uint8_t front_edge = 0;
     std::string name;
+    std::string description; // a community lot's description (a house's is its other address)
 
     static std::optional<LotInfo> parse(std::span<const uint8_t> data, std::string& error);
 };

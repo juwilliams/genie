@@ -2,6 +2,9 @@
 
 #include "content/binary_reader.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <format>
 
 namespace genie::sg {
@@ -13,6 +16,9 @@ constexpr uint32_t kRcolMark = 0xFFFF0001;
 constexpr uint32_t kElemPosition = 0x5B830781;
 constexpr uint32_t kElemNormal = 0x3B83078B;
 constexpr uint32_t kElemUv = 0xBB8307AB;
+constexpr uint32_t kElemColor = 0xDB830795; // one ARGB word per vertex (ground shadows' fading)
+constexpr uint32_t kElemBlendIndices = 0xFBD70111; // four bone bytes per vertex (0xFF unused)
+constexpr uint32_t kElemBlendWeights = 0x3BD70105; // one to three floats per vertex
 
 struct TypeInfo {
     std::string name;
@@ -57,11 +63,12 @@ std::string sg_resource(BinaryReader& r)
 }
 
 // cObjectGraphNode: extensions + tag.
-std::string object_graph_node(BinaryReader& r)
+std::string object_graph_node(BinaryReader& r, std::vector<Ref>* extensions_out = nullptr)
 {
     const TypeInfo t = type_info(r);
     std::vector<Ref> extensions;
     refs(r, extensions);
+    if (extensions_out) *extensions_out = std::move(extensions);
     return t.version >= 4 ? r.var_string() : std::string{};
 }
 
@@ -69,7 +76,7 @@ std::string object_graph_node(BinaryReader& r)
 void composition_tree(BinaryReader& r, Block& b)
 {
     type_info(r);
-    b.name = object_graph_node(r);
+    b.name = object_graph_node(r, &b.extensions);
     refs(r, b.children);
 }
 
@@ -79,7 +86,7 @@ void transform_body(BinaryReader& r, Block& b)
     composition_tree(r, b);
     for (float& v : b.transform.t) v = r.f32();
     for (float& v : b.transform.q) v = r.f32();
-    r.u32(); // bone id
+    b.bone_id = r.i32();
     b.has_transform = true;
 }
 
@@ -153,7 +160,9 @@ bool read_shape(BinaryReader& r, Block& b)
         bool by_reference = true;
         if (b.version >= 8) by_reference = r.u8() == 0;
         if (by_reference) {
-            ref(r); // meshes linked through file links are not used by the base game
+            // A link to the geometry node in the shape's file links (the
+            // faces in Sims' character files are linked this way).
+            b.mesh_links.emplace_back(lod, ref(r));
             continue;
         }
         b.meshes.emplace_back(lod, r.var_string());
@@ -217,6 +226,7 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
     struct Element {
         uint32_t id = 0;
         std::vector<float> data;
+        std::vector<uint8_t> bytes; // blend indices
     };
     std::vector<Element> elements;
     const uint32_t element_count = r.u32();
@@ -225,14 +235,17 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         r.u32();
         e.id = r.u32();
         r.u32();
-        r.u32(); // format
+        const uint32_t format = r.u32(); // 4 = one 32-bit word per value
         r.u32();
         const uint32_t size = r.u32();
         if (size > r.remaining()) {
             error = "GMDC element data truncated";
             return false;
         }
-        if (e.id == kElemPosition || e.id == kElemNormal || e.id == kElemUv) {
+        if (e.id == kElemBlendIndices || (e.id == kElemColor && format == 4)) {
+            e.bytes.resize(size);
+            for (auto& v : e.bytes) v = r.u8();
+        } else if (e.id == kElemPosition || e.id == kElemNormal || e.id == kElemUv || e.id == kElemBlendWeights) {
             e.data.resize(size / 4);
             for (auto& f : e.data) f = r.f32();
             r.skip(size % 4);
@@ -267,7 +280,7 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         p.name = r.var_string();
         p.indices = indices(r, v);
         r.i32();
-        indices(r, v); // bone index remap
+        const std::vector<uint32_t> remap = v > 1 ? indices(r, v) : std::vector<uint32_t>{}; // part bone -> joint
         if (!r.ok()) break;
         if (component >= components.size()) {
             error = "GMDC primitive references a missing component";
@@ -295,10 +308,60 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         gather(kElemPosition, 3, c.vertex_alias, p.positions);
         gather(kElemNormal, 3, c.normal_alias, p.normals);
         gather(kElemUv, 2, c.uv_alias, p.uvs);
+        // Vertex colours follow the positions; only their alpha is used.
+        for (uint32_t ei : c.elements) {
+            if (ei >= elements.size() || elements[ei].id != kElemColor) continue;
+            const auto& src = elements[ei].bytes;
+            const size_t count = src.size() / 4;
+            auto alpha = [&](size_t a) { return a < count ? src[a * 4 + 3] / 255.0f : 0.0f; };
+            if (c.vertex_alias.empty()) {
+                for (size_t a = 0; a < count; ++a) p.alphas.push_back(alpha(a));
+            } else {
+                for (uint32_t a : c.vertex_alias) p.alphas.push_back(alpha(a));
+            }
+            break;
+        }
 
         const size_t vcount = p.positions.size() / 3;
+        // Skin: bone bytes through the part's remap, weights (the last one
+        // is what the stored ones leave). Both follow the position aliases.
+        const Element* bi = nullptr;
+        const Element* bw = nullptr;
+        size_t raw_positions = 0;
+        for (uint32_t ei : c.elements) {
+            if (ei >= elements.size()) continue;
+            if (elements[ei].id == kElemBlendIndices) bi = &elements[ei];
+            if (elements[ei].id == kElemBlendWeights) bw = &elements[ei];
+            if (elements[ei].id == kElemPosition) raw_positions = elements[ei].data.size() / 3;
+        }
+        if (bi && bw && raw_positions > 0 && bi->bytes.size() >= raw_positions * 4) {
+            const size_t per = std::clamp<size_t>((bw->data.size() + raw_positions / 2) / raw_positions, 1, 3);
+            p.bones.resize(vcount * 4, -1);
+            p.weights.resize(vcount * 4, 0.0f);
+            for (size_t i = 0; i < vcount; ++i) {
+                const size_t src = c.vertex_alias.empty() ? i : (i < c.vertex_alias.size() ? c.vertex_alias[i] : raw_positions);
+                if (src >= raw_positions) continue;
+                float left = 1.0f;
+                for (size_t k = 0; k < 4; ++k) {
+                    const uint8_t b = bi->bytes[src * 4 + k];
+                    float w = 0.0f;
+                    if (k < per) {
+                        const size_t wi = src * per + k;
+                        w = wi < bw->data.size() ? bw->data[wi] : 0.0f;
+                        left -= w;
+                    } else if (k == per) {
+                        w = std::max(0.0f, left);
+                    }
+                    if (b == 0xFF) continue;
+                    p.bones[i * 4 + k] = static_cast<int16_t>(b < remap.size() ? remap[b] : b);
+                    p.weights[i * 4 + k] = w;
+                }
+            }
+        }
+        if (p.bones.empty() && remap.size() == 1 && remap[0] < 1024) p.rigid_joint = static_cast<int16_t>(remap[0]);
         if (p.normals.size() != vcount * 3) p.normals.clear();
         if (p.uvs.size() != vcount * 2) p.uvs.clear();
+        if (p.alphas.size() != vcount) p.alphas.clear();
         bool valid = vcount > 0 && p.indices.size() % 3 == 0;
         for (uint32_t idx : p.indices) valid = valid && idx < vcount;
         if (valid) b.primitives.push_back(std::move(p));
@@ -306,7 +369,15 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
 
     // Bind poses, morph targets, static bounds, bone bounds.
     const uint32_t poses = r.u32();
-    r.skip(static_cast<size_t>(poses) * 28);
+    if (static_cast<size_t>(poses) * 28 > r.remaining()) {
+        error = "GMDC bind poses are truncated";
+        return false;
+    }
+    b.bind_poses.resize(poses);
+    for (Transform& t : b.bind_poses) {
+        for (float& q : t.q) q = r.f32();
+        for (float& x : t.t) x = r.f32();
+    }
     const uint32_t morphs = r.u32();
     for (uint32_t i = 0; i < morphs && r.ok(); ++i) {
         r.var_string();
@@ -320,6 +391,28 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         return false;
     }
     return true;
+}
+
+// Moves `r` to the start of the next block, whose header is its type name
+// (a short "c..." string) and then `type`; to the end when `type` is 0 (no
+// block follows). For blocks whose tail isn't read.
+bool skip_to_block(BinaryReader& r, std::span<const uint8_t> data, uint32_t type)
+{
+    if (type == 0) {
+        r.seek(data.size());
+        return true;
+    }
+    for (size_t at = r.pos(); at + 1 < data.size(); ++at) {
+        const size_t length = data[at];
+        if (length < 2 || length > 64 || at + 1 + length + 4 > data.size() || data[at + 1] != 'c') continue;
+        uint32_t id = 0;
+        std::memcpy(&id, &data[at + 1 + length], 4);
+        if (id != type) continue;
+        if (!std::all_of(&data[at + 1], &data[at + 1 + length], [](uint8_t ch) { return std::isalnum(ch) != 0; })) continue;
+        r.seek(at);
+        return true;
+    }
+    return false;
 }
 
 // Reads one block body. Returns false if the block type is unsupported or malformed.
@@ -370,6 +463,13 @@ bool read_block(BinaryReader& r, Block& b, std::string& error)
         }
         return r.ok();
     }
+    case block::ViewerRefNodeRecursive:
+        // A mirror's reflection camera: a node in the tree (its children can
+        // be the mirror's shapes). The viewer settings after it aren't read;
+        // Collection::parse skips to the next block.
+        type_info(r); // cViewerRefNodeBase
+        renderable_node(r, b);
+        return r.ok();
     case block::DataListExtension:
         type_info(r); // cExtension
         data_list_item(r, 0);
@@ -381,8 +481,10 @@ bool read_block(BinaryReader& r, Block& b, std::string& error)
     }
     case block::BoneDataExtension:
         type_info(r); // cExtension
-        r.skip(16);
-        if (b.version > 3) r.skip(16);
+        r.skip(16);   // heading, mirror and stretch axes, stretch factor
+        if (b.version > 3) {
+            for (float& q : b.joint_orientation) q = r.f32();
+        }
         return r.ok();
     case block::Shape: return read_shape(r, b);
     case block::GeometryNode: return read_geometry_node(r, b);
@@ -465,6 +567,12 @@ std::optional<Collection> Collection::parse(std::span<const uint8_t> data, std::
         std::string block_error;
         if (!read_block(r, b, block_error) || !r.ok()) {
             error = block_error.empty() ? std::format("scenegraph block {} ({}) is truncated", i, t.name) : block_error;
+            c.complete = false;
+            break;
+        }
+        if (b.type == block::ViewerRefNodeRecursive && !skip_to_block(r, data, i + 1 < block_count ? types[i + 1] : 0)) {
+            error = std::format("scenegraph block {} ({}): next block not found", i, t.name);
+            c.blocks.push_back(std::move(b));
             c.complete = false;
             break;
         }

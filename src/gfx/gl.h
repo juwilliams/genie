@@ -41,9 +41,11 @@ inline constexpr GLenum TEXTURE_MIN_FILTER = 0x2801;
 inline constexpr GLenum TEXTURE_MAG_FILTER = 0x2800;
 inline constexpr GLenum TEXTURE_WRAP_S = 0x2802;
 inline constexpr GLenum TEXTURE_WRAP_T = 0x2803;
+inline constexpr GLenum NEAREST = 0x2600;
 inline constexpr GLenum LINEAR = 0x2601;
 inline constexpr GLenum LINEAR_MIPMAP_LINEAR = 0x2703;
 inline constexpr GLenum CLAMP_TO_EDGE = 0x812F;
+inline constexpr GLenum TEXTURE_MAX_LEVEL = 0x813D;
 inline constexpr GLenum REPEAT = 0x2901;
 inline constexpr GLenum BLEND = 0x0BE2;
 inline constexpr GLenum ONE = 1;
@@ -60,6 +62,7 @@ inline constexpr GLenum COLOR_BUFFER_BIT = 0x00004000;
 inline constexpr GLenum DEPTH_BUFFER_BIT = 0x00000100;
 inline constexpr GLenum ARRAY_BUFFER = 0x8892;
 inline constexpr GLenum ELEMENT_ARRAY_BUFFER = 0x8893;
+inline constexpr GLenum COPY_READ_BUFFER = 0x8F36;
 inline constexpr GLenum STATIC_DRAW = 0x88E4;
 inline constexpr GLenum DYNAMIC_DRAW = 0x88E8;
 inline constexpr GLenum STREAM_DRAW = 0x88E0;
@@ -69,12 +72,24 @@ inline constexpr GLenum COMPILE_STATUS = 0x8B81;
 inline constexpr GLenum LINK_STATUS = 0x8B82;
 inline constexpr GLenum INFO_LOG_LENGTH = 0x8B84;
 inline constexpr GLenum TEXTURE0 = 0x84C0;
+inline constexpr GLenum TEXTURE_2D_ARRAY = 0x8C1A;
+inline constexpr GLenum R8 = 0x8229;
+inline constexpr GLenum RED = 0x1903;
 inline constexpr GLenum PACK_ALIGNMENT = 0x0D05;
 inline constexpr GLenum UNPACK_ALIGNMENT = 0x0CF5;
 inline constexpr GLenum VENDOR = 0x1F00;
 inline constexpr GLenum RENDERER = 0x1F01;
 inline constexpr GLenum VERSION = 0x1F02;
 inline constexpr GLenum NO_ERROR_ = 0;
+inline constexpr GLenum CW = 0x0900;
+inline constexpr GLenum CCW = 0x0901;
+inline constexpr GLenum FRAMEBUFFER = 0x8D40;
+inline constexpr GLenum RENDERBUFFER = 0x8D41;
+inline constexpr GLenum COLOR_ATTACHMENT0 = 0x8CE0;
+inline constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
+inline constexpr GLenum DEPTH_COMPONENT = 0x1902;
+inline constexpr GLenum DEPTH_COMPONENT24 = 0x81A6;
+inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
 
 #define GENIE_GL_FUNCS(X) \
     X(void, Viewport, GLint, GLint, GLsizei, GLsizei) \
@@ -98,12 +113,15 @@ inline constexpr GLenum NO_ERROR_ = 0;
     X(void, ActiveTexture, GLenum) \
     X(void, TexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) \
     X(void, TexParameteri, GLenum, GLenum, GLint) \
+    X(void, TexImage3D, GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) \
+    X(void, TexSubImage3D, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*) \
     X(void, GenerateMipmap, GLenum) \
     X(void, GenBuffers, GLsizei, GLuint*) \
     X(void, DeleteBuffers, GLsizei, const GLuint*) \
     X(void, BindBuffer, GLenum, GLuint) \
     X(void, BufferData, GLenum, GLsizeiptr, const void*, GLenum) \
     X(void, BufferSubData, GLenum, GLintptr, GLsizeiptr, const void*) \
+    X(void, GetBufferSubData, GLenum, GLintptr, GLsizeiptr, void*) \
     X(void, GenVertexArrays, GLsizei, GLuint*) \
     X(void, DeleteVertexArrays, GLsizei, const GLuint*) \
     X(void, BindVertexArray, GLuint) \
@@ -127,9 +145,22 @@ inline constexpr GLenum NO_ERROR_ = 0;
     X(GLint, GetUniformLocation, GLuint, const GLchar*) \
     X(void, Uniform1i, GLint, GLint) \
     X(void, Uniform1f, GLint, GLfloat) \
+    X(void, Uniform2f, GLint, GLfloat, GLfloat) \
     X(void, Uniform3f, GLint, GLfloat, GLfloat, GLfloat) \
     X(void, Uniform4f, GLint, GLfloat, GLfloat, GLfloat, GLfloat) \
-    X(void, UniformMatrix4fv, GLint, GLsizei, GLboolean, const GLfloat*)
+    X(void, Uniform4fv, GLint, GLsizei, const GLfloat*) \
+    X(void, UniformMatrix4fv, GLint, GLsizei, GLboolean, const GLfloat*) \
+    X(void, FrontFace, GLenum) \
+    X(void, GenFramebuffers, GLsizei, GLuint*) \
+    X(void, DeleteFramebuffers, GLsizei, const GLuint*) \
+    X(void, BindFramebuffer, GLenum, GLuint) \
+    X(void, FramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint) \
+    X(GLenum, CheckFramebufferStatus, GLenum) \
+    X(void, GenRenderbuffers, GLsizei, GLuint*) \
+    X(void, DeleteRenderbuffers, GLsizei, const GLuint*) \
+    X(void, BindRenderbuffer, GLenum, GLuint) \
+    X(void, RenderbufferStorage, GLenum, GLenum, GLsizei, GLsizei) \
+    X(void, FramebufferRenderbuffer, GLenum, GLenum, GLenum, GLuint)
 
 #define GENIE_GL_DECLARE(ret, name, ...) using PFN_##name = ret(GENIE_GLAPI*)(__VA_ARGS__); extern PFN_##name name;
 GENIE_GL_FUNCS(GENIE_GL_DECLARE)

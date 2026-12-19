@@ -1,0 +1,210 @@
+#include "app/sound_system.h"
+
+#include "content/dbpf.h"
+#include "core/log.h"
+
+#include <algorithm>
+#include <chrono>
+
+namespace genie {
+
+namespace {
+constexpr size_t kCacheLimit = 96u * 1024u * 1024u; // decoded effect clips kept in memory
+
+const char* music_package(SoundSystem::Music m)
+{
+    switch (m) {
+    case SoundSystem::Music::MainMenu: return "Splash.package";
+    case SoundSystem::Music::Neighborhood: return "Neighborhood.package";
+    case SoundSystem::Music::CreateASim: return "CAS.package";
+    case SoundSystem::Music::Buy: return "Buy.package";
+    case SoundSystem::Music::Build: return "Build.package";
+    case SoundSystem::Music::None: break;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const PcmSound> decode_track(std::filesystem::path package, ResourceKey key)
+{
+    std::string error;
+    auto pkg = DbpfPackage::open(package, error);
+    if (!pkg) {
+        log::warn("Music: {}", error);
+        return nullptr;
+    }
+    const DbpfEntry* e = pkg->find(key);
+    if (!e) return nullptr;
+    auto data = pkg->read(*e, error);
+    if (!data) {
+        log::warn("Music {}: {}", key, error);
+        return nullptr;
+    }
+    auto pcm = decode_audio(*data, error);
+    if (!pcm) {
+        log::warn("Music {}: {}", key, error);
+        return nullptr;
+    }
+    return std::make_shared<const PcmSound>(std::move(*pcm));
+}
+} // namespace
+
+SoundSystem::SoundSystem(const ResourceIndex& resources, std::filesystem::path sound_folder)
+    : m_resources(resources), m_sound_folder(std::move(sound_folder)), m_library(resources)
+{
+}
+
+SoundSystem::~SoundSystem()
+{
+    if (m_pending.valid()) m_pending.wait();
+    m_mixer.close();
+}
+
+bool SoundSystem::open(std::string& error)
+{
+    return m_mixer.open(error);
+}
+
+std::shared_ptr<const PcmSound> SoundSystem::load(const ResourceKey& key)
+{
+    if (auto it = m_cache.find(key); it != m_cache.end()) {
+        m_lru.splice(m_lru.begin(), m_lru, it->second);
+        return it->second->second;
+    }
+    std::string error;
+    auto data = m_resources.read(key, error);
+    if (!data) {
+        log::debug("Sound {}: {}", key, error);
+        return nullptr;
+    }
+    auto pcm = decode_audio(*data, error);
+    if (!pcm) {
+        log::debug("Sound {}: {}", key, error);
+        return nullptr;
+    }
+    auto sound = std::make_shared<const PcmSound>(std::move(*pcm));
+    m_lru.emplace_front(key, sound);
+    m_cache[key] = m_lru.begin();
+    m_cache_bytes += sound->samples.size() * sizeof(int16_t);
+    while (m_cache_bytes > kCacheLimit && m_lru.size() > 1) {
+        auto& last = m_lru.back();
+        m_cache_bytes -= last.second->samples.size() * sizeof(int16_t);
+        m_cache.erase(last.first);
+        m_lru.pop_back();
+    }
+    return sound;
+}
+
+bool SoundSystem::has_event(uint32_t event_instance)
+{
+    return !m_library.clips(event_instance).empty();
+}
+
+int SoundSystem::play_clip(const ResourceKey& key, AudioMixer::Bus bus, float volume, float pan, bool loop, float pitch)
+{
+    if (!m_mixer.is_open()) return 0; // nothing would ever mix (and so end) it
+    auto sound = load(key);
+    if (!sound) return 0;
+    return m_mixer.play(std::move(sound), bus, volume, loop, pan, pitch);
+}
+
+int SoundSystem::play_event(uint32_t event_instance, AudioMixer::Bus bus, float volume, float pan, bool loop)
+{
+    auto clips = m_library.clips(event_instance);
+    if (clips.empty()) {
+        // Some events name a clip directly rather than through a hit list.
+        if (auto k = m_library.audio(event_instance, 0)) clips.push_back(*k);
+    }
+    if (clips.empty()) {
+        log::debug("No sound for event {:08X}", event_instance);
+        return 0;
+    }
+    log::debug("Sound event {:08X}: {} clip(s)", event_instance, clips.size());
+    std::uniform_int_distribution<size_t> pick(0, clips.size() - 1);
+    return play_clip(clips[pick(m_rng)], bus, volume, pan, loop);
+}
+
+std::vector<SoundSystem::Track> SoundSystem::tracks_for(Music music)
+{
+    std::vector<Track> out;
+    const char* name = music_package(music);
+    if (!name) return out;
+    const auto path = m_sound_folder / name;
+    std::string error;
+    auto pkg = DbpfPackage::open(path, error);
+    if (!pkg) {
+        log::info("No music for this screen ({})", error);
+        return out;
+    }
+    for (const auto& e : pkg->entries())
+        if (e.key.type == type_ids::Audio) out.push_back({path, e.key});
+    return out;
+}
+
+void SoundSystem::set_music(Music music)
+{
+    if (music == m_music) return;
+    m_music = music;
+    ++m_generation;
+    m_mixer.stop_music(1.5f);
+    m_playlist = tracks_for(music);
+    std::shuffle(m_playlist.begin(), m_playlist.end(), m_rng);
+    m_next_track = 0;
+    m_loop_single = m_playlist.size() == 1;
+    m_music_started = false;
+    if (!m_playlist.empty()) {
+        log::info("Music: {} track(s) from {}", m_playlist.size(), music_package(music));
+        start_next_track();
+    }
+}
+
+void SoundSystem::start_next_track()
+{
+    if (m_playlist.empty() || m_pending.valid() || !m_mixer.is_open()) return;
+    const Track t = m_playlist[m_next_track % m_playlist.size()];
+    ++m_next_track;
+    m_pending_generation = m_generation;
+    m_pending = std::async(std::launch::async, decode_track, t.package, t.key);
+}
+
+void SoundSystem::update()
+{
+    // The ambience, for what the camera sees now.
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = m_last_update == std::chrono::steady_clock::time_point{}
+        ? 0.0
+        : std::min(0.25, std::chrono::duration<double>(now - m_last_update).count());
+    m_last_update = now;
+    if (m_scene.where != m_ambience_where) {
+        // A different place: what was heard fades as the new place's sounds come up.
+        m_ambience.stop(1.0f);
+        m_ambience_where = m_scene.where;
+    }
+    if (m_scene.where != AmbienceScene::Where::None) {
+        m_ambience.update(dt, m_scene);
+        m_ambience_log += dt;
+        if (m_ambience_log >= 60.0) {
+            m_ambience_log = 0;
+            log::info("Ambience: {}", m_ambience.describe());
+        }
+    }
+
+    if (m_pending.valid() && m_pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto sound = m_pending.get();
+        if (m_pending_generation != m_generation) { // decoded for a screen we've since left
+            start_next_track();
+            return;
+        }
+        if (sound && !m_playlist.empty() && m_mixer.is_open()) {
+            m_mixer.play_music(std::move(sound), m_loop_single, 1.5f);
+            m_music_started = true;
+        } else if (!sound) {
+            m_playlist.clear(); // don't retry a track that won't decode every frame
+        }
+        return;
+    }
+    // A finished track: move on to the next one in the list.
+    if (m_music_started && !m_pending.valid() && m_mixer.music_id() == 0 && !m_playlist.empty())
+        start_next_track();
+}
+
+} // namespace genie

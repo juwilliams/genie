@@ -2,6 +2,7 @@
 
 #include "content/neighborhood.h"
 #include "content/resource_index.h"
+#include "app/menu_screens.h"
 #include "ui/ui_view.h"
 
 #include <array>
@@ -21,6 +22,10 @@ public:
     // Attaches to a loaded main menu view and shows `hoods` (already filtered).
     bool attach(ui::View& menu, std::vector<Neighborhood> hoods, std::string& error);
 
+    // Plays the tiles' preview videos.
+    void update(double dt);
+    // Where the menu is drawn (its root's top left, in logical units).
+    void set_origin(float x, float y);
     void draw();
     void on_mouse_move(float x, float y);
     void on_mouse_down(float x, float y);
@@ -44,6 +49,9 @@ private:
     static constexpr uint32_t kIconNameId = 0xA5;
 
     void refresh();
+    // Each tile's preview video (<prefix>_Neighborhood.reia), over its still picture.
+    std::array<std::unique_ptr<VideoTexture>, kIcons> m_videos;
+    float m_origin_x = 0, m_origin_y = 0;
 
     gfx::Renderer2D* m_renderer;
     const ResourceIndex& m_resources;

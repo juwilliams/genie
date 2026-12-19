@@ -57,6 +57,41 @@ struct ModelLibrary::Affine {
     {
         for (int r = 0; r < 3; ++r) out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2];
     }
+
+    // Back to a translation and rotation (the rotation part is orthonormal).
+    sg::Transform transform() const
+    {
+        sg::Transform t;
+        for (int r = 0; r < 3; ++r) t.t[r] = m[r][3];
+        const float trace = m[0][0] + m[1][1] + m[2][2];
+        float* q = t.q;
+        if (trace > 0) {
+            const float s = std::sqrt(trace + 1.0f) * 2;
+            q[3] = 0.25f * s;
+            q[0] = (m[2][1] - m[1][2]) / s;
+            q[1] = (m[0][2] - m[2][0]) / s;
+            q[2] = (m[1][0] - m[0][1]) / s;
+        } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+            const float s = std::sqrt(1.0f + m[0][0] - m[1][1] - m[2][2]) * 2;
+            q[3] = (m[2][1] - m[1][2]) / s;
+            q[0] = 0.25f * s;
+            q[1] = (m[0][1] + m[1][0]) / s;
+            q[2] = (m[0][2] + m[2][0]) / s;
+        } else if (m[1][1] > m[2][2]) {
+            const float s = std::sqrt(1.0f + m[1][1] - m[0][0] - m[2][2]) * 2;
+            q[3] = (m[0][2] - m[2][0]) / s;
+            q[0] = (m[0][1] + m[1][0]) / s;
+            q[1] = 0.25f * s;
+            q[2] = (m[1][2] + m[2][1]) / s;
+        } else {
+            const float s = std::sqrt(1.0f + m[2][2] - m[0][0] - m[1][1]) * 2;
+            q[3] = (m[1][0] - m[0][1]) / s;
+            q[0] = (m[0][2] + m[2][0]) / s;
+            q[1] = (m[1][2] + m[2][1]) / s;
+            q[2] = 0.25f * s;
+        }
+        return t;
+    }
 };
 
 namespace {
@@ -73,6 +108,21 @@ std::string lower(std::string s)
 {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+// A sink's "objectCutout" data list entry: a list holding one item, named
+// for the mask texture. Found in the raw resource, as the data list readers
+// skip values: name, item count, then the item's type and name.
+std::string cutout_mask(const std::vector<uint8_t>& cres)
+{
+    static constexpr std::string_view tag = "\x0C" "objectCutout";
+    auto at = std::search(cres.begin(), cres.end(), tag.begin(), tag.end());
+    if (at == cres.end()) return {};
+    size_t i = static_cast<size_t>(at - cres.begin()) + tag.size();
+    if (i + 6 > cres.size() || cres[i] != 1 || cres[i + 1] != 0 || cres[i + 2] != 0 || cres[i + 3] != 0) return {};
+    const size_t length = cres[i + 5];
+    if (length == 0 || length >= 0x80 || i + 6 + length > cres.size()) return {};
+    return std::string(reinterpret_cast<const char*>(&cres[i + 6]), length);
 }
 
 bool truthy(const std::string* v)
@@ -121,6 +171,29 @@ std::shared_ptr<const Model> ModelLibrary::load_local(const DbpfPackage& package
     return load_with(&package, cres_name, sg::kLocalGroup, error);
 }
 
+std::shared_ptr<const Model> ModelLibrary::load_shape(const std::string& shpe_name, std::string& error)
+{
+    auto model = std::make_shared<Model>();
+    model->name = shpe_name;
+    if (!add_shape(*model, key_from_name(shpe_name, group_ids::Scenegraph, type_ids::ScenegraphShpe), Affine{}, error)) return nullptr;
+    if (model->meshes.empty()) {
+        error = std::format("{}: no drawable meshes", shpe_name);
+        return nullptr;
+    }
+    bool first = true;
+    for (const auto& mesh : model->meshes) {
+        for (size_t i = 0; i + 8 <= mesh.vertices.size(); i += 8) {
+            for (int k = 0; k < 3; ++k) {
+                const float v = mesh.vertices[i + k];
+                model->bounds_min[k] = first ? v : std::min(model->bounds_min[k], v);
+                model->bounds_max[k] = first ? v : std::max(model->bounds_max[k], v);
+            }
+            first = false;
+        }
+    }
+    return model;
+}
+
 std::shared_ptr<const Model> ModelLibrary::load_with(const DbpfPackage* local, const std::string& cres_name, uint32_t group, std::string& error)
 {
     const std::string id = lower(cres_name) + (local ? "@" + local->path().generic_string() : std::string{});
@@ -145,11 +218,13 @@ std::shared_ptr<const Model> ModelLibrary::load_with(const DbpfPackage* local, c
     m_local = local;
 
     std::string e;
-    auto c = read_collection(key_from_name(cres_name, group, type_ids::ScenegraphCres), e);
+    const auto data = read(key_from_name(cres_name, group, type_ids::ScenegraphCres), e, m_local);
+    auto c = data ? sg::Collection::parse(*data, e) : std::nullopt;
     if (!c) return fail(std::format("{}: {}", cres_name, e));
 
     auto model = std::make_shared<Model>();
     model->name = cres_name;
+    model->cutout = cutout_mask(*data);
     std::string shape_error;
     add_collection(*model, *c, group, Affine{}, 0, shape_error);
     if (model->meshes.empty()) {
@@ -184,7 +259,8 @@ bool ModelLibrary::add_collection(Model& model, const sg::Collection& c, uint32_
     return true;
 }
 
-void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Block& node, uint32_t group, const Affine& parent, int depth, std::string& error)
+void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Block& node, uint32_t group, const Affine& parent, int depth, std::string& error,
+    int joint)
 {
     if (depth > kMaxDepth) return;
     for (const sg::Ref& ref : node.children) {
@@ -202,19 +278,27 @@ void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Blo
 
         const Affine m = child.has_transform ? parent * Affine::from(child.transform) : parent;
         switch (child.type) {
-        case sg::block::ShapeRefNode:
+        case sg::block::ShapeRefNode: {
+            // A shape node can be a joint too (a door's leaf hung on one).
+            const int own = child.bone_id >= 0 && child.bone_id < 1024 ? child.bone_id : joint;
             for (const sg::Ref& shape : child.shapes) {
                 if (const auto key = c.link(shape, group); key && key->type == type_ids::ScenegraphShpe) {
                     std::string e;
-                    if (!add_shape(model, *key, m, e) && error.empty()) error = e;
+                    if (!add_shape(model, *key, m, e, own) && error.empty()) error = e;
                 }
             }
-            add_tree(model, c, child, group, m, depth + 1, error);
+            add_tree(model, c, child, group, m, depth + 1, error, own);
             break;
+        }
         case sg::block::TransformNode:
+            if (!child.name.empty()) model.nodes.emplace(lower(child.name), m.transform());
+            // Shapes under a joint move with it (a door's leaf under its hinge).
+            add_tree(model, c, child, group, m, depth + 1, error, child.bone_id >= 0 && child.bone_id < 1024 ? child.bone_id : joint);
+            break;
         case sg::block::LightRefNode:
+        case sg::block::ViewerRefNodeRecursive:
         case sg::block::ResourceNode:
-            add_tree(model, c, child, group, m, depth + 1, error);
+            add_tree(model, c, child, group, m, depth + 1, error, joint);
             break;
         default:
             break;
@@ -222,7 +306,7 @@ void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Blo
     }
 }
 
-bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const Affine& m, std::string& error)
+bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const Affine& m, std::string& error, int joint)
 {
     auto shape_c = read_collection(shape_key, error);
     if (!shape_c) return false;
@@ -261,6 +345,9 @@ bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const A
             continue;
         }
 
+        // A mirror's reflection camera is bounded by a box: a helper, not drawn.
+        if (lower(name).find("boundingbox") != std::string::npos) continue;
+
         for (const sg::Primitive& p : data->primitives) {
             const std::string* material_name = nullptr;
             for (const auto& [prim, mat] : shape->bindings) {
@@ -272,6 +359,8 @@ bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const A
             if (!material_name) continue; // unbound primitives (shadows, bounds) are not drawn
 
             ModelMesh mesh;
+            mesh.part = p.name;
+            mesh.geometry = name;
             mesh.material = material(*material_name, group);
             if (!mesh.material.visible) continue;
             const size_t vcount = p.positions.size() / 3;
@@ -291,17 +380,178 @@ bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const A
                     // Roof atlas covers the largest lot (64 cells) in model space.
                     v[6] = p.positions[i * 3] / kImposterSize;
                     v[7] = -p.positions[i * 3 + 1] / kImposterSize;
+                } else if (mesh.material.vertex_alpha) {
+                    // Without vertex colours, a faint shadow.
+                    v[6] = p.alphas.empty() ? 0.3f : p.alphas[i];
+                    v[7] = 0;
                 } else if (!p.uvs.empty()) {
                     v[6] = p.uvs[i * 2];
                     v[7] = p.uvs[i * 2 + 1];
                 }
             }
             mesh.indices = p.indices;
+            if (p.rigid_joint >= 0) {
+                mesh.joints.assign(1, p.rigid_joint);
+            } else if (joint >= 0 && p.bones.empty()) {
+                mesh.joints.assign(1, static_cast<int16_t>(joint));
+            } else if (p.bones.size() == vcount * 4 && p.weights.size() == vcount * 4 && vcount > 0) {
+                // Each vertex's heaviest joint: objects move their parts rigidly.
+                mesh.joints.resize(vcount);
+                bool same = true;
+                for (size_t i = 0; i < vcount; ++i) {
+                    int16_t best = -1;
+                    float best_w = -1;
+                    for (int k = 0; k < 4; ++k) {
+                        if (p.bones[i * 4 + k] >= 0 && p.weights[i * 4 + k] > best_w) {
+                            best = p.bones[i * 4 + k];
+                            best_w = p.weights[i * 4 + k];
+                        }
+                    }
+                    mesh.joints[i] = best;
+                    same = same && best == mesh.joints[0];
+                }
+                if (same) mesh.joints.resize(1);
+            }
             model.meshes.push_back(std::move(mesh));
             any = true;
         }
     }
     return any;
+}
+
+ModelMaterial material_from_definition(const sg::Block& block, const std::string& name)
+{
+    ModelMaterial out;
+    const sg::Block* b = &block;
+    const std::string stripped = name;
+    if (const std::string* tex = b->property("stdMatBaseTextureName"); tex && !tex->empty()) {
+        out.texture = sg::strip_name_prefix(*tex);
+        if (!ends_with(lower(out.texture), "_txtr")) out.texture += "_txtr";
+    } else if (!b->property("stdMatBaseTextureName")) {
+        // Only fall back to the block's texture list when it holds a base
+        // texture: glass lists just its reflection cube map, which is not
+        // a picture to paint on the surface.
+        const std::string* cube = b->property("stdMatEnvCubeTextureName");
+        for (const std::string& t : b->textures) {
+            const std::string n = lower(sg::strip_name_prefix(t));
+            if (n.find("envcube") != std::string::npos || (cube && n.starts_with(lower(sg::strip_name_prefix(*cube))))) continue;
+            out.texture = sg::strip_name_prefix(t);
+            if (!ends_with(lower(out.texture), "_txtr")) out.texture += "_txtr";
+            break;
+        }
+    }
+    out.alpha_test = truthy(b->property("stdMatAlphaTestEnabled"));
+    if (const std::string* ref = b->property("stdMatAlphaRefValue")) {
+        char* end = nullptr;
+        const float v = std::strtof(ref->c_str(), &end);
+        if (end != ref->c_str()) out.alpha_ref = std::clamp(v > 1.0f ? v / 255.0f : v, 0.0f, 1.0f);
+    }
+    if (const std::string* blend = b->property("stdMatAlphaBlendMode")) {
+        const std::string mode = lower(*blend);
+        if (mode == "blend") out.blend = ModelMaterial::Blend::Alpha;
+        else if (mode.find("add") != std::string::npos) out.blend = ModelMaterial::Blend::Additive;
+    }
+    const std::string type = lower(b->material_type);
+    // Types named for alpha ("PhongTextureAlpha", "TextureAlpha", ...) are
+    // alpha blended when no blend mode says otherwise. Vertex alpha is below.
+    const bool has_mode = b->property("stdMatAlphaBlendMode") != nullptr;
+    const bool implied_alpha = !has_mode && type.find("alpha") != std::string::npos && type != "vertexalpha" &&
+                               type != "additivetexturealphablend";
+    out.visible = type != "null";
+    // Lot imposter materials name their texture by convention instead of
+    // by property: pre-lit atlases stored next to the imposter model. They are
+    // drawn as the game's imposters.matShad draws them: the textures are
+    // renders of the lot with pre-multiplied alpha and no mipmaps.
+    const std::string* page = b->property("page");
+    if (type == "imposterwallmaterial" || type == "imposterdualpackedslicematerial") {
+        const bool wall = type == "imposterwallmaterial";
+        out.texture = std::format("{}_{}_txtr", wall ? "walls" : "slices", page ? *page : "0");
+        // Walls keep texels above 64/255 and slices above 127/255, then blend
+        // what is kept so window glass and edges stay soft.
+        out.alpha_test = true;
+        out.alpha_ref = wall ? 64.0f / 255.0f : 127.0f / 255.0f;
+        out.blend = ModelMaterial::Blend::Premultiplied;
+        out.blend_with_opaque = true;
+        out.filter = ModelMaterial::Filter::Point;
+        out.lighting = false;
+        out.cull_back_faces = true;
+    } else if (type == "imposterroofmaterial") {
+        out.texture = "roofs_txtr";
+        out.position_uv = true;
+        out.lighting = false;
+        out.filter = ModelMaterial::Filter::Bilinear;
+        out.clamp_uv = true;
+        // Roof imposters are single-sided and drawn from both sides.
+    } else if (type == "imposterterrainmaterial") {
+        out.texture = "terrain_txtr";
+        out.lighting = false;
+        out.depth_bias = 1;
+        out.blend = ModelMaterial::Blend::Premultiplied; // transparent where the lot keeps the neighborhood ground
+        out.filter = ModelMaterial::Filter::Bilinear;
+        out.clamp_uv = true;
+    }
+    if (const std::string* lit = b->property("stdMatLightingEnabled")) out.lighting = truthy(lit);
+    if (const std::string* diff = b->property("stdMatDiffCoef")) {
+        float rgb[4] = {1, 1, 1, 1};
+        const char* p = diff->c_str();
+        int read = 0;
+        for (; read < 4; ++read) {
+            char* end = nullptr;
+            rgb[read] = std::strtof(p, &end);
+            if (end == p) break;
+            p = *end == ',' ? end + 1 : end;
+        }
+        // Some materials keep their diffuse divided down, with the factor to
+        // undo it beside it (0.47 with 2.1 is about 1).
+        float scale = 1;
+        if (const std::string* inv = b->property("deprecatedStdMatInvDiffuseCoeffMultiplier")) {
+            char* end = nullptr;
+            const float v = std::strtof(inv->c_str(), &end);
+            if (end != inv->c_str() && v > 0) scale = v;
+        }
+        if (read >= 3) {
+            for (int i = 0; i < 3; ++i) out.diffuse[i] = std::clamp(rgb[i] * scale, 0.0f, 1.0f);
+        }
+        // Older material types named for alpha (PhongAlpha glass and the
+        // like) are see-through by their diffuse alpha.
+        if (read == 4 && implied_alpha) out.alpha_multiplier = std::clamp(rgb[3], 0.0f, 1.0f);
+    }
+    // Older material types name no blend mode; their type says how they draw.
+    if (implied_alpha) out.blend = ModelMaterial::Blend::Alpha;
+    if (!has_mode && type == "additivetextureblend") out.blend = ModelMaterial::Blend::Additive;
+    // Animated water (bath and sink water) is see-through.
+    if (type.starts_with("water") && out.blend == ModelMaterial::Blend::None) out.blend = ModelMaterial::Blend::Alpha;
+    // "TextureAlpha" materials (ground shadows under some objects) are unlit.
+    if (type == "texturealpha" && !b->property("stdMatLightingEnabled")) out.lighting = false;
+    // "VertexAlpha" materials (ground and wall shadows under counters and the
+    // like) fade by the geometry's vertex alpha, whatever their blend mode says.
+    if (type == "vertexalpha") {
+        out.blend = ModelMaterial::Blend::Alpha;
+        out.vertex_alpha = out.texture.empty();
+    }
+    // Untextured blended surfaces (window glass) take their see-through
+    // amount from the untextured diffuse alpha.
+    if (out.blend == ModelMaterial::Blend::Alpha && out.texture.empty()) {
+        const std::string* untextured = b->property("stdMatUntexturedDiffAlpha");
+        if (untextured) {
+            char* end = nullptr;
+            const float v = std::strtof(untextured->c_str(), &end);
+            if (end != untextured->c_str()) out.alpha_multiplier = std::clamp(v, 0.0f, 1.0f);
+        }
+    }
+    if (const std::string* mul = b->property("stdMatAlphaMultiplier")) {
+        char* end = nullptr;
+        const float v = std::strtof(mul->c_str(), &end);
+        if (end != mul->c_str()) out.alpha_multiplier *= std::clamp(v, 0.0f, 1.0f);
+    }
+    // Light glows and light cones are additive night effects that the game
+    // only shows while a light is on.
+    const std::string lname = lower(stripped);
+    const bool glow_name = lname.find("glow") != std::string::npos || lname.find("_lit") != std::string::npos ||
+                           lname.find("volumelight") != std::string::npos;
+    if (type == "additivetexturealphablend" || (out.blend == ModelMaterial::Blend::Additive && glow_name))
+        out.night_only = true;
+    return out;
 }
 
 ModelMaterial ModelLibrary::material(const std::string& name, uint32_t group)
@@ -317,66 +567,9 @@ ModelMaterial ModelLibrary::material(const std::string& name, uint32_t group)
     if (!c && group != group_ids::Scenegraph) c = read_collection(key_from_name(stripped, group_ids::Scenegraph, type_ids::ScenegraphTxmt), e);
     if (group == sg::kLocalGroup) out.local = m_local;
     if (const sg::Block* b = c ? c->first(sg::block::Material) : nullptr) {
-        if (const std::string* tex = b->property("stdMatBaseTextureName"); tex && !tex->empty()) {
-            out.texture = sg::strip_name_prefix(*tex);
-            if (!ends_with(lower(out.texture), "_txtr")) out.texture += "_txtr";
-        } else if (!b->textures.empty()) {
-            out.texture = sg::strip_name_prefix(b->textures.front());
-            if (!ends_with(lower(out.texture), "_txtr")) out.texture += "_txtr";
-        }
-        out.alpha_test = truthy(b->property("stdMatAlphaTestEnabled"));
-        if (const std::string* ref = b->property("stdMatAlphaRefValue")) {
-            char* end = nullptr;
-            const float v = std::strtof(ref->c_str(), &end);
-            if (end != ref->c_str()) out.alpha_ref = std::clamp(v > 1.0f ? v / 255.0f : v, 0.0f, 1.0f);
-        }
-        if (const std::string* blend = b->property("stdMatAlphaBlendMode")) {
-            const std::string mode = lower(*blend);
-            if (mode == "blend") out.blend = ModelMaterial::Blend::Alpha;
-            else if (mode.find("add") != std::string::npos) out.blend = ModelMaterial::Blend::Additive;
-        }
-        const std::string type = lower(b->material_type);
-        out.visible = type != "null";
-        // Lot imposter materials name their texture by convention instead of
-        // by property: pre-lit atlases stored next to the imposter model.
-        const std::string* page = b->property("page");
-        if (type == "imposterwallmaterial" || type == "imposterdualpackedslicematerial") {
-            out.texture = std::format("{}_{}_txtr", type == "imposterwallmaterial" ? "walls" : "slices", page ? *page : "0");
-            out.alpha_test = true;
-            out.alpha_ref = 0.5f;
-            out.lighting = false;
-            out.cull_back_faces = true;
-        } else if (type == "imposterroofmaterial") {
-            out.texture = "roofs_txtr";
-            out.position_uv = true;
-            out.lighting = false;
-            out.cull_back_faces = true;
-        } else if (type == "imposterterrainmaterial") {
-            out.texture = "terrain_txtr";
-            out.lighting = false;
-            out.depth_bias = 1;
-            out.blend = ModelMaterial::Blend::Premultiplied; // transparent where the lot keeps the neighborhood ground
-        }
-        if (const std::string* lit = b->property("stdMatLightingEnabled")) out.lighting = truthy(lit);
-        if (const std::string* diff = b->property("stdMatDiffCoef")) {
-            float rgb[3] = {1, 1, 1};
-            const char* p = diff->c_str();
-            int read = 0;
-            for (; read < 3; ++read) {
-                char* end = nullptr;
-                rgb[read] = std::strtof(p, &end);
-                if (end == p) break;
-                p = *end == ',' ? end + 1 : end;
-            }
-            if (read == 3) {
-                for (int i = 0; i < 3; ++i) out.diffuse[i] = std::clamp(rgb[i], 0.0f, 1.0f);
-            }
-        }
-        if (const std::string* mul = b->property("stdMatAlphaMultiplier")) {
-            char* end = nullptr;
-            const float v = std::strtof(mul->c_str(), &end);
-            if (end != mul->c_str()) out.alpha_multiplier = std::clamp(v, 0.0f, 1.0f);
-        }
+        const DbpfPackage* local = out.local;
+        out = material_from_definition(*b, stripped);
+        out.local = local;
     }
     m_materials[id] = out;
     return out;

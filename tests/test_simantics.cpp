@@ -1,0 +1,372 @@
+#include "test_framework.h"
+
+#include "content/behavior.h"
+#include "content/dbpf.h"
+#include "content/object_interactions.h"
+#include "content/resource_index.h"
+#include "content/simantics.h"
+
+#include <cstring>
+#include <map>
+#include <vector>
+
+using namespace genie;
+
+namespace {
+
+void at32(std::vector<uint8_t>& v, size_t at, uint32_t x)
+{
+    if (v.size() < at + 4) v.resize(at + 4);
+    for (int i = 0; i < 4; ++i) v[at + static_cast<size_t>(i)] = static_cast<uint8_t>(x >> (8 * i));
+}
+void add16(std::vector<uint8_t>& v, uint16_t x) { v.push_back(static_cast<uint8_t>(x)); v.push_back(static_cast<uint8_t>(x >> 8)); }
+
+// An uncompressed DBPF 1.1 package holding the given resources.
+std::vector<uint8_t> package_of(const std::vector<std::pair<ResourceKey, std::vector<uint8_t>>>& resources)
+{
+    std::vector<uint8_t> f(96, 0);
+    std::memcpy(f.data(), "DBPF", 4);
+    at32(f, 4, 1);
+    at32(f, 8, 1);
+    at32(f, 0x20, 7);
+    std::vector<std::pair<uint32_t, uint32_t>> places;
+    for (const auto& [key, data] : resources) {
+        places.emplace_back(static_cast<uint32_t>(f.size()), static_cast<uint32_t>(data.size()));
+        f.insert(f.end(), data.begin(), data.end());
+    }
+    const uint32_t index = static_cast<uint32_t>(f.size());
+    for (size_t i = 0; i < resources.size(); ++i) {
+        const ResourceKey& k = resources[i].first;
+        for (uint32_t x : {k.type, k.group, k.instance, places[i].first, places[i].second}) at32(f, f.size(), x);
+    }
+    const uint32_t count = static_cast<uint32_t>(resources.size());
+    at32(f, 0x24, count);
+    at32(f, 0x28, index);
+    at32(f, 0x2C, count * 20);
+    at32(f, 0x3C, 1);
+    return f;
+}
+
+struct Node {
+    uint16_t opcode;
+    uint16_t on_true, on_false;
+    std::vector<uint8_t> operands;
+};
+
+// A behaviour script: wide (0x8007) or byte-target (0x8005) instructions.
+std::vector<uint8_t> script(const char* name, uint16_t format, uint8_t args, uint8_t locals, const std::vector<Node>& code)
+{
+    std::vector<uint8_t> d(64, 0);
+    std::memcpy(d.data(), name, std::strlen(name));
+    add16(d, format);
+    add16(d, static_cast<uint16_t>(code.size()));
+    d.push_back(0);
+    d.push_back(args);
+    d.push_back(locals);
+    d.push_back(0);
+    at32(d, d.size(), 0);
+    for (const Node& n : code) {
+        add16(d, n.opcode);
+        if (format >= 0x8007) {
+            add16(d, n.on_true);
+            add16(d, n.on_false);
+        } else {
+            d.push_back(static_cast<uint8_t>(n.on_true));
+            d.push_back(static_cast<uint8_t>(n.on_false));
+        }
+        d.push_back(0); // node version
+        std::vector<uint8_t> ops = n.operands;
+        ops.resize(16, 0);
+        d.insert(d.end(), ops.begin(), ops.end());
+    }
+    return d;
+}
+
+// Expression operands: lhs, rhs, signed, operator, lhs source, rhs source.
+std::vector<uint8_t> expression(uint16_t lhs, uint16_t rhs, uint8_t op, uint8_t lhs_source, uint8_t rhs_source)
+{
+    return {static_cast<uint8_t>(lhs), static_cast<uint8_t>(lhs >> 8), static_cast<uint8_t>(rhs), static_cast<uint8_t>(rhs >> 8), 0, op,
+        lhs_source, rhs_source};
+}
+
+constexpr uint8_t kGreater = 0, kEquals = 2, kAssign = 5;
+constexpr uint8_t kLiteral = 7, kParam = 9, kLocal = 25, kConstant = 26, kMyData = 3;
+constexpr uint16_t T = BehaviorInstruction::kReturnTrue, F = BehaviorInstruction::kReturnFalse;
+constexpr uint32_t kGroup = 0x7F001234;
+
+} // namespace
+
+TEST_CASE("behaviour scripts and constants parse, old byte targets included")
+{
+    std::string error;
+    const auto wide = Behavior::parse(script("Wide", 0x8007, 1, 2, {{0x0002, 1, F, expression(0, 1, kEquals, kParam, kLiteral)}, {0x0002, T, F, {}}}), error);
+    CHECK(wide.has_value());
+    CHECK(wide->name == "Wide");
+    CHECK(wide->arg_count == 1);
+    CHECK(wide->local_count == 2);
+    CHECK(wide->code.size() == 2);
+    CHECK(wide->code[0].on_true == 1);
+    CHECK(wide->code[0].on_false == F);
+    CHECK(wide->code[0].operand16(2) == 1);
+    // Byte targets: 0xFD error, 0xFE true, 0xFF false.
+    const auto narrow = Behavior::parse(script("Narrow", 0x8005, 0, 0, {{0x0002, 0xFE, 0xFF, {}}, {0x0002, 0xFD, 0, {}}}), error);
+    CHECK(narrow.has_value());
+    CHECK(narrow->code[0].on_true == T);
+    CHECK(narrow->code[0].on_false == F);
+    CHECK(narrow->code[1].on_true == BehaviorInstruction::kError);
+    CHECK(narrow->code[1].on_false == 0);
+    // Cut short, it is refused.
+    auto cut = script("Cut", 0x8007, 0, 0, {{0x0002, T, F, {}}});
+    cut.resize(cut.size() - 5);
+    CHECK(!Behavior::parse(cut, error).has_value());
+
+    std::vector<uint8_t> bcon(64, 0);
+    std::memcpy(bcon.data(), "Tuning", 6);
+    bcon.push_back(3);
+    bcon.push_back(0);
+    for (uint16_t v : {7, 0xFFFF, 300}) add16(bcon, v);
+    const auto constants = BehaviorConstants::parse(bcon, error);
+    CHECK(constants.has_value());
+    CHECK(constants->values.size() == 3);
+    CHECK(constants->values[1] == -1);
+    CHECK(constants->values[2] == 300);
+}
+
+TEST_CASE("the script interpreter runs expressions, calls and constants, and owns up to what it can't do")
+{
+    std::vector<uint8_t> bcon(64, 0);
+    bcon.push_back(2);
+    bcon.push_back(0);
+    add16(bcon, 10);
+    add16(bcon, 4);
+
+    // Global 0x100: local0 := param0; true when local0 > 3.
+    const auto above_three = script("Above Three", 0x8007, 1, 1,
+        {{0x0002, 1, F, expression(0, 0, kAssign, kLocal, kParam)}, {0x0002, T, F, expression(0, 3, kGreater, kLocal, kLiteral)}});
+    // Private 0x1000: calls 0x100 with the literal argument 5.
+    const auto calls_with_five = script("Five", 0x8007, 0, 0, {{0x0100, T, F, {5, 0, 0, 0, 0, 0, 0, 0}}});
+    // Private 0x1001: calls 0x100 with 2, in a byte-target script.
+    const auto calls_with_two = script("Two", 0x8005, 0, 0, {{0x0100, 0xFE, 0xFF, {2, 0, 0, 0, 0, 0, 0, 0}}});
+    // Private 0x1002: my data 3 == constant (table 0 key 1, the private BCON 0x1000).
+    const auto data_matches = script("Data", 0x8007, 0, 0, {{0x0002, T, F, expression(3, 1, kEquals, kMyData, kConstant)}});
+    // Private 0x1003: a primitive the interpreter doesn't know.
+    const auto unknown_prim = script("Odd", 0x8007, 0, 0, {{0x00EE, T, F, {}}});
+    // Private 0x1005: the next object of GUID 0xABCD1234 after the stack
+    // object, then true when that is object 5.
+    const auto next_of_type = script("Next", 0x8007, 0, 0,
+        {{0x001F, 1, F, {0x34, 0x12, 0xCD, 0xAB, 0x04}}, {0x0002, T, F, expression(0, 5, kEquals, 10 /* stack object id */, kLiteral)}});
+    // Private 0x1004: loops forever.
+    const auto loops = script("Loop", 0x8007, 0, 0, {{0x0002, 0, 0, expression(0, 0, kEquals, kLiteral, kLiteral)}});
+
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({
+                                            {ResourceKey{type_ids::Behavior, group_ids::GlobalBehavior, 0x100, 0}, above_three},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, calls_with_five},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, calls_with_two},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1002, 0}, data_matches},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1003, 0}, unknown_prim},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1004, 0}, loops},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1005, 0}, next_of_type},
+                                            {ResourceKey{type_ids::BehaviorConstants, kGroup, 0x1000, 0}, bcon},
+                                        }),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+
+    VmObject me, owner;
+    me.id = 1;
+    me.data.assign(20, 0);
+    owner.id = 2;
+    owner.private_group = kGroup;
+    VmObject lamp, chair;
+    lamp.id = 4;
+    lamp.guid = 0x11111111;
+    chair.id = 5;
+    chair.guid = 0xABCD1234;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &owner}, {4, &lamp}, {5, &chair}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+
+    const int16_t args[] = {9};
+    CHECK(vm.run(0x100, me, owner, 2, args) == SimAntics::Result::True);
+    CHECK(vm.run(0x1000, me, owner, 2) == SimAntics::Result::True);
+    CHECK(vm.run(0x1001, me, owner, 2) == SimAntics::Result::False);
+    CHECK(vm.run(0x1002, me, owner, 2) == SimAntics::Result::False);
+    me.data[3] = 4;
+    CHECK(vm.run(0x1002, me, owner, 2) == SimAntics::Result::True);
+    CHECK(vm.run(0x1003, me, owner, 2) == SimAntics::Result::Unknown);
+    CHECK(!vm.unknown_reason().empty());
+    CHECK(vm.run(0x1004, me, owner, 2) == SimAntics::Result::Unknown);
+    CHECK(vm.run(0x1999, me, owner, 2) == SimAntics::Result::Unknown);
+    CHECK(vm.unknown_reason().find("not found") != std::string::npos);
+    vm.object_ids = {1, 2, 4, 5};
+    CHECK(vm.run(0x1005, me, owner, 2) == SimAntics::Result::True);  // finds the chair past the lamp
+    CHECK(vm.run(0x1005, me, owner, 5) == SimAntics::Result::False); // nothing after it
+}
+
+TEST_CASE("menu entries keep each interaction's check script")
+{
+    std::vector<InteractionEntry> entries(3);
+    entries[0].action = 0x1000; entries[0].guard = 0x1001; entries[0].flags = 0x0C00; entries[0].name_index = 0;
+    entries[1].action = 0x1002; entries[1].guard = 0;      entries[1].flags = 0x0C00; entries[1].name_index = 0;
+    entries[2].action = 0x1003; entries[2].guard = 0x1004; entries[2].flags = 0x8C00; entries[2].name_index = 1;
+    StringTable names;
+    for (const char* n : {"Sit", "Secret"}) names.entries.push_back({1, n, {}});
+    const auto menu = menu_entries(entries, names, true);
+    CHECK(menu.size() == 2); // both "Sit"s, not the hidden one
+    CHECK(menu[0].guard == 0x1001);
+    CHECK(menu[1].action == 0x1002);
+    CHECK(menu_names(entries, names, true).size() == 1);
+}
+
+TEST_CASE("planning an interaction lists its animations, through what it can't run yet")
+{
+    // Private 0x1000: an unknown primitive (taken to succeed), Animate Object
+    // index 1 on the stack object, then Animate Sim index 0 with the object's
+    // half (operand 8 flag 0x01), then a call to 0x1001 with literal 1.
+    const auto action = script("Do It", 0x8007, 0, 0,
+        {{0x00EE, 1, F, {}},
+            {0x0069, 2, F, {1, 0, 0, 0x20, 0, 0, 10 /* stack object id */, 0}},
+            {0x006A, 3, F, {0, 0, 0, 0x20, 0, 0, 0x81, 0, 0x01}},
+            {0x1001, T, F, {7, 1, 0, 7, 0, 0, 7, 0, 0, 7, 0, 0, 1}}});
+    // Private 0x1001: Animate Sim with the index in parameter 0 (flag 0x04).
+    const auto by_index = script("By Index", 0x8007, 1, 0, {{0x006A, T, F, {0, 0, 0x04, 0x20, 0, 0, 0x81, 0, 0}}});
+    // Private 0x1002: loops on one animation forever.
+    const auto forever = script("Loop", 0x8007, 0, 0,
+        {{0x006A, 1, 1, {2, 0, 0, 0x20, 0, 0, 0x81, 0, 0}}, {0x0002, 0, 0, expression(0, 0, kEquals, kLiteral, kLiteral)}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, action},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, by_index},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1002, 0}, forever},
+                                        }),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, owner;
+    me.id = 1;
+    owner.id = 2;
+    owner.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &owner}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    const std::map<uint16_t, std::vector<std::string>> lists{
+        {0x81, {"a2o-thing-start", "a2o-thing-use", "a2o-thing-loop"}}, {0x86, {"o2a-thing-start", "o-thing-open"}}};
+    auto names = [&](uint32_t group, uint16_t table, uint16_t i) -> std::string {
+        if (group != kGroup) return {};
+        auto it = lists.find(table);
+        return it != lists.end() && i < it->second.size() ? it->second[i] : std::string{};
+    };
+    auto plan = vm.plan(0x1000, me, owner, 2, names);
+    CHECK(plan.complete);
+    CHECK(plan.assumed == 1);
+    CHECK(plan.steps.size() == 3);
+    if (plan.steps.size() == 3) {
+        CHECK(plan.steps[0].sim_animation.empty());
+        CHECK(plan.steps[0].object_animation == "o-thing-open");
+        CHECK(plan.steps[1].sim_animation == "a2o-thing-start");
+        CHECK(plan.steps[1].object_animation == "o2a-thing-start");
+        CHECK(plan.steps[2].sim_animation == "a2o-thing-use");
+        CHECK(plan.steps[2].object_animation.empty());
+    }
+    auto looped = vm.plan(0x1002, me, owner, 2, names, 4);
+    CHECK(!looped.complete);
+    CHECK(looped.steps.size() == 4);
+    // Checks still refuse to guess.
+    CHECK(vm.run(0x1000, me, owner, 2) == SimAntics::Result::Unknown);
+}
+
+TEST_CASE("Sims' relationships come from the neighbourhood's SREL records, by neighbor id")
+{
+    // A Sim description (version 0x20): person data, then its instance and GUID.
+    auto description = [](uint16_t instance, uint32_t guid) {
+        std::vector<uint8_t> d(0x0C + 170 * 2, 0);
+        at32(d, 4, 0x20);
+        add16(d, instance);
+        at32(d, d.size(), guid);
+        return d;
+    };
+    // A relationship: version, count, then daily, state bits, lifetime.
+    auto relationship = [](int32_t daily, int32_t bits, int32_t lifetime) {
+        std::vector<uint8_t> d;
+        for (int32_t v : {2, 3, daily, bits, lifetime}) at32(d, d.size(), static_cast<uint32_t>(v));
+        return d;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({
+                                            {ResourceKey{type_ids::SimDescription, 0xFFFFFFFF, 7, 0}, description(7, 0xAAAA0001)},
+                                            {ResourceKey{type_ids::SimDescription, 0xFFFFFFFF, 9, 0}, description(9, 0xAAAA0002)},
+                                            {ResourceKey{type_ids::SimRelationship, 0xFFFFFFFF, 7u << 16 | 9u, 0}, relationship(44, -32768 | 0x10, 60)},
+                                            {ResourceKey{type_ids::SimRelationship, 0xFFFFFFFF, 9u << 16 | 7u, 0}, relationship(-20, 0, 5)},
+                                        }),
+        error);
+    CHECK(pkg.has_value());
+    const auto ids = load_neighbor_ids(*pkg);
+    CHECK(ids.size() == 2);
+    CHECK(ids.at(0xAAAA0001) == 7);
+    CHECK(ids.at(0xAAAA0002) == 9);
+    const auto rels = load_relationships(*pkg);
+    CHECK(rels.at(7).size() == 1);
+    CHECK(rels.at(7)[0].first == 9);
+    CHECK(rels.at(7)[0].second.daily == 44);
+    CHECK(rels.at(7)[0].second.lifetime == 60);
+    CHECK(rels.at(7)[0].second.flags == 0x8010);
+    CHECK(rels.at(9)[0].second.daily == -20);
+}
+
+TEST_CASE("a live interaction waits for its animations and idling, and winds down when asked to stop")
+{
+    // Private 0x1000: Animate Sim 0, then idle until asked to stop (Idle for
+    // Input loops back on true unless my data 8 has the "notified" flag),
+    // then Animate Sim 1 (the get-out) and true.
+    const auto action = script("Use", 0x8007, 0, 0,
+        {{0x006A, 1, F, {0, 0, 0, 0x20, 0, 0, 0x81, 0, 0}},
+            {0x0011, 2, F, {}},
+            {0x0002, 3, 1, {8, 0, 7, 0, 0, 8 /* flag set? */, kMyData, kLiteral}},
+            {0x006A, 4, F, {1, 0, 0, 0x20, 0, 0, 0x81, 0, 0}},
+            {0x0000, T, F, {0, 0}}}); // sleep for parameter 0's ticks
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, action}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, owner;
+    me.id = 1;
+    me.data.assign(20, 0);
+    owner.id = 2;
+    owner.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &owner}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    auto t = vm.start(0x1000, me, owner, 2);
+    // No text lists in this package: the animations have no names, so the
+    // thread goes straight to idling.
+    CHECK(!t.done);
+    CHECK(t.wait.kind == SimAntics::WaitKind::Idle);
+    for (int i = 0; i < 5; ++i) {
+        vm.finish_wait(t, true);
+        CHECK(!t.done);
+        CHECK(t.wait.kind == SimAntics::WaitKind::Idle);
+    }
+    t.interrupted = true;
+    vm.finish_wait(t, true);
+    CHECK((me.data[8] & 0x40) != 0);
+    // Then the sleep: a wait of ticks, and done after it.
+    CHECK(!t.done);
+    CHECK(t.wait.kind == SimAntics::WaitKind::Ticks);
+    vm.finish_wait(t, true);
+    CHECK(t.done);
+    CHECK(t.result);
+    CHECK(t.error.empty());
+}

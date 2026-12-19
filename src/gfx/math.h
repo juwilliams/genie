@@ -166,7 +166,13 @@ struct OrbitCamera {
         return target + Vec3{std::cos(pitch) * std::sin(yaw), std::sin(pitch), std::cos(pitch) * std::cos(yaw)} * distance;
     }
     Mat4 view() const { return Mat4::look_at(eye(), target, {0, 1, 0}); }
-    Mat4 projection(float aspect) const { return Mat4::perspective(fovy, aspect, 5.0f, distance * 4 + 4000.0f); }
+    // The near plane follows the distance so a close-up (a Sim in the lot
+    // view) isn't cut off, while a far view keeps its depth precision.
+    Mat4 projection(float aspect) const
+    {
+        const float znear = distance * 0.05f < 0.1f ? 0.1f : (distance * 0.05f > 5.0f ? 5.0f : distance * 0.05f);
+        return Mat4::perspective(fovy, aspect, znear, distance * 4 + 4000.0f);
+    }
 
     // Moves the target in the camera's ground plane.
     void pan(float right, float forward)

@@ -1,0 +1,271 @@
+#pragma once
+
+#include "content/behavior.h"
+#include "content/object_state.h"
+#include "content/resource_index.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace genie {
+
+// The game's behaviour scripts and constants, by group and id.
+class BehaviorLibrary {
+public:
+    explicit BehaviorLibrary(const ResourceIndex& resources) : m_resources(resources) {}
+    const Behavior* behavior(uint32_t group, uint16_t id);
+    const BehaviorConstants* constants(uint32_t group, uint16_t id);
+    // The group of the shared ("semi-global") scripts an object group names; 0 if none.
+    uint32_t semi_global_group(uint32_t group);
+    // The id of the script named `name` in a group; 0 if none.
+    uint16_t find_by_name(uint32_t group, const std::string& name);
+    // An object's function table (OBJf): for each function (clean, sit,
+    // dispose, ...) its check script and its action script, 0 when none.
+    const std::vector<std::pair<uint16_t, uint16_t>>& functions(uint32_t group, uint32_t instance);
+    // An entry of a text list (STR#); empty when there's none.
+    std::string text(uint32_t group, uint16_t table, uint16_t index);
+    // Where Sims stand to use an object (its SLOT's routing slots, in order):
+    // an offset in the object's space (mostly none), the sides they may come
+    // from, how far off, and which way to face.
+    struct RoutingSlot {
+        float x = 0, y = 0, z = 0;
+        uint32_t flags = 0; // 1 front, 2 front-right, ... 128 front-left (eighths round); 256 any turn
+        float min_proximity = 0, max_proximity = 1, optimal_proximity = 1; // tiles
+        int facing = -2;    // -2 toward the object, -1 away, -3 any; 0-7 eighths round from the object's front
+    };
+    const std::vector<RoutingSlot>& routing_slots(uint32_t group, uint32_t instance) { return slots(group, instance, 3); }
+    // A SLOT's entries of one type (0: where things are put on it, 3: routing).
+    const std::vector<RoutingSlot>& slots(uint32_t group, uint32_t instance, uint16_t type);
+
+private:
+    const ResourceIndex& m_resources;
+    std::unordered_map<uint64_t, std::optional<Behavior>> m_behaviors;
+    std::unordered_map<uint64_t, std::optional<BehaviorConstants>> m_constants;
+    std::unordered_map<uint32_t, uint32_t> m_semi_globals;
+    std::unordered_map<uint32_t, std::vector<uint16_t>> m_ids_by_group; // scripts, filled on first use
+    std::unordered_map<uint64_t, std::vector<std::pair<uint16_t, uint16_t>>> m_functions;
+    std::unordered_map<uint64_t, std::vector<std::string>> m_texts;
+    std::unordered_map<uint64_t, std::vector<RoutingSlot>> m_slots;
+};
+
+// An object as the script engine sees it: its saved numbers, its
+// definition and where its scripts live.
+struct VmObject {
+    int16_t id = 0;
+    uint32_t guid = 0;
+    std::array<uint16_t, 108> definition{};
+    uint32_t private_group = 0; // the object's own scripts (ids 0x1000-0x1FFF)
+    uint32_t semi_group = 0;    // its shared scripts (ids 0x2000 and up)
+    std::vector<int16_t> attributes, semi_attributes, data;
+    std::vector<int16_t> person_data; // Sims only; empty when not known
+    bool person = false;
+    std::array<int16_t, 8> temps{};
+    uint32_t definition_instance = 0; // its definition's id, which its function table (OBJf) shares
+    int16_t part_of = 0; // a multi-tile object's part the lot didn't save: the part it goes with
+    // What it holds in its container slots (a Sim's hands, a counter's top),
+    // by slot number, 0 for empty; and what holds it, if anything.
+    std::vector<int16_t> slot_contents;
+    int16_t container = 0;
+    int container_slot = -1;
+    // A Sim's needs by the game's motive numbers (-100 to 100), and how its
+    // interactions are changing them: points an hour, up to a limit.
+    std::array<float, 16> motives{};
+    bool motives_known = false;
+    struct MotiveChange {
+        float per_hour = 0, limit = 0;
+        bool active = false;
+    };
+    std::array<MotiveChange, 16> motive_changes{};
+};
+
+// Runs behaviour scripts three ways: to completion, as the game does for
+// checks that can't wait (whether an interaction is offered), where anything
+// it can't do yet makes the answer Unknown rather than a guess; ahead of
+// time, to list an interaction's animations (plan); and live, as a Sim's
+// thread that runs until it has to wait (an animation, a sleep, idling,
+// walking to a spot) and is picked up again when the wait is over.
+class SimAntics {
+public:
+    enum class Result { True, False, Unknown };
+
+    using ObjectLookup = std::function<VmObject*(int16_t id)>;
+    SimAntics(BehaviorLibrary& library, ObjectLookup objects) : m_library(library), m_objects(std::move(objects)) {}
+
+    // Runs `tree` as `me`, with the code of `owner` (whose groups the ids
+    // resolve in) and `stack_object` as the stack object.
+    Result run(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, std::span<const int16_t> args = {});
+    // What the last run's check offered by name (Add/Change the Action
+    // String): for each, the pie menu's text ("Have Dinner.../Mac and
+    // Cheese") and the arguments the action is run with (the object it's
+    // about, then the temps).
+    struct ActionString {
+        std::string name;
+        std::array<int16_t, 4> args{};
+    };
+    std::vector<ActionString> action_strings;
+
+    // An interaction's action, worked out ahead of time: the animations it
+    // plays, in order. Instructions that can't be run yet are taken to
+    // succeed, and anything that would wait (an animation, a sleep) is taken
+    // to have finished, so a script that loops until a need is met is cut off
+    // after a while (`complete` false), its last animation the loop.
+    struct PlanStep {
+        // The Sim's animation ("a2o-bed-getin"), empty for a step where only
+        // the object moves (it then starts with the Sim's next step).
+        std::string sim_animation;
+        std::string object_animation; // the object's part, empty if none
+        int16_t object = 0;           // the object playing it
+    };
+    struct Plan {
+        std::vector<PlanStep> steps;
+        size_t assumed = 0;    // instructions taken to succeed without being run
+        bool complete = false; // the script ran to its end
+        std::string stopped;   // why it was cut off
+    };
+    // An animation's name: entry `index` of text list `table` in `group`.
+    using AnimationNames = std::function<std::string(uint32_t group, uint16_t table, uint16_t index)>;
+    Plan plan(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, AnimationNames names,
+        size_t max_steps = 16);
+
+    // A running script's place: what it runs, where it is and its own values.
+    struct Frame {
+        const Behavior* code = nullptr;
+        size_t node = 0;
+        std::vector<int16_t> locals, args;
+        int16_t stack_object = 0;
+        uint32_t private_group = 0, semi_group = 0;
+        uint32_t group = 0; // where this script came from
+    };
+    // What a live thread is waiting for; the engine does it, then calls finish_wait.
+    enum class WaitKind { None, Animate, Ticks, Idle, Route };
+    struct Wait {
+        WaitKind kind = WaitKind::None;
+        PlanStep animation; // Animate: the Sim's and/or the object's animation
+        int16_t object = 0; // Route: the object to go to
+        int slot = -1;      // Route: its routing slot; -1 a spot by it
+        std::optional<BehaviorLibrary::RoutingSlot> spot; // Route: that slot, when the object has it
+        int ticks = 0;      // Ticks, Idle: how many game ticks
+        bool rerun = false; // the instruction runs again afterwards (it waits for something to change)
+        uint16_t event_tree = 0; // Animate: the script the animation's events call (0 for none)
+    };
+    // A Sim doing an interaction: its stack of scripts and what it waits for.
+    struct Thread {
+        int16_t me = 0;
+        std::vector<Frame> stack;
+        Wait wait;
+        bool done = false;
+        bool result = false;      // how the action ended, once done
+        bool interrupted = false; // asked to stop: its idling ends and it winds down
+        std::string error;        // why it ended early, if it did
+        size_t assumed = 0;       // instructions taken to succeed without being run
+        std::vector<std::string> assumed_reasons; // the first few, for the log
+        size_t steps_since_wait = 0;
+        size_t animations = 0;    // animations it has asked for
+        bool waiting() const { return !done && wait.kind != WaitKind::None; }
+    };
+    // Starts `tree` as `me` (with the code of `owner`) and runs it until it waits or ends.
+    Thread start(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, std::span<const int16_t> args = {});
+    // Ends the thread's wait with the waiting instruction's result, and runs on.
+    void finish_wait(Thread& thread, bool result = true);
+    // An event of the animation the thread waits on (an "event=N" marker):
+    // runs the script the animation named for its events, with the event's
+    // number as its parameter. Object animations that script asks for come
+    // back (they play alongside; nothing waits for them).
+    std::vector<PlanStep> run_event(Thread& thread, int16_t event);
+    // Puts `id` in a container slot of `container` (0: takes it out of
+    // whatever holds it).
+    void contain(int16_t id, int16_t container, int slot);
+    // Runs an object's set-up script (its function table's first entry), as
+    // the game does when an object is made: to its end or its first wait.
+    void run_init(int16_t id);
+    // Moves a Sim's needs on by their changes over `hours` of game time.
+    static void advance_motives(VmObject& sim, double hours);
+
+    // What the engine does for scripts (each optional).
+    struct Place {
+        float x = 0, y = 0; // in tiles
+        int level = 0;
+    };
+    std::function<std::optional<Place>(int16_t id)> where;
+    // Makes an object of a GUID beside `near`; its id, or nothing.
+    std::function<std::optional<int16_t>(uint32_t guid, int16_t near)> create_object;
+    // Takes away an object a script made (others stay).
+    std::function<void(int16_t id)> remove_object;
+    // Puts an object somewhere for a script: false when it can't go there.
+    enum class Put {
+        Away,    // out of the world (kept, not shown)
+        At,      // where `ref` is (on its tile, facing its way)
+        InFront, // a tile in front of `ref`
+        Held,    // in `ref`'s hand
+        OnSlot,  // on `ref`'s first container slot (a counter's top)
+        Near,    // the nearest free tile around `ref`
+    };
+    std::function<bool(int16_t id, Put how, int16_t ref)> place_object;
+    // Snaps an object into a container slot of another (a Sim's hand, a
+    // fridge's shelf), after the scripts' own record of it has changed.
+    std::function<void(int16_t id, int16_t container, int slot)> snap_object;
+    // Queues interaction `interaction` (its row in the object's interaction
+    // table) of `object` for the Sim `sim` to do next; false if it can't.
+    std::function<bool(int16_t sim, int16_t object, int interaction)> push_interaction;
+
+    // Why the last run was Unknown.
+    const std::string& unknown_reason() const { return m_reason; }
+
+    // When set, told each step: script, node, opcode and result (for debugging).
+    std::function<void(const std::string&)> trace;
+
+    // Simulator globals the scripts may read (time of day, ...), by index.
+    std::unordered_map<int, int16_t> globals;
+
+    // Relationships scripts have set, by A << 32 | B << 16 | which number.
+    std::unordered_map<uint64_t, int16_t> relationships;
+
+    // Every object on the lot, by id, smallest first: what "set to next" walks.
+    std::vector<int16_t> object_ids;
+
+private:
+    enum class Mode { Check, Plan, Live };
+    // What an instruction did: its result, or that it waits (live only) or
+    // started another script (whose result comes back to it).
+    enum class Step { True, False, Unknown, Wait, Pushed };
+    // Runs the stack until it waits or empties; `resume` is the result of
+    // the instruction it last waited at.
+    Step execute(std::vector<Frame>& stack, VmObject& me, std::optional<Step> resume);
+    bool push(std::vector<Frame>& stack, uint16_t tree, uint32_t private_group, uint32_t semi_group, int16_t stack_object,
+        std::vector<int16_t> args);
+    Step call(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me);
+    Step primitive(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me);
+    std::optional<int16_t> get(uint8_t source, int16_t index, Frame& f, VmObject& me);
+    bool set(uint8_t source, int16_t index, int16_t value, Frame& f, VmObject& me);
+    Step unknown(std::string why);
+    Step wait(Wait w);
+    Step run_tree_by_name(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me);
+    Step run_functional_tree(const BehaviorInstruction& ins, std::vector<Frame>& stack);
+    Step find_best_object_for_function(const BehaviorInstruction& ins, Frame& f, VmObject& me);
+    Step animate(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim);
+    std::optional<PlanStep> animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed);
+    std::optional<float> distance(int16_t a, int16_t b, int& levels);
+
+    BehaviorLibrary& m_library;
+    ObjectLookup m_objects;
+    std::string m_reason;
+    size_t m_steps = 0;
+    uint32_t m_random = 0x2545F491;
+    std::unordered_map<int, int16_t> m_advert; // what check scripts set for autonomy
+    Mode m_mode = Mode::Check;
+    Thread* m_thread = nullptr; // live: the thread running
+    // A function's entry in an object's function table, from the number scripts use.
+    static size_t function_entry(uint16_t function);
+    // Planning (see plan()).
+    Plan* m_plan = nullptr;
+    AnimationNames m_names;
+    size_t m_plan_limit = 0;
+    bool m_stop = false;
+};
+
+} // namespace genie

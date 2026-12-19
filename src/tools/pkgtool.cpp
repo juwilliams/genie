@@ -7,11 +7,15 @@
 //   genie-pkg images <file.package>           decode raw image resources, report formats
 //   genie-pkg scenegraph <file-or-folder>     parse CRES/SHPE/GMND/GMDC/TXMT resources, report failures
 //   genie-pkg hood <game-dir> <N001>          load a neighborhood's decorations and their models
+//   genie-pkg install <game-dir> [pack-dir...] find the base game and its packs, index them in
+//                                             load order and report what each pack replaces
 
 #include "content/dbpf.h"
+#include "content/game_install.h"
 #include "content/image.h"
 #include "content/lot.h"
 #include "content/lot_architecture.h"
+#include "content/lot_roof.h"
 #include "content/model.h"
 #include "content/neighborhood_decorations.h"
 #include "content/scenegraph.h"
@@ -40,7 +44,7 @@ namespace {
 
 int usage()
 {
-    println(stderr, "usage: genie-pkg <list|verify|types|strings|images|scenegraph> <path>\n       genie-pkg hood <game-dir> <N001>");
+    println(stderr, "usage: genie-pkg <list|verify|types|strings|images|scenegraph> <path>\n       genie-pkg hood <game-dir> <N001>\n       genie-pkg install <game-dir> [pack-dir...]");
     return 2;
 }
 
@@ -142,6 +146,9 @@ int hood(const std::filesystem::path& game, const std::string& prefix)
         return it == catalog_materials.end() ? nullptr : &it->second;
     };
     size_t floor_lots = 0, floor_tris = 0, floor_materials = 0, floor_missing = 0;
+    size_t roof_styles_failed = 0;
+    const auto roof_styles = load_roof_styles(index, roof_styles_failed);
+    size_t roof_count = 0, roof_built = 0, roof_tris = 0, roof_unknown_style = 0;
     size_t wall_lots = 0, wall_tris = 0, wall_segments = 0, wall_materials = 0, wall_missing = 0;
     std::vector<std::unique_ptr<DbpfPackage>> lot_packages;
     for (auto& e : pkg->entries()) {
@@ -167,6 +174,15 @@ int hood(const std::filesystem::path& game, const std::string& prefix)
                 floor_tris += g.indices.size() / 3;
                 const bool generated = g.material == kFloorEdgeMaterial || g.material == kFloorFallbackMaterial;
                 if (!generated && !models.shared_material(g.material)) ++floor_missing;
+            }
+            const RoofCollection roofs(arch->roofs, arch->elevation, arch->base_floor);
+            roof_count += arch->roofs.size();
+            roof_built += roofs.size();
+            if (roofs.size() > 0) {
+                LotMesh top, edges, trim, under;
+                roofs.build(top, edges, trim, under);
+                roof_tris += (top.indices.size() + edges.indices.size() + trim.indices.size() + under.indices.size()) / 3;
+                if (!roof_styles.contains(roofs.style())) ++roof_unknown_style;
             }
             if (!arch->walls_error.empty()) {
                 model_failures[std::format("lot {} walls", lot->lot_id)] = std::format("lot {} walls: {}", lot->lot_id, arch->walls_error);
@@ -200,6 +216,8 @@ int hood(const std::filesystem::path& game, const std::string& prefix)
     println("{} lots, {} lot buildings loaded ({} triangles)", lots, lot_models, lot_tris);
     println("{} catalog materials ({} unreadable); floors on {} lots: {} triangles in {} lot materials, {} materials missing",
         catalog_materials.size(), catalog_failures, floor_lots, floor_tris, floor_materials, floor_missing);
+    println("{} roof styles ({} unreadable); {} roofs, {} built ({} triangles); {} lots with an unknown roof style", roof_styles.size(),
+        roof_styles_failed, roof_count, roof_built, roof_tris, roof_unknown_style);
     println("walls on {} lots: {} segments, {} triangles in {} lot materials, {} materials missing", wall_lots, wall_segments, wall_tris,
         wall_materials, wall_missing);
 
@@ -210,6 +228,48 @@ int hood(const std::filesystem::path& game, const std::string& prefix)
     println("{} textures decoded, {} failed; {} ms", textures, texture_failures, ms);
     for (auto& [n, e] : model_failures) println("  failed: {}", e);
     return model_failures.empty() ? 0 : 1;
+}
+
+// Finds the installed products, indexes them as the engine does, and reports
+// per product how many resources it adds and how many earlier ones it replaces,
+// by resource type.
+int install(const std::filesystem::path& game_dir, std::vector<std::filesystem::path> extra)
+{
+    std::vector<std::string> warnings;
+    const auto gi = GameInstall::discover(game_dir, GameInstall::Options{std::move(extra), true}, warnings);
+    for (const auto& w : warnings) println("warning: {}", w);
+    println("{} product(s) found", gi.products().size());
+    ResourceIndex index;
+    for (const auto& ip : gi.products()) {
+        const auto& info = product_info(ip.product);
+        const auto layer = static_cast<uint8_t>(ip.product);
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(ip.res(), ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_regular_file() && it->path().extension() == ".package") files.push_back(it->path());
+        }
+        std::sort(files.begin(), files.end());
+        size_t added = 0, replaced = 0, failed = 0;
+        std::map<uint32_t, size_t> replaced_by_type;
+        for (const auto& f : files) {
+            std::string err;
+            auto pkg = DbpfPackage::open(f, err);
+            if (!pkg) { ++failed; println("  failed: {}", err); continue; }
+            for (const auto& e : pkg->entries()) {
+                if (e.key.type == type_ids::Directory) continue;
+                auto prev = index.find(e.key);
+                if (prev && prev->layer < layer) { ++replaced; ++replaced_by_type[e.key.type]; }
+                else if (!prev) ++added;
+            }
+            index.add_package(std::move(*pkg), layer);
+        }
+        println("{:<4} {:<38} {:>5} packages ({} failed), {:>7} new keys, {:>6} replaced  {}", info.code, info.name,
+            files.size(), failed, added, replaced, ip.root.string());
+        for (const auto& [type, n] : replaced_by_type) println("       replaces {:>6} of type 0x{:08X}", n, type);
+    }
+    const auto st = index.stats();
+    println("total: {} packages, {} resources, {} unique keys, {} replaced by a later pack", st.packages, st.resources, st.unique_keys, st.overridden);
+    return gi.products().empty() ? 1 : 0;
 }
 
 } // namespace
@@ -223,6 +283,7 @@ int main(int argc, char** argv)
     std::vector<std::string> failures;
     const auto t0 = std::chrono::steady_clock::now();
     if (cmd == "hood") return argc < 4 ? usage() : hood(path, argv[3]);
+    if (cmd == "install") return install(path, std::vector<std::filesystem::path>(argv + 3, argv + argc));
     auto pkgs = load(path, failures);
 
     if (cmd == "list") {

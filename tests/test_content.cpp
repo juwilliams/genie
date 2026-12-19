@@ -1,16 +1,22 @@
 #include "test_framework.h"
 
+#include "content/buy_catalog.h"
 #include "content/dbpf.h"
 #include "content/file_pool.h"
 #include "content/image.h"
+#include "content/lot_architecture.h"
+#include "content/neighborhood.h"
+#include "content/neighborhood_households.h"
 #include "content/refpack.h"
 #include "content/resource_index.h"
+#include "content/sim.h"
 #include "content/string_table.h"
 
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -166,6 +172,22 @@ TEST_CASE("resource index lets later packages override earlier ones")
     CHECK(!index.read(ResourceKey{9, 9, 9, 0}, err));
 }
 
+TEST_CASE("resource index tracks which pack each resource came from")
+{
+    const ResourceKey shared{0x33333333, 1, 1, 0}, own{0x33333333, 1, 2, 0};
+    std::string err;
+    ResourceIndex index;
+    index.add_package(std::move(*DbpfPackage::from_memory(build_package({{shared, bytes("base"), 0}}), err)), 0);
+    index.add_package(std::move(*DbpfPackage::from_memory(build_package({{shared, bytes("ep"), 0}, {own, bytes("x"), 0}}), err)), 5);
+    // A second package in the same pack doesn't count as a pack override.
+    index.add_package(std::move(*DbpfPackage::from_memory(build_package({{own, bytes("y"), 0}}), err)), 5);
+    CHECK(index.find(shared)->layer == 5);
+    CHECK(index.find(own)->layer == 5);
+    auto d = index.read(own, err);
+    CHECK(d && std::string(d->begin(), d->end()) == "y");
+    CHECK(index.stats().overridden == 1);
+}
+
 TEST_CASE("string table parses and falls back to English")
 {
     std::vector<uint8_t> d(64, 0);
@@ -311,4 +333,323 @@ TEST_CASE("neighborhood terrain parses header and height grid")
     std::vector<uint8_t> wrong;
     push32(wrong, 0xDEADBEEF);
     CHECK(!NeighborhoodTerrain::parse(wrong, err));
+}
+
+#include "content/lot_fences.h"
+#include "content/lot_terrain.h"
+
+namespace {
+void put_u32(std::vector<uint8_t>& b, uint32_t v)
+{
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put_f32(std::vector<uint8_t>& b, float f)
+{
+    uint32_t v;
+    std::memcpy(&v, &f, 4);
+    put_u32(b, v);
+}
+void put_name(std::vector<uint8_t>& b, const char* s)
+{
+    b.push_back(static_cast<uint8_t>(std::strlen(s)));
+    b.insert(b.end(), s, s + std::strlen(s));
+}
+} // namespace
+
+TEST_CASE("lot 2D arrays and fence post layers parse")
+{
+    std::vector<uint8_t> a(64, 0);
+    put_u32(a, genie::type_ids::Lot2DArray);
+    put_u32(a, 1);
+    put_name(a, "c2DArray");
+    put_u32(a, 3);
+    put_u32(a, 2);
+    for (int i = 0; i < 6; ++i) a.push_back(static_cast<uint8_t>(i * 10));
+    std::string error;
+    auto grid = genie::Array2D::parse(a, error);
+    CHECK(grid && grid->width == 3 && grid->height == 2 && grid->element_size == 1 && grid->data[4] == 40);
+
+    std::vector<uint8_t> p(64, 0);
+    put_u32(p, genie::type_ids::LotFencePosts);
+    put_u32(p, 1);
+    put_name(p, "cFencePostLayer");
+    put_u32(p, 2);
+    for (int i = 0; i < 2; ++i) {
+        put_u32(p, 0);
+        put_f32(p, 3.0f + i);
+        put_f32(p, 5.0f);
+        put_u32(p, 0x1234);
+    }
+    auto posts = genie::FencePost::parse_all(p, error);
+    CHECK(posts && posts->size() == 2 && (*posts)[1].x == 4.0f && (*posts)[1].guid == 0x1234);
+    p.resize(p.size() - 4);
+    CHECK(!genie::FencePost::parse_all(p, error));
+}
+
+TEST_CASE("fence rails stretch along their lines and posts stand on the ground")
+{
+    genie::LotArchitecture arch;
+    arch.elevation.width = arch.elevation.height = 3;
+    arch.elevation.depth = 1;
+    arch.elevation.element_size = 4;
+    arch.elevation.data.resize(9 * 4);
+    const float raised = 0.5f;
+    std::memcpy(arch.elevation.data.data() + ((1 * 3) + 1) * 4, &raised, 4); // corner (1, 1)
+    arch.wall_graph.positions = {{1, 0, 0, 0}, {2, 1, 0, 0}, {3, 1, 1, 0}, {4, 2, 2, 0}};
+    arch.wall_graph.lines = {{10, 1, 0, 2, 0}, {11, 2, 0, 3, 0}, {12, 3, 0, 4, 0}, {13, 1, 0, 2, 0}};
+    arch.wall_layer.walls[10] = {10, 0x5000, 0xFFFF, 0xFFFF};
+    arch.wall_layer.walls[11] = {11, 0x5000, 0xFFFF, 0xFFFF};
+    arch.wall_layer.walls[12] = {12, 0x5000, 0xFFFF, 0xFFFF};
+    arch.wall_layer.walls[13] = {13, genie::WallLayer::Normal, 0, 0}; // a wall, not a fence
+    std::unordered_map<uint32_t, genie::FenceStyle> styles{{0x5000, {"rail", "diag", "post"}}};
+    const std::vector<genie::FencePost> posts{{0, 1, 1, 0x5000}, {0, 2, 2, 0x9999}};
+
+    const auto pieces = genie::build_fences(arch, posts, styles);
+    CHECK(pieces.size() == 4);
+    if (pieces.size() != 4) return;
+    // Along +x: no turn, no rise.
+    CHECK(pieces[0].model == "rail" && pieces[0].transform[0] == 1 && pieces[0].transform[1] == 0 && pieces[0].transform[2] == 0);
+    // Along +y up a slope: X turns to +y and rises with the ground; Y points to -x.
+    CHECK(pieces[1].transform[1] == 1 && pieces[1].transform[2] == raised && pieces[1].transform[4] == -1);
+    // Across a diagonal: the diagonal model, scaled so its span reaches (2, 2).
+    CHECK(pieces[2].model == "diag" && std::abs(pieces[2].transform[0] * 1.41421356f - 1) < 1e-4f);
+    CHECK(pieces[2].transform[14] == raised);
+    // The post of a known style stands on its raised corner.
+    CHECK(pieces[3].model == "post" && pieces[3].transform[12] == 1 && pieces[3].transform[14] == raised);
+
+    // A gate in the first line's middle takes the place of its rail; the posts stay.
+    const auto gated = genie::build_fences(arch, posts, styles, {{0.5f, 0.0f, 0.0f}});
+    CHECK(gated.size() == 3);
+    CHECK(gated.size() == 3 && gated[0].transform[13] == 0 && gated[0].transform[12] == 1 && gated[2].model == "post");
+}
+
+#include "content/lot_walkmap.h"
+
+namespace {
+// A flat lot `w` x `h` tiles with `levels` storeys 3 apart; upper storeys floored where `floored` says.
+genie::LotArchitecture flat_lot(int w, int h, int levels, const std::function<bool(int, int, int)>& floored = {})
+{
+    genie::LotArchitecture arch;
+    auto& pat = arch.floor_patterns;
+    pat.width = w, pat.height = h, pat.depth = levels, pat.element_size = 8;
+    pat.data.assign(static_cast<size_t>(w) * h * levels * 8, 0);
+    auto& el = arch.elevation;
+    el.width = w + 1, el.height = h + 1, el.depth = levels, el.element_size = 4;
+    el.data.assign(static_cast<size_t>(w + 1) * (h + 1) * levels * 4, 0);
+    for (int l = 0; l < levels; ++l) {
+        for (int x = 0; x <= w; ++x) {
+            for (int y = 0; y <= h; ++y) {
+                const float z = 3.0f * l;
+                std::memcpy(el.data.data() + ((static_cast<size_t>(l) * (w + 1) + x) * (h + 1) + y) * 4, &z, 4);
+                if (l > 0 && x < w && y < h && floored && floored(l, x, y)) pat.data[((static_cast<size_t>(l) * w + x) * h + y) * 8] = 1;
+            }
+        }
+    }
+    return arch;
+}
+} // namespace
+
+TEST_CASE("Sims route around walls, through doors and past objects")
+{
+    auto arch = flat_lot(4, 3, 1);
+    // A wall along x = 2 from y = 0 to y = 3, with a door at y = 1.
+    arch.wall_graph.positions = {{1, 2, 0, 0}, {2, 2, 3, 0}};
+    arch.wall_graph.lines = {{7, 1, 0, 2, 0}};
+    arch.wall_layer.walls[7] = {7, genie::WallLayer::Normal, 0, 0};
+    genie::LotWalkMap::Footprint table;
+    table.min[0] = -0.4f, table.min[1] = -0.4f, table.max[0] = 0.4f, table.max[1] = 0.4f;
+    table.transform[12] = 0.5f, table.transform[13] = 2.5f; // on tile (0, 2)
+    const genie::LotWalkMap map(arch, {table}, {{0, 1, 1, 2, 1}});
+
+    CHECK(!map.walkable(0, 0, 2) && map.walkable(0, 0, 1));
+    CHECK(!map.can_step(0, 1, 0, 1, 0) && map.can_step(0, 1, 1, 1, 0));
+    const auto path = map.find_path(0, {0.5f, 0.5f}, 0, {3.5f, 0.5f});
+    CHECK(!path.empty() && path.back().x == 3.5f && path.back().y == 0.5f);
+    bool through_door = false;
+    for (const auto& p : path) through_door = through_door || (p.y > 1 && p.y < 2);
+    CHECK(through_door);
+    // Unreachable: the nearest reachable point instead.
+    const auto blocked = map.find_path(0, {0.5f, 0.5f}, 0, {0.5f, 2.5f});
+    CHECK(!blocked.empty() && blocked.back().y < 2);
+}
+
+TEST_CASE("Sims climb straight staircases to the floor above")
+{
+    // One tile wide, six long; the upper floor is only past the stairs.
+    auto arch = flat_lot(1, 6, 2, [](int, int, int y) { return y == 5; });
+    genie::LotWalkMap::StairPiece stairs;
+    stairs.x = 0.5f, stairs.y = 1.5f, stairs.z = 0, stairs.straight = true, stairs.yaw = 0; // climbing +y
+    const genie::LotWalkMap map(arch, {}, {}, {stairs});
+    CHECK(map.flights().size() == 1);
+    CHECK(!map.walkable(0, 0, 2));
+    const auto path = map.find_path(0, {0.5f, 0.5f}, 1, {0.5f, 5.5f});
+    CHECK(!path.empty() && path.back().level == 1 && path.back().z == 3.0f);
+    bool climbed = false;
+    for (const auto& p : path) climbed = climbed || (p.climb && p.z == 3.0f);
+    CHECK(climbed);
+}
+
+namespace {
+
+// A text list (STR#, or a CTSS) of US English strings.
+std::vector<uint8_t> text_list(const std::vector<std::string>& values)
+{
+    std::vector<uint8_t> d(64, 0);
+    d.push_back(0xFD), d.push_back(0xFF); // format
+    d.push_back(static_cast<uint8_t>(values.size())), d.push_back(0);
+    for (const std::string& v : values) {
+        d.push_back(1);
+        d.insert(d.end(), v.begin(), v.end());
+        d.push_back(0);
+        d.push_back(0); // no description
+    }
+    return d;
+}
+
+// An object definition with the catalog's fields set.
+std::vector<uint8_t> object_definition(uint32_t guid, int price, uint16_t function, uint16_t subsort, uint16_t build_type = 0,
+    uint16_t build_subsort = 0)
+{
+    std::vector<uint8_t> d(64 + 0x70 * 2, 0);
+    auto word = [&](size_t i, uint16_t v) { d[64 + i * 2] = static_cast<uint8_t>(v), d[64 + i * 2 + 1] = static_cast<uint8_t>(v >> 8); };
+    word(genie::objd_field::Guid, static_cast<uint16_t>(guid));
+    word(genie::objd_field::Guid + 1, static_cast<uint16_t>(guid >> 16));
+    word(genie::objd_field::Price, static_cast<uint16_t>(price));
+    word(genie::objd_field::FunctionSort, function);
+    word(genie::objd_field::FunctionSubsort, subsort);
+    word(genie::objd_field::CatalogStrings, 2000);
+    word(genie::objd_field::RatingHunger + 1, 6); // comfort
+    word(genie::objd_field::BuildType, build_type);
+    word(genie::objd_field::BuildSubsort, build_subsort);
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("the buy catalog lists what's sold, cheapest first, with names, sorts and models")
+{
+    using namespace genie;
+    const uint32_t chair = 0x7F000001, part = 0x7F000002, door = 0x7F000003;
+    const std::string floor = R"(<?xml version="1.0"?><cGZPropertySetString>
+<AnyUint32 key="cost" type="0xeb61e4f7">3</AnyUint32>
+<AnyString key="description" type="0x0b8bea18">Soft.</AnyString>
+<AnyUint32 key="guid" type="0xeb61e4f7">4660</AnyUint32>
+<AnyString key="material" type="0x0b8bea18">floor_soft</AnyString>
+<AnyString key="name" type="0x0b8bea18">Soft Carpet</AnyString>
+<AnyString key="subsort" type="0x0b8bea18">carpet</AnyString>
+<AnyString key="type" type="0x0b8bea18">floor</AnyString>
+</cGZPropertySetString>)";
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(build_package({
+        {ResourceKey{type_ids::ObjectDefinition, chair, 0x41A7, 0}, object_definition(0x1111, 80, buy_function::Seating, 0x01), 0},
+        {ResourceKey{type_ids::CatalogStrings, chair, 2000, 0}, text_list({"Dining Chair", "Sit on it."}), 0},
+        {ResourceKey{type_ids::TextList, chair, 0x85, 0}, text_list({"", "chairDining"}), 0},
+        // A part of a bigger object: no price, not sold on its own.
+        {ResourceKey{type_ids::ObjectDefinition, part, 0x41A7, 0}, object_definition(0x2222, 0, buy_function::Seating, 0x01), 0},
+        {ResourceKey{type_ids::CatalogStrings, part, 2000, 0}, text_list({"Part"}), 0},
+        {ResourceKey{type_ids::ObjectDefinition, door, 0x41A7, 0}, object_definition(0x3333, 400, 0, 0, build_type::Openings, 0x01), 0},
+        {ResourceKey{type_ids::CatalogStrings, door, 2000, 0}, text_list({"Front Door", "Knock knock."}), 0},
+        {ResourceKey{type_ids::TextList, door, 0x85, 0}, text_list({"", "doorFront"}), 0},
+        {ResourceKey{type_ids::CatalogObject, 0x4C8CC5C0, 1, 0}, std::vector<uint8_t>(floor.begin(), floor.end()), 0},
+    }), error);
+    CHECK(pkg.has_value());
+    if (!pkg) return;
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    const auto items = load_buy_catalog(index, 1);
+    CHECK(items.size() == 3);
+    if (items.size() != 3) return;
+    CHECK(items[0].name == "Dining Chair" && items[0].price == 80 && !items[0].build);
+    CHECK(items[0].model == "chairDining" && items[0].description == "Sit on it.");
+    CHECK(items[0].function_sort == buy_function::Seating && items[0].function_subsort == 0x01 && items[0].ratings[1] == 6);
+    // Build mode's after Buy mode's, cheapest first.
+    CHECK(items[1].build && items[1].kind == BuyItem::Kind::Floor && items[1].name == "Soft Carpet" && items[1].price == 3);
+    CHECK(items[1].material == "floor_soft" && items[1].subsort == "carpet");
+    CHECK(items[2].build && items[2].kind == BuyItem::Kind::Object && items[2].build_type == build_type::Openings && items[2].model == "doorFront");
+}
+
+#include "content/lot_openings.h"
+#include "content/object_state.h"
+
+TEST_CASE("arched doors and windows are openings; a wedding arch is not")
+{
+    CHECK(is_opening_name("doorValueArch"));
+    CHECK(is_opening_name("windowColonialTallArch"));
+    CHECK(is_opening_name("fenceGateWood"));
+    CHECK(!is_opening_name("weddingArchPlastic"));
+    CHECK(!is_opening_name("sinkCounterValue"));
+}
+
+TEST_CASE("a container slot names the bone that holds what sits in it")
+{
+    // A SLOT like a counter's: slot items are 78 bytes, the bone index at 70.
+    // Container slots (type 0) are counted; routing slots (type 3) are not.
+    std::vector<uint8_t> slot(64, 0);
+    push32(slot, 0);
+    push32(slot, 0x47);
+    slot.insert(slot.end(), {'T', 'O', 'L', 'S'});
+    const std::vector<std::pair<uint16_t, int32_t>> items = {{0, 0}, {3, 1}, {0, 3}, {0, 2}};
+    push32(slot, static_cast<uint32_t>(items.size()));
+    for (const auto& [type, bone] : items) {
+        std::vector<uint8_t> item(78, 0);
+        item[0] = static_cast<uint8_t>(type);
+        put32(item, 70, static_cast<uint32_t>(bone));
+        slot.insert(slot.end(), item.begin(), item.end());
+    }
+    // Its "Model - Bones" list: a bone, a list of routing bones, the model's root (empty), another bone.
+    std::vector<uint8_t> names(64, 0);
+    names.push_back(0xFD); names.push_back(0xFF);
+    names.push_back(4); names.push_back(0);
+    for (const char* v : {"Slot_Counter_Std_0", "route_a,route_b", "", "slot_counter_dec_0"}) {
+        names.push_back(1);
+        names.insert(names.end(), v, v + std::strlen(v) + 1);
+        names.push_back(0);
+    }
+    constexpr uint32_t group = 0x7F000001;
+    std::string err;
+    ResourceIndex index;
+    index.add_package(std::move(*DbpfPackage::from_memory(
+        build_package({{ResourceKey{0x534C4F54, group, 0x80, 0}, slot, 0}, {ResourceKey{type_ids::TextList, group, 0x90, 0}, names, 0}}), err)));
+    ObjectDefinition def;
+    def.group = group;
+    def.fields[20] = 0x80;
+    CHECK(container_slot_bone(index, def, 0) == std::optional<std::string>("slot_counter_std_0"));
+    CHECK(container_slot_bone(index, def, 1) == std::optional<std::string>("slot_counter_dec_0"));
+    CHECK(container_slot_bone(index, def, 2) == std::optional<std::string>(""));
+    CHECK(!container_slot_bone(index, def, 3));
+    def.fields[20] = 0x81; // no such SLOT
+    CHECK(!container_slot_bone(index, def, 0));
+}
+
+TEST_CASE("a family moves from the Families bin onto an empty house lot")
+{
+    NeighborhoodDirectory hood;
+    hood.lots = {{1, "1 Maxis Way", "", 0, 3, 3}, {2, "2 Maxis Way", "", 0, 3, 3}, {3, "Park", "", 1, 3, 3}};
+    Household goth;
+    goth.instance = 1;
+    goth.lot = 1;
+    goth.members = {0x100};
+    goth.name = "Goth";
+    Household jones;
+    jones.instance = 2;
+    jones.members = {0x200};
+    jones.name = "Jones";
+    hood.households = {goth, jones};
+
+    using MoveIn = NeighborhoodDirectory::MoveIn;
+    CHECK(hood.move_in_check(1) == MoveIn::Occupied);
+    CHECK(hood.move_in_check(2) == MoveIn::Ok);
+    CHECK(hood.move_in_check(3) == MoveIn::Community);
+    CHECK(hood.move_in_check(9) == MoveIn::NoLot);
+    // Not onto a lot that can't take them, and not a family already living somewhere.
+    CHECK(!hood.move_in(2, 1));
+    CHECK(!hood.move_in(2, 3));
+    CHECK(!hood.move_in(1, 2));
+    CHECK(hood.unplaced().size() == 1);
+
+    CHECK(hood.move_in(2, 2));
+    CHECK(hood.unplaced().empty());
+    CHECK(hood.household_on_lot(2) && hood.household_on_lot(2)->name == "Jones");
+    CHECK(hood.move_in_check(2) == MoveIn::Occupied);
+    CHECK(!hood.move_in(2, 2));
 }

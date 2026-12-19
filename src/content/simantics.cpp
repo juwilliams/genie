@@ -1,0 +1,1350 @@
+#include "content/simantics.h"
+
+#include "content/hash.h"
+#include "content/string_table.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include <cstdlib>
+#include <cstring>
+#include <format>
+
+namespace genie {
+namespace {
+
+uint64_t key_of(uint32_t group, uint16_t id) { return static_cast<uint64_t>(group) << 16 | id; }
+
+// Where a script or constants id lives: below 0x1000 the global scripts,
+// then the object's own, then its shared ones.
+uint32_t group_for(uint16_t id, uint32_t private_group, uint32_t semi_group)
+{
+    return id < 0x1000 ? group_ids::GlobalBehavior : id < 0x2000 ? private_group : semi_group;
+}
+
+// Where an expression reads or writes. The numbering is the game's.
+namespace source {
+constexpr uint8_t MyAttribute = 0, StackAttribute = 1, MySemiAttribute = 2, MyData = 3, StackData = 4,
+                  StackSemiAttribute = 5, Global = 6, Literal = 7, Temp = 8, Param = 9, StackObjectId = 10,
+                  TempByTemp = 11, StackTemp = 13, CheckTreeAdRange = 12, MyMotive = 14, StackMotive = 15, StackMotiveByTemp = 17, MyPersonData = 18, StackPersonData = 19, StackDefinition = 21,
+                  StackAttributeByParam = 22, Local = 25, Constant = 26, CheckTreeAdPersonality = 28, CheckTreeAdMin = 29, MyPersonDataByTemp = 30,
+                  StackPersonDataByTemp = 31, StackSemiAttributeByParam = 50, StackSlot = 16, MySlot = 20;
+} // namespace source
+
+const char* source_name(uint8_t s)
+{
+    static const char* kNames[] = {"my attribute", "stack object attribute", "my semi-attribute", "my object data",
+        "stack object data", "stack object semi-attribute", "global", "literal", "temp", "param", "stack object id",
+        "temp[temp]", "check tree ad range", "stack object temp", "my motive", "stack object motive", "stack object slot",
+        "stack object motive[temp]", "my person data", "stack object person data", "my slot", "stack object definition",
+        "stack object attribute[param]", "room[temp0]", "neighbor in stack object", "local", "constant", "unused",
+        "check tree ad personality", "check tree ad min", "my person data[temp]", "stack object person data[temp]",
+        "neighbor's person data", "job data", "neighborhood data", "stack object function", "my type attribute",
+        "stack object type attribute", "neighbor's definition", "my temp token", "stack object temp token"};
+    return s < std::size(kNames) ? kNames[s] : "a data source";
+}
+
+template <typename T>
+std::optional<int16_t> at(const T& values, int index)
+{
+    if (index < 0 || static_cast<size_t>(index) >= values.size()) return std::nullopt;
+    return static_cast<int16_t>(values[static_cast<size_t>(index)]);
+}
+
+template <typename T>
+bool put(T& values, int index, int16_t v)
+{
+    if (index < 0 || static_cast<size_t>(index) >= values.size()) return false;
+    values[static_cast<size_t>(index)] = v;
+    return true;
+}
+
+constexpr size_t kMaxSteps = 200000;
+constexpr int kMaxDepth = 64;
+
+} // namespace
+
+const Behavior* BehaviorLibrary::behavior(uint32_t group, uint16_t id)
+{
+    const uint64_t k = key_of(group, id);
+    if (auto it = m_behaviors.find(k); it != m_behaviors.end()) return it->second ? &*it->second : nullptr;
+    std::optional<Behavior> b;
+    std::string error;
+    if (auto d = m_resources.read({type_ids::Behavior, group, id, 0}, error)) b = Behavior::parse(*d, error);
+    auto& slot = m_behaviors[k];
+    slot = std::move(b);
+    return slot ? &*slot : nullptr;
+}
+
+const BehaviorConstants* BehaviorLibrary::constants(uint32_t group, uint16_t id)
+{
+    const uint64_t k = key_of(group, id);
+    if (auto it = m_constants.find(k); it != m_constants.end()) return it->second ? &*it->second : nullptr;
+    std::optional<BehaviorConstants> c;
+    std::string error;
+    if (auto d = m_resources.read({type_ids::BehaviorConstants, group, id, 0}, error)) c = BehaviorConstants::parse(*d, error);
+    auto& slot = m_constants[k];
+    slot = std::move(c);
+    return slot ? &*slot : nullptr;
+}
+
+uint32_t BehaviorLibrary::semi_global_group(uint32_t group)
+{
+    if (auto it = m_semi_globals.find(group); it != m_semi_globals.end()) return it->second;
+    uint32_t out = 0;
+    // A GLOB: a 64-byte name, then the shared scripts' name, length first;
+    // their group is that name's hash.
+    std::string error;
+    if (auto d = m_resources.read({0x474C4F42, group, 1, 0}, error); d && d->size() > 65 && d->size() >= 65u + (*d)[64]) {
+        out = group_hash(std::string(reinterpret_cast<const char*>(d->data()) + 65, (*d)[64]));
+    }
+    m_semi_globals[group] = out;
+    return out;
+}
+
+uint16_t BehaviorLibrary::find_by_name(uint32_t group, const std::string& name)
+{
+    if (m_ids_by_group.empty()) {
+        for (const ResourceKey& k : m_resources.keys_of_type(type_ids::Behavior)) {
+            m_ids_by_group[k.group].push_back(static_cast<uint16_t>(k.instance));
+        }
+    }
+    auto it = m_ids_by_group.find(group);
+    if (it == m_ids_by_group.end()) return 0;
+    for (uint16_t id : it->second) {
+        if (const Behavior* b = behavior(group, id); b && b->name == name) return id;
+    }
+    return 0;
+}
+
+const std::vector<std::pair<uint16_t, uint16_t>>& BehaviorLibrary::functions(uint32_t group, uint32_t instance)
+{
+    const uint64_t k = static_cast<uint64_t>(group) << 32 | instance;
+    if (auto it = m_functions.find(k); it != m_functions.end()) return it->second;
+    std::vector<std::pair<uint16_t, uint16_t>> out;
+    // An OBJf: a 64-byte name, 8 bytes, "fJBO", a count, then a check and an
+    // action script id for each function.
+    std::string error;
+    auto d = m_resources.read({0x4F424A66, group, instance, 0}, error);
+    if (!d) {
+        // Objects of one group mostly share one table.
+        for (const ResourceKey& key : m_resources.keys_of_type(0x4F424A66)) {
+            if (key.group == group && (d = m_resources.read(key, error))) break;
+        }
+    }
+    if (d && d->size() >= 80 && std::memcmp(d->data() + 72, "fJBO", 4) == 0) {
+        uint32_t count = 0;
+        std::memcpy(&count, d->data() + 76, 4);
+        for (size_t i = 0; i < count && 80 + i * 4 + 4 <= d->size(); ++i) {
+            uint16_t guard = 0, action = 0;
+            std::memcpy(&guard, d->data() + 80 + i * 4, 2);
+            std::memcpy(&action, d->data() + 82 + i * 4, 2);
+            out.emplace_back(guard, action);
+        }
+    }
+    return m_functions[k] = std::move(out);
+}
+
+const std::vector<BehaviorLibrary::RoutingSlot>& BehaviorLibrary::slots(uint32_t group, uint32_t instance, uint16_t wanted)
+{
+    const uint64_t k = static_cast<uint64_t>(group) << 32 | (instance & 0xFFFF) << 16 | wanted;
+    if (auto it = m_slots.find(k); it != m_slots.end()) return it->second;
+    std::vector<RoutingSlot> out;
+    // A SLOT: a 64-byte name, "TOLS", a version, 4 bytes, a count, then
+    // 78-byte entries (TS2's; older files are laid out otherwise and left
+    // out): type, offset, then standing/sitting/ground, flags, snap target,
+    // proximities, ..., facing.
+    std::string error;
+    auto d = m_resources.read({0x534C4F54, group, instance, 0}, error);
+    if (d && d->size() >= 80 && std::memcmp(d->data() + 64, "TOLS", 4) == 0) {
+        uint32_t version = 0, count = 0;
+        std::memcpy(&version, d->data() + 68, 4);
+        std::memcpy(&count, d->data() + 76, 4);
+        constexpr size_t kEntry = 78;
+        if (version >= 67 && count && d->size() >= 80 + count * kEntry) {
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t* q = d->data() + 80 + i * kEntry;
+                uint16_t type = 0;
+                std::memcpy(&type, q, 2);
+                if (type != wanted) continue;
+                RoutingSlot r;
+                std::memcpy(&r.x, q + 2, 4);
+                std::memcpy(&r.y, q + 6, 4);
+                std::memcpy(&r.z, q + 10, 4);
+                std::memcpy(&r.flags, q + 26, 4);
+                std::memcpy(&r.min_proximity, q + 34, 4);
+                std::memcpy(&r.max_proximity, q + 38, 4);
+                std::memcpy(&r.optimal_proximity, q + 42, 4);
+                int32_t facing = 0;
+                std::memcpy(&facing, q + 62, 4);
+                r.facing = facing;
+                out.push_back(r);
+            }
+        }
+    }
+    return m_slots[k] = std::move(out);
+}
+
+std::string BehaviorLibrary::text(uint32_t group, uint16_t table, uint16_t index)
+{
+    const uint64_t k = static_cast<uint64_t>(group) << 16 | table;
+    auto it = m_texts.find(k);
+    if (it == m_texts.end()) {
+        std::vector<std::string> all;
+        std::string error;
+        if (auto d = m_resources.read({0x53545223, group, table, 0}, error)) {
+            if (auto t = StringTable::parse(*d, error)) {
+                for (size_t i = 0; i < 2048; ++i) {
+                    auto v = t->get(i);
+                    if (!v) break;
+                    all.push_back(std::move(*v));
+                }
+            }
+        }
+        it = m_texts.emplace(k, std::move(all)).first;
+    }
+    return index < it->second.size() ? it->second[index] : std::string{};
+}
+
+SimAntics::Step SimAntics::unknown(std::string why)
+{
+    if (m_reason.empty()) m_reason = std::move(why);
+    return Step::Unknown;
+}
+
+SimAntics::Step SimAntics::wait(Wait w)
+{
+    // Checks can't wait; plans take the wait as over at once.
+    if (m_mode == Mode::Check) return unknown("it would wait");
+    if (m_mode == Mode::Plan) return Step::True;
+    m_thread->wait = std::move(w);
+    return Step::Wait;
+}
+
+SimAntics::Result SimAntics::run(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, std::span<const int16_t> args)
+{
+    m_reason.clear();
+    m_steps = 0;
+    m_advert.clear();
+    action_strings.clear();
+    if (m_mode != Mode::Plan) m_mode = Mode::Check;
+    std::vector<Frame> stack;
+    if (!push(stack, tree, owner.private_group, owner.semi_group, stack_object, std::vector<int16_t>(args.begin(), args.end()))) {
+        unknown(std::format("script 0x{:04X} not found", tree));
+        return Result::Unknown;
+    }
+    const Step s = execute(stack, me, std::nullopt);
+    return s == Step::True ? Result::True : s == Step::False ? Result::False : Result::Unknown;
+}
+
+SimAntics::Plan SimAntics::plan(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, AnimationNames names,
+    size_t max_steps)
+{
+    Plan out;
+    m_plan = &out;
+    m_names = std::move(names);
+    m_plan_limit = max_steps;
+    m_stop = false;
+    m_mode = Mode::Plan;
+    const Result r = run(tree, me, owner, stack_object);
+    m_mode = Mode::Check;
+    out.complete = !m_stop && r != Result::Unknown;
+    if (!out.complete) out.stopped = m_reason.empty() ? "cut off" : m_reason;
+    m_plan = nullptr;
+    m_names = nullptr;
+    m_stop = false;
+    return out;
+}
+
+SimAntics::Thread SimAntics::start(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, std::span<const int16_t> args)
+{
+    Thread t;
+    t.me = me.id;
+    if (!push(t.stack, tree, owner.private_group, owner.semi_group, stack_object, std::vector<int16_t>(args.begin(), args.end()))) {
+        t.done = true;
+        t.error = std::format("script 0x{:04X} not found", tree);
+        return t;
+    }
+    m_steps = 0;
+    m_reason.clear();
+    m_mode = Mode::Live;
+    m_thread = &t;
+    const Step s = execute(t.stack, me, std::nullopt);
+    m_thread = nullptr;
+    m_mode = Mode::Check;
+    if (s != Step::Wait) {
+        t.done = true;
+        t.result = s == Step::True;
+        if (s == Step::Unknown) t.error = m_reason;
+    }
+    return t;
+}
+
+void SimAntics::finish_wait(Thread& t, bool result)
+{
+    if (t.done) return;
+    VmObject* me = m_objects(t.me);
+    if (!me || t.stack.empty()) {
+        t.done = true;
+        t.error = "the Sim is gone";
+        return;
+    }
+    const bool rerun = t.wait.rerun;
+    t.wait = {};
+    m_steps = 0;
+    m_reason.clear();
+    m_mode = Mode::Live;
+    m_thread = &t;
+    const Step s = execute(t.stack, *me, rerun ? std::nullopt : std::optional<Step>(result ? Step::True : Step::False));
+    m_thread = nullptr;
+    m_mode = Mode::Check;
+    if (s != Step::Wait) {
+        t.done = true;
+        t.result = s == Step::True;
+        if (s == Step::Unknown) t.error = m_reason;
+    }
+}
+
+std::vector<SimAntics::PlanStep> SimAntics::run_event(Thread& t, int16_t event)
+{
+    std::vector<PlanStep> out;
+    if (t.done || t.stack.empty() || t.wait.kind != WaitKind::Animate || !t.wait.event_tree) return out;
+    VmObject* me = m_objects(t.me);
+    if (!me) return out;
+    const Frame& at = t.stack.back();
+    std::vector<Frame> stack;
+    if (!push(stack, t.wait.event_tree, at.private_group, at.semi_group, at.stack_object, {event})) return out;
+    // Its own scratch thread: what it waits for (an object's animation) is
+    // taken as done at once, and the Sim's own wait is left as it was.
+    Thread scratch;
+    scratch.me = t.me;
+    Thread* const outer = m_thread;
+    const Mode outer_mode = m_mode;
+    m_thread = &scratch;
+    m_mode = Mode::Live;
+    m_reason.clear();
+    std::optional<Step> resume;
+    for (int waits = 0; waits < 16; ++waits) {
+        m_steps = 0;
+        const Step s = execute(stack, *me, resume);
+        if (s != Step::Wait) break;
+        if (scratch.wait.kind == WaitKind::Animate && !scratch.wait.animation.object_animation.empty()) out.push_back(scratch.wait.animation);
+        const bool rerun = scratch.wait.rerun;
+        scratch.wait = {};
+        resume = rerun ? std::nullopt : std::optional<Step>(Step::True);
+        if (rerun) break; // waiting for something to change: not in an event
+    }
+    m_thread = outer;
+    m_mode = outer_mode;
+    t.assumed += scratch.assumed;
+    return out;
+}
+
+void SimAntics::run_init(int16_t id)
+{
+    VmObject* o = m_objects(id);
+    if (!o || !o->private_group) return;
+    const auto& functions = m_library.functions(o->private_group, o->definition_instance);
+    if (functions.empty() || !functions[0].second) return;
+    std::vector<Frame> stack;
+    if (!push(stack, functions[0].second, o->private_group, o->semi_group, o->id, {})) return;
+    // Its own scratch thread, as with events: the script that made it goes on afterwards.
+    Thread scratch;
+    scratch.me = id;
+    Thread* const outer = m_thread;
+    const Mode outer_mode = m_mode;
+    const size_t outer_steps = m_steps;
+    const std::string outer_reason = m_reason;
+    m_thread = &scratch;
+    m_mode = Mode::Live;
+    m_steps = 0;
+    m_reason.clear();
+    const Step s = execute(stack, *o, std::nullopt);
+    if (s == Step::Unknown && !m_reason.empty() && trace) trace(std::format("set-up of {} stopped: {}", id, m_reason));
+    m_thread = outer;
+    m_mode = outer_mode;
+    m_steps = outer_steps;
+    m_reason = outer_reason;
+}
+
+void SimAntics::contain(int16_t id, int16_t container, int slot)
+{
+    VmObject* o = m_objects(id);
+    if (!o) return;
+    if (o->container) {
+        if (VmObject* old = m_objects(o->container)) {
+            for (int16_t& s : old->slot_contents) if (s == id) s = 0;
+        }
+    }
+    o->container = 0;
+    o->container_slot = -1;
+    if (!container || slot < 0 || slot > 64) return;
+    VmObject* c = m_objects(container);
+    if (!c) return;
+    if (c->slot_contents.size() <= static_cast<size_t>(slot)) c->slot_contents.resize(static_cast<size_t>(slot) + 1, 0);
+    int16_t& s = c->slot_contents[static_cast<size_t>(slot)];
+    if (s && s != id) {
+        if (VmObject* before = m_objects(s)) before->container = 0, before->container_slot = -1;
+    }
+    s = id;
+    o->container = container;
+    o->container_slot = slot;
+}
+
+void SimAntics::advance_motives(VmObject& sim, double hours)
+{
+    if (!sim.motives_known || hours <= 0) return;
+    for (size_t i = 0; i < sim.motives.size(); ++i) {
+        const VmObject::MotiveChange& c = sim.motive_changes[i];
+        if (!c.active || c.per_hour == 0) continue;
+        float& m = sim.motives[i];
+        // Changes stop at their limit, but don't pull a need back to it.
+        if ((c.per_hour > 0 && m >= c.limit) || (c.per_hour < 0 && m <= c.limit)) continue;
+        m += static_cast<float>(c.per_hour * hours);
+        if ((c.per_hour > 0 && m > c.limit) || (c.per_hour < 0 && m < c.limit)) m = c.limit;
+        m = std::clamp(m, -100.0f, 100.0f);
+    }
+}
+
+bool SimAntics::push(std::vector<Frame>& stack, uint16_t tree, uint32_t private_group, uint32_t semi_group, int16_t stack_object,
+    std::vector<int16_t> args)
+{
+    const uint32_t group = group_for(tree, private_group, semi_group);
+    const Behavior* code = group ? m_library.behavior(group, tree) : nullptr;
+    if (!code) return false;
+    Frame f;
+    f.code = code;
+    f.locals.assign(code->local_count, 0);
+    args.resize(code->arg_count, 0);
+    f.args = std::move(args);
+    f.stack_object = stack_object;
+    f.private_group = private_group;
+    f.semi_group = semi_group;
+    f.group = group;
+    stack.push_back(std::move(f));
+    return true;
+}
+
+SimAntics::Step SimAntics::call(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me)
+{
+    Frame& f = stack.back();
+    if (stack.size() > static_cast<size_t>(kMaxDepth)) return unknown("scripts nested too deep");
+    // The arguments, passed one of four ways.
+    std::vector<int16_t> args;
+    if (ins.operands[12] > 0) {
+        if (ins.operands[12] == 2 && ins.version > 0) {
+            args = f.args;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                const auto v = get(ins.operands[static_cast<size_t>(i) * 3], static_cast<int16_t>(ins.operand16(static_cast<size_t>(i) * 3 + 1)), f, me);
+                if (!v) {
+                    if (m_mode == Mode::Check || m_stop) return Step::Unknown;
+                    // An argument that can't be read yet is 0.
+                    if (m_plan) ++m_plan->assumed;
+                    if (m_thread) ++m_thread->assumed;
+                    m_reason.clear();
+                }
+                args.push_back(v.value_or(0));
+            }
+        }
+    } else {
+        bool temps = true;
+        for (int i = 0; i < 8; ++i) temps = temps && ins.operands[static_cast<size_t>(i)] == 0xFF;
+        if (temps) args.assign(me.temps.begin(), me.temps.end());
+        else
+            for (int i = 0; i < 4; ++i) args.push_back(static_cast<int16_t>(ins.operand16(static_cast<size_t>(i) * 2)));
+    }
+    const uint32_t private_group = f.private_group, semi_group = f.semi_group;
+    const int16_t stack_object = f.stack_object;
+    if (!push(stack, ins.opcode, private_group, semi_group, stack_object, std::move(args))) {
+        return unknown(std::format("script 0x{:04X} not found", ins.opcode));
+    }
+    return Step::Pushed;
+}
+
+SimAntics::Step SimAntics::execute(std::vector<Frame>& stack, VmObject& me, std::optional<Step> resume)
+{
+    constexpr size_t kLiveLimit = 100000; // instructions a live thread may run without waiting
+    std::optional<Step> returned = resume; // the result for the top frame's current instruction
+    for (;;) {
+        if (stack.empty()) return Step::False;
+        Frame& f = stack.back();
+        if (f.code->code.empty()) {
+            // An empty script is true.
+            stack.pop_back();
+            if (stack.empty()) return Step::True;
+            returned = Step::True;
+            continue;
+        }
+        if (f.node >= f.code->code.size()) return unknown("script jumped out of range");
+        const size_t node = f.node;
+        const BehaviorInstruction& ins = f.code->code[node];
+        Step s;
+        if (returned) {
+            s = *returned;
+            returned.reset();
+        } else {
+            const size_t limit = m_mode == Mode::Plan ? kMaxSteps / 10 : m_mode == Mode::Live ? kLiveLimit : kMaxSteps;
+            if (++m_steps > limit) return unknown(m_mode == Mode::Live ? "ran too long without waiting" : "script ran too long");
+            if (m_thread) ++m_thread->steps_since_wait;
+            s = ins.opcode >= 0x100 ? call(ins, stack, me) : primitive(ins, stack, me);
+            if (trace) {
+                trace(std::format("{:>{}}{} #{} op {:04X} ops {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} -> {} (stack object {})", "",
+                    stack.size() * 2, stack.back().code->name, stack.back().node, ins.opcode, ins.operands[0], ins.operands[1],
+                    ins.operands[2], ins.operands[3], ins.operands[4], ins.operands[5], ins.operands[6], ins.operands[7],
+                    s == Step::True ? "true" : s == Step::False ? "false" : s == Step::Wait ? "wait" : s == Step::Pushed ? "call" : "unknown",
+                    stack.back().stack_object));
+            }
+            if (s == Step::Pushed) continue;
+            if (s == Step::Wait) {
+                m_thread->steps_since_wait = 0;
+                return s;
+            }
+        }
+        Frame& top = stack.back(); // the same frame (the instruction's)
+        if (s == Step::Unknown && m_mode != Mode::Check && !m_stop) {
+            // Planning or live: what can't be run yet is taken to succeed,
+            // except searches through the lot's objects, taken to have
+            // found no more (or a loop over them would never end).
+            if (m_plan) ++m_plan->assumed;
+            if (m_thread) {
+                ++m_thread->assumed;
+                if (m_thread->assumed_reasons.size() < 8 && !m_reason.empty()) m_thread->assumed_reasons.push_back(m_reason);
+            }
+            m_reason.clear();
+            s = ins.opcode == 0x1F ? Step::False : Step::True;
+        }
+        if (s == Step::Unknown) {
+            if (m_plan) m_stop = true;
+            return Step::Unknown;
+        }
+        uint16_t next = s == Step::True ? ins.on_true : ins.on_false;
+        // Planning: an instruction that branches to itself waits for
+        // something to change; nothing will while planning, so go on.
+        if (m_mode == Mode::Plan && next == node) next = s == Step::True ? ins.on_false : ins.on_true;
+        if (next == node) {
+            if (m_mode != Mode::Live) return unknown("an instruction loops on itself");
+            // A break point that leads to itself is a script's error trap:
+            // the game stops the interaction there.
+            if (ins.opcode == 0x0F) return unknown(std::format("script '{}' hit its error trap (#{})", top.code->name, node));
+            // Live: try again next tick.
+            Wait w;
+            w.kind = WaitKind::Ticks;
+            w.ticks = 1;
+            w.rerun = true;
+            m_thread->wait = w;
+            m_thread->steps_since_wait = 0;
+            return Step::Wait;
+        }
+        if (next == BehaviorInstruction::kReturnTrue || next == BehaviorInstruction::kReturnFalse) {
+            const Step r = next == BehaviorInstruction::kReturnTrue ? Step::True : Step::False;
+            // Each script has its own stack object: one a called script
+            // picks (to read a Sim's age, say) isn't handed back.
+            stack.pop_back();
+            if (stack.empty()) return r;
+            returned = r;
+            continue;
+        }
+        if (next == BehaviorInstruction::kError) {
+            if (m_plan) m_stop = true;
+            return unknown(std::format("script '{}' ended in error", top.code->name));
+        }
+        top.node = next;
+    }
+}
+
+std::optional<int16_t> SimAntics::get(uint8_t s, int16_t index, Frame& f, VmObject& me)
+{
+    auto fail = [&](const char* what) -> std::optional<int16_t> {
+        unknown(std::format("can't read {} {} ({}, source {})", source_name(s), index, what, s));
+        return std::nullopt;
+    };
+    VmObject* stack = nullptr;
+    if (s == source::StackAttribute || s == source::StackData || s == source::StackSemiAttribute || s == source::StackTemp ||
+        s == source::StackPersonData || s == source::StackDefinition || s == source::StackAttributeByParam ||
+        s == source::StackPersonDataByTemp || s == source::StackSemiAttributeByParam || s == source::StackMotive ||
+        s == source::StackMotiveByTemp) {
+        stack = m_objects(f.stack_object);
+        // Live and planning, a stack object that isn't there reads as all 0s
+        // (loops that follow a chain of objects then end).
+        if (!stack) return m_mode == Mode::Check ? fail("no such object") : std::optional<int16_t>(0);
+    }
+    std::optional<int16_t> v;
+    switch (s) {
+    case source::MyAttribute: v = at(me.attributes, index); break;
+    case source::StackAttribute: v = at(stack->attributes, index); break;
+    case source::MySemiAttribute: v = at(me.semi_attributes, index); break;
+    case source::MySlot:
+    case source::StackSlot: {
+        // What's held in a slot: 0 when nothing is.
+        const VmObject* holder = s == source::MySlot ? &me : m_objects(f.stack_object);
+        if (!holder) return m_mode == Mode::Check ? fail("no such object") : std::optional<int16_t>(0);
+        return at(holder->slot_contents, index).value_or(int16_t{0});
+    }
+    case source::MyData:
+        if (index == 11) return me.id; // object id
+        v = at(me.data, index);
+        break;
+    case source::StackData:
+        if (index == 11) return stack->id;
+        v = at(stack->data, index);
+        break;
+    case source::StackSemiAttribute: v = at(stack->semi_attributes, index); break;
+    case source::Global:
+        if (auto g = globals.find(index); g != globals.end()) return g->second;
+        return fail("not tracked yet");
+    case source::Literal: return index;
+    case source::Temp: v = at(me.temps, index); break;
+    case source::Param: v = at(f.args, index); break;
+    case source::StackObjectId: return f.stack_object;
+    case source::TempByTemp:
+        if (auto i = at(me.temps, index)) v = at(me.temps, *i);
+        break;
+    case source::StackTemp: v = at(stack->temps, index); break;
+    case source::MyMotive:
+    case source::StackMotive:
+    case source::StackMotiveByTemp: {
+        const VmObject& who = s == source::MyMotive ? me : *stack;
+        int i = index;
+        if (s == source::StackMotiveByTemp) {
+            const auto t = at(me.temps, index);
+            if (!t) return fail("no such temp");
+            i = *t;
+        }
+        if (!who.motives_known) return fail("needs not known");
+        if (i < 0 || i >= static_cast<int>(who.motives.size())) return fail("no such need");
+        return static_cast<int16_t>(std::lround(who.motives[static_cast<size_t>(i)]));
+    }
+    case source::MyPersonData: v = at(me.person_data, index); break;
+    case source::StackPersonData: v = at(stack->person_data, index); break;
+    case source::StackDefinition: v = at(stack->definition, index); break;
+    case source::StackAttributeByParam:
+        if (auto i = at(f.args, index)) v = at(stack->attributes, *i);
+        break;
+    case source::Local: v = at(f.locals, index); break;
+    case source::CheckTreeAdRange:
+    case source::CheckTreeAdPersonality:
+    case source::CheckTreeAdMin:
+        // What a check script tells autonomy about its interaction: kept
+        // for the script to read back, unused otherwise.
+        if (auto a = m_advert.find(s << 16 | static_cast<uint16_t>(index)); a != m_advert.end()) return a->second;
+        return int16_t{0};
+    case source::Constant: {
+        // Which table: the high bits pick the scope (own, shared, global), the
+        // low seven bits the entry.
+        const int table = static_cast<uint16_t>(index) >> 7, key = index & 0x7F;
+        uint16_t id = 0;
+        uint32_t group = 0;
+        if (table < 64) id = static_cast<uint16_t>(0x1000 + table), group = f.private_group;
+        else if (table < 128) id = static_cast<uint16_t>(0x2000 + table - 64), group = f.semi_group;
+        else if (table < 192) id = static_cast<uint16_t>(0x100 + table - 128), group = group_ids::GlobalBehavior;
+        const BehaviorConstants* c = group ? m_library.constants(group, id) : nullptr;
+        if (!c) return fail("no such constants");
+        v = at(c->values, key);
+        break;
+    }
+    case source::MyPersonDataByTemp:
+        if (auto i = at(me.temps, index)) v = at(me.person_data, *i);
+        break;
+    case source::StackPersonDataByTemp:
+        if (auto i = at(me.temps, index)) v = at(stack->person_data, *i);
+        break;
+    case 0x31: { // the stack object's slot numbered by a temp: what's in it, 0 for nothing
+        const VmObject* holder = m_objects(f.stack_object);
+        const auto i = at(me.temps, index);
+        if (!holder || !i) return m_mode == Mode::Check ? fail("no such object") : std::optional<int16_t>(0);
+        return at(holder->slot_contents, *i).value_or(int16_t{0});
+    }
+    case 0x2F:
+        // Read only by the idle system, as a count (how many idle animations
+        // of a kind, in steps of 8): what it counts isn't known yet. Live,
+        // one, so it picks a kind rather than trying each forever.
+        if (m_mode == Mode::Check) return fail("not known yet");
+        return int16_t{1};
+    case source::StackSemiAttributeByParam:
+        if (auto i = at(f.args, index)) v = at(stack->semi_attributes, *i);
+        break;
+    default: return fail("not supported yet");
+    }
+    if (!v) {
+        // Live and planning, the values objects haven't saved yet start at 0.
+        const bool grows = s == source::MyAttribute || s == source::StackAttribute || s == source::MySemiAttribute ||
+            s == source::StackSemiAttribute || s == source::MyData || s == source::StackData;
+        if (m_mode != Mode::Check && grows && index >= 0 && index < 512) return int16_t{0};
+        return fail("out of range or not known");
+    }
+    return v;
+}
+
+bool SimAntics::set(uint8_t s, int16_t index, int16_t value, Frame& f, VmObject& me)
+{
+    // Live and planning, objects' values grow to take what scripts write.
+    auto put = [this](auto& values, int i, int16_t v) {
+        if constexpr (requires { values.resize(size_t{}); }) {
+            if (m_mode != Mode::Check && i >= 0 && i < 512 && static_cast<size_t>(i) >= values.size()) values.resize(static_cast<size_t>(i) + 1, 0);
+        }
+        return genie::put(values, i, v);
+    };
+    VmObject* stack = nullptr;
+    if (s == source::StackAttribute || s == source::StackData || s == source::StackSemiAttribute || s == source::StackTemp ||
+        s == source::StackMotive || s == source::StackPersonData) {
+        stack = m_objects(f.stack_object);
+        if (!stack) return false;
+    }
+    auto motive = [&](VmObject& who, int i) {
+        if (!who.motives_known || i < 0 || i >= static_cast<int>(who.motives.size())) return false;
+        who.motives[static_cast<size_t>(i)] = std::clamp(static_cast<float>(value), -100.0f, 100.0f);
+        return true;
+    };
+    switch (s) {
+    case source::MyAttribute: return put(me.attributes, index, value);
+    case source::StackAttribute: return put(stack->attributes, index, value);
+    case source::MySemiAttribute: return put(me.semi_attributes, index, value);
+    case source::MyData: return put(me.data, index, value);
+    case source::StackData: return put(stack->data, index, value);
+    case source::StackSemiAttribute: return put(stack->semi_attributes, index, value);
+    case source::Temp: return put(me.temps, index, value);
+    case source::Param: return put(f.args, index, value);
+    case source::StackObjectId: f.stack_object = value; return true;
+    case source::TempByTemp:
+        if (auto i = at(me.temps, index)) return put(me.temps, *i, value);
+        return false;
+    case source::StackTemp: return put(stack->temps, index, value);
+    case source::Local: return put(f.locals, index, value);
+    case source::CheckTreeAdRange:
+    case source::CheckTreeAdPersonality:
+    case source::CheckTreeAdMin: m_advert[s << 16 | static_cast<uint16_t>(index)] = value; return true;
+    case source::MyPersonData: return put(me.person_data, index, value);
+    case source::StackPersonData: return put(stack->person_data, index, value);
+    case source::MyMotive: return motive(me, index);
+    case source::StackMotive: return motive(*stack, index);
+    case source::MyPersonDataByTemp:
+        if (auto i = at(me.temps, index)) return put(me.person_data, *i, value);
+        return false;
+    default: return false;
+    }
+}
+
+SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me)
+{
+    Frame& f = stack.back();
+    auto truth = [](bool b) { return b ? Step::True : Step::False; };
+    switch (ins.opcode) {
+    case 0x02: { // Expression
+        const int16_t lhs_index = static_cast<int16_t>(ins.operand16(0)), rhs_index = static_cast<int16_t>(ins.operand16(2));
+        const uint8_t op = ins.operands[5], lhs_source = ins.operands[6], rhs_source = ins.operands[7];
+        auto rhs = get(rhs_source, rhs_index, f, me);
+        if (!rhs) return Step::Unknown;
+        // Plain assignment doesn't read its left side.
+        std::optional<int16_t> lhs;
+        if (op != 5 && op != 20 && op != 21) {
+            lhs = get(lhs_source, lhs_index, f, me);
+            if (!lhs) return Step::Unknown;
+        }
+        const int l = lhs.value_or(0), r = *rhs;
+        auto store = [&](int v) {
+            return set(lhs_source, lhs_index, static_cast<int16_t>(v), f, me) ? Step::True
+                                                                             : unknown(std::format("can't write {}", source_name(lhs_source)));
+        };
+        switch (op) {
+        case 0: return truth(l > r);
+        case 1: return truth(l < r);
+        case 2: return truth(l == r);
+        case 3: return store(l + r);
+        case 4: return store(l - r);
+        case 5: return store(r);
+        case 6: return store(l * r);
+        case 7: return r == 0 ? unknown("division by zero") : store(l / r);
+        case 8: return truth(r > 0 && r <= 16 && (l & (1 << (r - 1))) != 0);
+        case 9: return store(r > 0 && r <= 16 ? l | (1 << (r - 1)) : l);
+        case 10: return store(r > 0 && r <= 16 ? l & ~(1 << (r - 1)) : l);
+        case 11: {
+            const Step s = store(l + 1);
+            return s == Step::Unknown ? s : truth(l + 1 < r);
+        }
+        case 12: return r == 0 ? unknown("modulo by zero") : store(l % r);
+        case 13: return store(l & r);
+        case 14: return truth(l >= r);
+        case 15: return truth(l <= r);
+        case 16: return truth(l != r);
+        case 17: {
+            const Step s = store(l - 1);
+            return s == Step::Unknown ? s : truth(l - 1 > r);
+        }
+        case 18: return store(l | r);
+        case 19: return store(l ^ r);
+        case 20: return store(std::abs(r));
+        default: return unknown(std::format("expression operator {} not supported yet", op));
+        }
+    }
+    case 0x20: { // Test Object Type: does the object an id names have this GUID?
+        uint32_t guid = 0;
+        for (int i = 0; i < 4; ++i) guid |= static_cast<uint32_t>(ins.operands[static_cast<size_t>(i)]) << (8 * i);
+        const auto id = get(ins.operands[6], static_cast<int16_t>(ins.operand16(4)), f, me);
+        if (!id) return Step::Unknown;
+        const VmObject* o = m_objects(*id);
+        return truth(o && o->guid == guid);
+    }
+    case 0x08: { // Random Number: a value from 0 up to (not including) the range
+        const auto range = get(static_cast<uint8_t>(ins.operand16(6)), static_cast<int16_t>(ins.operand16(4)), f, me);
+        if (!range) return Step::Unknown;
+        if (*range <= 0) return unknown("random number with no range");
+        m_random ^= m_random << 13;
+        m_random ^= m_random >> 17;
+        m_random ^= m_random << 5;
+        const int16_t v = static_cast<int16_t>(m_random % static_cast<uint32_t>(*range));
+        return set(static_cast<uint8_t>(ins.operand16(2)), static_cast<int16_t>(ins.operand16(0)), v, f, me) ? Step::True
+                                                                                                       : unknown("can't store a random number");
+    }
+    case 0x1F: { // Set to Next: the next object (by id) of a kind after the one held
+        uint32_t guid = 0;
+        for (int i = 0; i < 4; ++i) guid |= static_cast<uint32_t>(ins.operands[static_cast<size_t>(i)]) << (8 * i);
+        const uint8_t flags = ins.operands[4];
+        const int kind = flags & 0x7F;
+        // Where the id is held: the stack object unless the flags say otherwise.
+        uint8_t owner = source::StackObjectId;
+        int16_t index = 0;
+        if (flags & 0x80) {
+            owner = ins.operands[5];
+            index = static_cast<int16_t>(ins.operands[7] | ins.operands[8] << 8);
+        }
+        const auto current = get(owner, index, f, me);
+        if (!current) return Step::Unknown;
+        // Checks on the id held rather than searches.
+        if (kind == 26 || kind == 30) {
+            const VmObject* o = *current ? m_objects(*current) : nullptr;
+            return truth(o && (kind == 26 || o->person));
+        }
+        if (kind == 3) {
+            // The next part of the same multi-tile object, round and round.
+            // Parts' definitions share a group and a master id (field 10);
+            // one placed object's parts were given ids together and stand
+            // side by side.
+            constexpr size_t kMasterId = 10;
+            const VmObject* o = *current ? m_objects(*current) : nullptr;
+            if (!o || !o->private_group || o->definition[kMasterId] == 0) return Step::False;
+            const auto here = where ? where(o->id) : std::nullopt;
+            std::vector<int16_t> parts;
+            for (int16_t id : object_ids) {
+                const VmObject* p = m_objects(id);
+                const int16_t lead = o->part_of ? o->part_of : o->id;
+                const bool together = p && (p->part_of ? p->part_of : p->id) == lead;
+                if (!p || p->person || p->private_group != o->private_group || p->definition[kMasterId] != o->definition[kMasterId] ||
+                    (!together && std::abs(id - o->id) > 16)) {
+                    continue;
+                }
+                if (here) {
+                    const auto there = where(id);
+                    if (there && (there->level != here->level || std::hypot(there->x - here->x, there->y - here->y) > 4.5f)) continue;
+                }
+                parts.push_back(id);
+            }
+            // Round and round the parts, as the game does: a multi-tile
+            // object saved with one part (single beds) comes back to itself.
+            if (parts.empty()) return Step::False;
+            int16_t next = parts.front();
+            for (int16_t id : parts) {
+                if (id > *current) {
+                    next = id;
+                    break;
+                }
+            }
+            return set(owner, index, next, f, me) ? Step::True : unknown("can't store the next part");
+        }
+        if (kind == 8) { // the next object on the same tile as the one held, round and round
+            const auto here = where ? where(*current ? *current : me.id) : std::nullopt;
+            if (!here) return unknown("where objects are isn't known");
+            std::vector<int16_t> same;
+            for (int16_t id : object_ids) {
+                const auto p = where(id);
+                if (p && p->level == here->level && std::floor(p->x) == std::floor(here->x) && std::floor(p->y) == std::floor(here->y)) same.push_back(id);
+            }
+            if (same.empty()) return Step::False;
+            int16_t next = same.front();
+            for (int16_t id : same) {
+                if (id > *current) {
+                    next = id;
+                    break;
+                }
+            }
+            return set(owner, index, next, f, me) ? Step::True : unknown("can't store the next object");
+        }
+        if (kind == 12) { // the next object of the kind in temp 0 (its object data 59: food menus are 40)
+            constexpr size_t kKind = 59;
+            for (int16_t id : object_ids) {
+                if (id <= *current) continue;
+                const VmObject* o = m_objects(id);
+                if (!o || o->person || o->data.size() <= kKind || o->data[kKind] != me.temps[0]) continue;
+                return set(owner, index, id, f, me) ? Step::True : unknown("can't store the next object");
+            }
+            return Step::False;
+        }
+        if (kind == 18) { // object of the GUID in temps 0 and 1
+            guid = static_cast<uint16_t>(me.temps[0]) | static_cast<uint32_t>(static_cast<uint16_t>(me.temps[1])) << 16;
+        } else if (kind > 4) {
+            return unknown(std::format("set to next of kind {} not supported yet", kind));
+        }
+        for (int16_t id : object_ids) {
+            if (id <= *current) continue;
+            const VmObject* o = m_objects(id);
+            if (!o) continue;
+            const bool match = kind == 0 || (kind == 1 && o->person) || (kind == 2 && !o->person) || ((kind == 4 || kind == 18) && o->guid == guid);
+            if (!match) continue;
+            return set(owner, index, id, f, me) ? Step::True : unknown("can't store the next object");
+        }
+        return Step::False;
+    }
+    case 0x25: // Test Sim Interacting With: nothing else runs interactions yet
+        return Step::False;
+    case 0x1A: { // Relationship: between two objects (or Sims' neighbour ids), one number of it
+        // Operands: which number, the mode (low bits: 1 read, 2 write, 3
+        // add, 0 only makes sure it's there), then where A, B and the value are.
+        const auto a = get(ins.operands[2], static_cast<int16_t>(ins.operand16(3)), f, me);
+        const auto b = get(ins.operands[5], static_cast<int16_t>(ins.operand16(6)), f, me);
+        if (!a || !b) return Step::Unknown;
+        const uint64_t key = static_cast<uint64_t>(static_cast<uint16_t>(*a)) << 32 | static_cast<uint64_t>(static_cast<uint16_t>(*b)) << 16 |
+            ins.operands[0];
+        int16_t& r = relationships[key];
+        const uint8_t value_source = ins.operands[8];
+        const int16_t value_index = static_cast<int16_t>(ins.operand16(9));
+        switch (ins.operands[1] & 3) {
+        case 2:
+        case 3: {
+            const auto v = get(value_source, value_index, f, me);
+            if (!v) return Step::Unknown;
+            r = static_cast<int16_t>(std::clamp((ins.operands[1] & 3) == 3 ? r + *v : *v, -100, 100));
+            return Step::True;
+        }
+        case 1: return set(value_source, value_index, r, f, me) ? Step::True : unknown("can't store a relationship");
+        default: return Step::True; // makes sure it's there
+        }
+    }
+    // Placing and turning the Sim: its animations are anchored to the object already.
+    case 0x16: // Turn Body Towards
+    case 0x2E: // Snap
+    case 0x31: // Notify the Stack Object out of Idle (objects don't idle yet)
+        return Step::True;
+    case 0x00: { // Sleep: for the number of ticks in a parameter
+        const int index = static_cast<int16_t>(ins.operand16(0));
+        const auto ticks = at(f.args, index);
+        Wait w;
+        w.kind = WaitKind::Ticks;
+        w.ticks = std::max(1, ticks.value_or(0) + 1);
+        if (m_mode == Mode::Live) put(f.args, index, int16_t{-1});
+        return wait(w);
+    }
+    case 0x11: { // Idle for Input: a tick at a time, until asked to stop
+        if (m_mode == Mode::Live && m_thread->interrupted) {
+            // Tell the scripts why: the "notified out of idle" flag.
+            constexpr int kFlags = 8;
+            if (auto v = at(me.data, kFlags)) put(me.data, kFlags, static_cast<int16_t>(*v | 0x40));
+            return Step::True;
+        }
+        Wait w;
+        w.kind = WaitKind::Idle;
+        w.ticks = 1;
+        return wait(w);
+    }
+    case 0x1B: // Go To Relative Position (to the stack object)
+    case 0x2D: { // Go To Routing Slot (of the stack object)
+        Wait w;
+        w.kind = WaitKind::Route;
+        w.object = f.stack_object;
+        if (ins.opcode == 0x2D) {
+            // The slot: a parameter's, a literal, or one of the game's
+            // global slots (left to a spot by the object).
+            const uint16_t scope = ins.operand16(2);
+            const int16_t data = static_cast<int16_t>(ins.operand16(0));
+            if (scope == 0) w.slot = get(source::Param, data, f, me).value_or(0);
+            else if (scope == 1) w.slot = data;
+            if (w.slot >= 0) {
+                if (const VmObject* o = m_objects(f.stack_object); o && !o->person) {
+                    const auto& slots = m_library.routing_slots(o->private_group, o->definition[20]);
+                    if (static_cast<size_t>(w.slot) < slots.size()) w.spot = slots[static_cast<size_t>(w.slot)];
+                }
+            }
+        }
+        return wait(w);
+    }
+    case 0x69: return animate(ins, f, me, false); // Animate Object
+    case 0x6A: return animate(ins, f, me, true);  // Animate Sim
+    case 0x1C: return run_tree_by_name(ins, stack, me);
+    case 0x14: return run_functional_tree(ins, stack);
+    case 0x0E: return find_best_object_for_function(ins, f, me);
+    case 0x0B: { // Get Distance To: from the stack object to me (or an object named), in tiles, into a temp
+        int16_t other = me.id;
+        if (ins.operands[2] & 1) {
+            const auto id = get(ins.operands[3], static_cast<int16_t>(ins.operand16(4)), f, me);
+            if (!id) return Step::Unknown;
+            other = *id;
+        }
+        int levels = 0;
+        const auto d = distance(f.stack_object, other, levels);
+        if (!d) return unknown("where objects are isn't known");
+        return put(me.temps, ins.operand16(0), static_cast<int16_t>(std::floor(*d) + 20 * levels)) ? Step::True : unknown("no such temp");
+    }
+    case 0x0C: { // Get Direction To: from me (or an object named) to the stack object, in eighths of a turn
+        int16_t from = me.id;
+        if (ins.operands[4] & 1) {
+            const auto id = get(ins.operands[5], static_cast<int16_t>(ins.operand16(6)), f, me);
+            if (!id) return Step::Unknown;
+            from = *id;
+        }
+        const auto a = where ? where(from) : std::nullopt;
+        const auto b = where ? where(f.stack_object) : std::nullopt;
+        if (!a || !b) return unknown("where objects are isn't known");
+        double dir = std::atan2(b->x - a->x, a->y - b->y);
+        if (dir < 0) dir += 6.283185307179586;
+        const int16_t eighths = static_cast<int16_t>(static_cast<int>(std::lround(dir / 3.141592653589793 * 4)) % 8);
+        return set(static_cast<uint8_t>(ins.operand16(2)), static_cast<int16_t>(ins.operand16(0)), eighths, f, me) ? Step::True
+                                                                                                         : unknown("can't store a direction");
+    }
+    case 0x1D: { // Set Motive Change: a need changes by so much an hour, up to a limit
+        if (!me.motives_known) return Step::True;
+        const auto delta = get(ins.operands[0], static_cast<int16_t>(ins.operand16(4)), f, me);
+        const auto limit = get(ins.operands[1], static_cast<int16_t>(ins.operand16(6)), f, me);
+        if (!delta || !limit) return Step::Unknown;
+        const size_t motive = ins.operands[2];
+        if (motive >= me.motives.size()) return Step::True;
+        if (ins.operands[3] & 0x02) { // once: a step now rather than a rate
+            float& m = me.motives[motive];
+            if ((*delta > 0 && m > *limit) || (*delta < 0 && m < *limit)) return Step::True;
+            m += *delta;
+            if ((*delta > 0 && m > *limit) || (*delta < 0 && m < *limit)) m = *limit;
+            m = std::clamp(m, -100.0f, 100.0f);
+            return Step::True;
+        }
+        me.motive_changes[motive] = {static_cast<float>(*delta), static_cast<float>(*limit), *delta != 0};
+        return Step::True;
+    }
+    case 0x2A: { // Create New Object Instance: the new object becomes the stack object
+        uint32_t guid = 0;
+        for (int i = 0; i < 4; ++i) guid |= static_cast<uint32_t>(ins.operands[static_cast<size_t>(i)]) << (8 * i);
+        if (m_mode != Mode::Live) return unknown("making objects only happens live");
+        const auto id = create_object ? create_object(guid, f.stack_object ? f.stack_object : me.id) : std::nullopt;
+        if (!id) return unknown(std::format("can't make object {:08X}", guid));
+        object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), *id), *id);
+        // Where it starts: by me, by the stack object or another, in my
+        // hand, on the stack object, or out of the world.
+        const int16_t before = f.stack_object;
+        f.stack_object = *id;
+        if (place_object) {
+            Put how = Put::Away;
+            int16_t ref = me.id;
+            switch (ins.operands[4]) {
+            case 0: how = Put::InFront; break;         // in front of me
+            case 1: case 5: how = Put::At; break;      // on top of me, underneath me
+            case 2: how = Put::Held; break;            // in my hand
+            case 3: how = Put::InFront; ref = before; break; // in front of the stack object
+            case 4: how = Put::OnSlot; ref = before; break;  // in the stack object's slot 0
+            case 6: how = Put::Away; break;            // out of the world
+            case 7: how = Put::At; ref = at(f.args, 0).value_or(me.id); break; // below the object in parameter 0
+            case 8: how = Put::At; ref = at(f.locals, ins.operands[6]).value_or(me.id); break; // below the object in a local
+            case 9: how = Put::InFront; break;         // next to me (in a direction)
+            default: how = Put::Near; break;
+            }
+            if (how == Put::Held) contain(*id, ref ? ref : me.id, 0);
+            if (how == Put::OnSlot && ref) contain(*id, ref, 0);
+            if (!place_object(*id, how, ref ? ref : me.id) && how != Put::Away) {
+                contain(*id, 0, -1);
+                if (remove_object) remove_object(*id);
+                object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), *id), object_ids.end());
+                f.stack_object = before;
+                return Step::False;
+            }
+        }
+        run_init(*id);
+        return Step::True;
+    }
+    case 0x10: { // Find Location For: the stack object, around me (or an object in a local)
+        if (m_mode != Mode::Live || !place_object) return m_mode == Mode::Check ? unknown("placing objects only happens live") : Step::True;
+        const uint8_t mode = ins.operands[0], flags = ins.operands[2];
+        int16_t ref = me.id;
+        if (flags & 1) ref = at(f.locals, ins.operands[1]).value_or(me.id);
+        contain(f.stack_object, 0, -1);
+        if (mode == 1) return place_object(f.stack_object, Put::Away, ref) ? Step::True : Step::False;
+        return place_object(f.stack_object, Put::Near, ref) ? Step::True : Step::False;
+    }
+    case 0x74: { // Reach/Put: take an object into my hand (mode 0, operand 10), or put what I hold into a slot (temp 0) of one
+        if (m_mode != Mode::Live) return m_mode == Mode::Check ? unknown("reaching only happens live") : Step::True;
+        const auto target = get(ins.operands[3], static_cast<int16_t>(ins.operands[4] | ins.operands[5] << 8), f, me);
+        if (!target || !*target) return Step::False;
+        if (ins.operands[10] == 0) {
+            const VmObject* o = m_objects(*target);
+            if (!o || o->person) return Step::False;
+            contain(*target, me.id, 0);
+            if (snap_object) snap_object(*target, me.id, 0);
+            return Step::True;
+        }
+        const int16_t held = at(me.slot_contents, 0).value_or(int16_t{0});
+        if (!held) return Step::False;
+        const int slot = std::max<int>(0, me.temps[0]);
+        contain(held, *target, slot);
+        if (snap_object) snap_object(held, *target, slot);
+        return Step::True;
+    }
+    case 0x0D: { // Push Interaction: onto the stack object (a Sim), an interaction (0) of the object in a local or temp (1)
+        if (m_mode != Mode::Live) return m_mode == Mode::Check ? unknown("pushing interactions only happens live") : Step::True;
+        const uint8_t where = ins.operands[1];
+        const auto object = (ins.operands[3] & 0x20) ? at(f.locals, where) : at(me.temps, where);
+        if (!object || !push_interaction) return unknown("can't push the interaction");
+        return push_interaction(f.stack_object, *object, ins.operands[0]) ? Step::True : Step::False;
+    }
+    case 0x71: { // Snap Into: an object (three bytes from 0) into a slot (6) of another (from 3)
+        if (m_mode != Mode::Live) return Step::True;
+        const auto what = get(ins.operands[0], static_cast<int16_t>(ins.operands[1] | ins.operands[2] << 8), f, me);
+        const auto into = get(ins.operands[3], static_cast<int16_t>(ins.operands[4] | ins.operands[5] << 8), f, me);
+        if (!what || !into) return Step::True;
+        // A Sim snapped to a seat is placed by its animations already.
+        const VmObject* o = m_objects(*what);
+        if (!o || o->person || *what == *into) return Step::True;
+        contain(*what, *into, ins.operands[6]);
+        if (snap_object) snap_object(*what, *into, ins.operands[6]);
+        return Step::True;
+    }
+    case 0x12: { // Remove Object Instance: me (0) or the stack object (1)
+        if (m_mode != Mode::Live) return Step::True;
+        const int16_t target = ins.operand16(0) == 0 ? me.id : f.stack_object;
+        if (target != me.id) contain(target, 0, -1);
+        if (remove_object && target != me.id) {
+            remove_object(target);
+            // Gone if the engine took it away (it only takes away what scripts made).
+            if (!m_objects(target)) object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), target), object_ids.end());
+        }
+        return Step::True;
+    }
+    case 0x32: { // Add/Change the Action String: an entry the check offers, about the stack object
+        if (m_mode == Mode::Check && ins.operands[4] > 0) {
+            const VmObject* about = m_objects(f.stack_object);
+            const uint16_t table = ins.operand16(0) ? ins.operand16(0) : 0x12E;
+            const uint32_t group = about && about->private_group ? about->private_group : f.private_group;
+            std::string name = m_library.text(group, table, static_cast<uint16_t>(ins.operands[4] - 1));
+            if (name.empty() && group != f.private_group) name = m_library.text(f.private_group, table, static_cast<uint16_t>(ins.operands[4] - 1));
+            if (!name.empty()) {
+                ActionString a;
+                a.name = std::move(name);
+                a.args = {f.stack_object, me.temps[0], me.temps[1], me.temps[2]};
+                action_strings.push_back(std::move(a));
+            }
+        }
+        return Step::True;
+    }
+    // Things that only show, sound or tidy up, done as far as scripts can tell.
+    case 0x0F: // Break Point
+    case 0x07: // Refresh
+    case 0x17: // Play / Stop Sound Event (sounds come from the animations' events)
+    case 0x22: // UI Effect
+    case 0x23: // Camera Control
+    case 0x30: // Stop All Sounds
+    case 0x6B: // Animate Overlay
+    case 0x6C: // Animate Stop
+    case 0x6E: // Look At
+    case 0x70: // Effect Stop/Start
+    case 0x72: // Assign Locomotion Animations
+    case 0x73: // Debug
+    case 0x77: // Message
+    case 0x7B: // Cinematic
+    case 0x7C: // Want Satisfy
+        return Step::True;
+    case 0x03: // Find Best Interaction
+    case 0x13: // Make New Character
+    case 0x1E: // Gosub Found Action
+        return Step::False;
+    case 0x33: // Manage Inventory: there's no family inventory yet. Checks see
+        // nothing in it; live scripts (food tokens kept up to date as a
+        // meal is made) carry on as though it went through.
+        return m_mode == Mode::Live ? Step::True : Step::False;
+    default: return unknown(std::format("instruction 0x{:02X} not supported yet", ins.opcode));
+    }
+}
+
+std::optional<float> SimAntics::distance(int16_t a, int16_t b, int& levels)
+{
+    const auto pa = where ? where(a) : std::nullopt;
+    const auto pb = where ? where(b) : std::nullopt;
+    if (!pa || !pb) return std::nullopt;
+    levels = std::abs(pa->level - pb->level);
+    return std::hypot(pa->x - pb->x, pa->y - pb->y);
+}
+
+std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed)
+{
+    failed = false;
+    auto names = [&](uint32_t g, uint16_t t, uint16_t i) { return m_names ? m_names(g, t, i) : m_library.text(g, t, i); };
+    // Operands: the animation's index (a literal, or with flag 0x04 in
+    // operand 2 the parameter it is in).
+    int16_t index = static_cast<int16_t>(ins.operand16(0));
+    if (ins.operands[2] & 0x04) {
+        auto v = at(f.args, index);
+        if (!v) {
+            failed = true;
+            unknown("animation index parameter missing");
+            return std::nullopt;
+        }
+        index = *v;
+    }
+    if (index < 0) return std::nullopt;
+    PlanStep step;
+    if (sim) {
+        // At 6 the text list holding the names (0x81 adults, 0x82
+        // children, ...) and at 7 where it is (2: the global lists).
+        const uint16_t table = ins.operands[6];
+        uint32_t found_in = 0;
+        if (ins.operands[7] == 2) {
+            found_in = group_ids::GlobalBehavior;
+            step.sim_animation = names(found_in, table, static_cast<uint16_t>(index));
+        } else {
+            for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+                if (!g) continue;
+                step.sim_animation = names(g, table, static_cast<uint16_t>(index));
+                if (!step.sim_animation.empty()) {
+                    found_in = g;
+                    break;
+                }
+            }
+        }
+        if (step.sim_animation.empty() || step.sim_animation == "-") return std::nullopt;
+        // With flag 0x01 in operand 8 the stack object plays its half: the
+        // same entry of the object list that goes with the Sim's (adults'
+        // 0x81 with 0x86, children's 0x82 with 0x192).
+        const uint16_t object_table = table == 0x81 ? 0x86 : table == 0x82 ? 0x192 : 0;
+        if ((ins.operands[8] & 0x01) && object_table && found_in) {
+            std::string o = names(found_in, object_table, static_cast<uint16_t>(index));
+            if (!o.empty() && o != "-" && o != ".") {
+                step.object_animation = std::move(o);
+                step.object = f.stack_object;
+            }
+        }
+        return step;
+    }
+    // An object's animation: from the object list (0x86); at 6 and 7 where the object's id is.
+    const auto object = get(ins.operands[6], static_cast<int16_t>(ins.operands[7]), f, me);
+    if (!object) {
+        failed = true;
+        return std::nullopt;
+    }
+    for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+        if (g && !(step.object_animation = names(g, 0x86, static_cast<uint16_t>(index))).empty()) break;
+    }
+    if (step.object_animation.empty() || step.object_animation == "-" || step.object_animation == ".") return std::nullopt;
+    step.object = *object;
+    return step;
+}
+
+SimAntics::Step SimAntics::animate(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim)
+{
+    if (m_mode == Mode::Check) return unknown("animating would wait");
+    if (m_mode == Mode::Plan && !m_names) return Step::True;
+    bool failed = false;
+    auto step = animation_names(ins, f, me, sim, failed);
+    if (failed) return Step::Unknown;
+    if (!step) return Step::True;
+    if (m_mode == Mode::Plan) {
+        // Only the interaction's own object is followed.
+        if (!sim && step->object != f.stack_object) return Step::True;
+        m_plan->steps.push_back(std::move(*step));
+        if (m_plan->steps.size() >= (sim ? m_plan_limit : m_plan_limit * 2)) {
+            m_stop = true;
+            return unknown("long enough");
+        }
+        return Step::True;
+    }
+    ++m_thread->animations;
+    Wait w;
+    w.kind = WaitKind::Animate;
+    w.animation = std::move(*step);
+    // The script the animation's events call (operand bytes 4-5; 0 for none).
+    if (sim) w.event_tree = ins.operand16(4);
+    w.object = w.animation.object;
+    return wait(std::move(w));
+}
+
+SimAntics::Step SimAntics::run_tree_by_name(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me)
+{
+    // The script's name is entry (operand 4) - 1 of a text list 0x12F:
+    // the global one with flag 0x01 in operand 2, else the running
+    // script's own; it is looked for among the stack object's scripts.
+    Frame& f = stack.back();
+    if (ins.operands[4] == 0) return Step::False;
+    std::string name;
+    if (ins.operands[2] & 0x01) {
+        name = m_library.text(group_ids::GlobalBehavior, 0x12F, static_cast<uint16_t>(ins.operands[4] - 1));
+    } else {
+        for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+            if (g && !(name = m_library.text(g, 0x12F, static_cast<uint16_t>(ins.operands[4] - 1))).empty()) break;
+        }
+    }
+    if (name.empty()) return unknown("run tree by name: no name");
+    const VmObject* target = m_objects(f.stack_object);
+    if (!target) return Step::False;
+    uint16_t id = 0;
+    for (uint32_t g : {target->private_group, target->semi_group}) {
+        if (g && (id = m_library.find_by_name(g, name))) break;
+    }
+    if (!id) return Step::False;
+    // Its arguments: written out (operand 2 flags 0x30), else the temps.
+    std::vector<int16_t> args;
+    if (ins.operands[2] & 0x30) {
+        for (size_t i = 0; i < 3; ++i) {
+            const auto v = get(ins.operands[6 + i * 3], static_cast<int16_t>(ins.operand16(7 + i * 3)), f, me);
+            args.push_back(v.value_or(0));
+        }
+    } else {
+        args.assign(me.temps.begin(), me.temps.begin() + 4);
+    }
+    if (stack.size() > static_cast<size_t>(kMaxDepth)) return unknown("scripts nested too deep");
+    const int16_t so = f.stack_object;
+    if (!push(stack, id, target->private_group, target->semi_group, so, std::move(args))) return Step::False;
+    return Step::Pushed;
+}
+
+size_t SimAntics::function_entry(uint16_t function)
+{
+    // Scripts name functions as The Sims did (prepare food, cook, flat
+    // surface, dispose, eat, pick up from a slot, wash dishes, eating
+    // surface, sit, stand, serving surface, clean, gardening, wash hands,
+    // repair); The Sims 2's function tables put the engine's own (init,
+    // main, load, ...) first, so those sit further down.
+    static constexpr size_t kEntries[] = {18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 14, 28, 16, 17, 29};
+    return function < std::size(kEntries) ? kEntries[function] : SIZE_MAX;
+}
+
+SimAntics::Step SimAntics::run_functional_tree(const BehaviorInstruction& ins, std::vector<Frame>& stack)
+{
+    // The stack object's action for a function (its function table, OBJf).
+    Frame& f = stack.back();
+    const VmObject* target = m_objects(f.stack_object);
+    if (!target || !target->private_group) return Step::False;
+    const auto& functions = m_library.functions(target->private_group, target->definition_instance);
+    const size_t function = function_entry(ins.operand16(0));
+    if (function >= functions.size() || !functions[function].second) return Step::False;
+    if (stack.size() > static_cast<size_t>(kMaxDepth)) return unknown("scripts nested too deep");
+    const int16_t so = f.stack_object;
+    if (!push(stack, functions[function].second, target->private_group, target->semi_group, so, {})) return Step::False;
+    return Step::Pushed;
+}
+
+SimAntics::Step SimAntics::find_best_object_for_function(const BehaviorInstruction& ins, Frame& f, VmObject& me)
+{
+    // The nearest object that can do a function becomes the stack object.
+    const size_t function = function_entry(ins.operand16(0));
+    int16_t best = 0;
+    float best_distance = 1e9f;
+    for (int16_t id : object_ids) {
+        const VmObject* o = m_objects(id);
+        if (!o || o->person || !o->private_group || id == me.id) continue;
+        const auto& functions = m_library.functions(o->private_group, o->definition_instance);
+        if (function >= functions.size() || !functions[function].second) continue;
+        int levels = 0;
+        const float d = distance(me.id, id, levels).value_or(50.0f) + 20.0f * static_cast<float>(levels);
+        if (d < best_distance) {
+            best_distance = d;
+            best = id;
+        }
+    }
+    if (!best) return Step::False;
+    f.stack_object = best;
+    return Step::True;
+}
+
+} // namespace genie

@@ -6,9 +6,12 @@
 #include "ui/font.h"
 #include "ui/ui_script.h"
 
+#include <functional>
 #include <memory>
+#include <set>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -25,6 +28,8 @@ public:
     View& operator=(const View&) = delete;
 
     bool load(const ResourceKey& script_key, std::string& error);
+    // The same from a layout's text.
+    bool load_text(std::string_view text, std::string& error);
 
     // Optional: font and style sizes for captions. Without a font, text is skipped.
     void set_font(Font* font, const FontStyles* styles) { m_font = font; m_styles = styles; }
@@ -52,14 +57,59 @@ public:
     void set_image(uint32_t element_id, int width, int height, const std::vector<uint8_t>& rgba);
     void clear_image(uint32_t element_id);
     void set_caption(uint32_t element_id, std::string text);
+    // Per-element overrides, for elements that share ids.
+    void set_text(const Element* e, std::string text) { m_text_overrides[e] = std::move(text); }
+    void set_element_image(const Element* e, int width, int height, const std::vector<uint8_t>& rgba);
+    // A button drawn held down (the current speed, the open panel).
+    void set_latched(const Element* e, bool latched);
+    // Draws only part of an element's image, as a bar's fill: `from` to `to`
+    // (0 to 1) across it, or up from the bottom when `vertical`.
+    void set_fill(const Element* e, float from, float to, bool vertical = false) { m_fills[e] = {from, to, vertical}; }
+    // Draws an element with its image swapped for another, or only a part of
+    // it (the image's pixels): a motive bar shows one row of its colour strip.
+    void set_image_part(const Element* e, const ResourceKey& image, const gfx::FRect& part) { m_parts[e] = {image, part}; }
+    // Drawn by the caller after the element (bars, meters): called with the
+    // element's box in render coordinates.
+    using CustomDraw = std::function<void(const Element&, float x, float y, float w, float h)>;
+    void set_custom_draw(CustomDraw draw) { m_custom_draw = std::move(draw); }
+    // The first element (depth-first) whose caption is `caption`.
+    Element* find_caption(std::string_view caption);
+    Element* root() { return m_script && !m_script->roots.empty() ? m_script->roots.front().get() : nullptr; }
+    // The button last released under the mouse (on_mouse_up's), or null.
+    const Element* clicked() const { return m_clicked; }
+    // The element under the mouse at the last on_mouse_move (any visible
+    // element, not just buttons), for tooltips and for keeping clicks off
+    // the world behind the panel.
+    const Element* hovered() const { return m_hover; }
+    bool covers(float x, float y) const;
+
     // Hides the whole view from drawing and hit testing.
     void set_visible(bool v) { m_visible = v; }
     bool visible() const { return m_visible; }
     // Mouse position in layout coordinates.
     void on_mouse_move(float x, float y);
     // Returns the id of the button released under the mouse, if any.
+    // Called with a sound event when a button is pressed or released
+    // (its btnclicksnd / btnupsnd, or the default click).
+    using SoundHandler = std::function<void(uint32_t event)>;
+    void set_sound_handler(SoundHandler handler) { m_sound = std::move(handler); }
+    static constexpr uint32_t kDefaultClickSound = 0xFF4A5202;
+
     std::optional<uint32_t> on_mouse_down(float x, float y);
     std::optional<uint32_t> on_mouse_up(float x, float y);
+
+    // Scrollbars (GZWinScrollbar2, the options pages' sliders): drawn from
+    // their container and thumb images, dragged with the mouse. Their value
+    // runs from minvalue to maxvalue less visiblerange; releasing one after a
+    // drag reports it as clicked().
+    // Off unless asked for: other screens page through their lists instead.
+    void enable_scrollbars(bool on = true) { m_scrollbars = on; }
+    static bool is_scrollbar(const Element& e);
+    float scroll_value(const Element& e) const;
+    void set_scroll_value(const Element* e, float value);
+    // The value's place along the bar, 0..1, and back.
+    float scroll_fraction(const Element& e) const;
+    void set_scroll_fraction(const Element* e, float fraction);
 
     struct Stats {
         size_t elements = 0;
@@ -87,6 +137,14 @@ private:
     bool m_visible = true;
     std::unordered_map<uint32_t, std::unique_ptr<gfx::Texture>> m_image_overrides;
     std::unordered_map<uint32_t, std::string> m_caption_overrides;
+    std::unordered_map<const Element*, std::string> m_text_overrides;
+    std::unordered_map<const Element*, std::unique_ptr<gfx::Texture>> m_element_images;
+    std::set<const Element*> m_latched;
+    std::unordered_map<const Element*, std::tuple<float, float, bool>> m_fills;
+    std::unordered_map<const Element*, std::pair<ResourceKey, gfx::FRect>> m_parts;
+    CustomDraw m_custom_draw;
+    SoundHandler m_sound;
+    const Element* m_clicked = nullptr;
     std::unordered_map<ResourceKey, std::unique_ptr<gfx::Texture>, ResourceKeyHash> m_textures;
     std::unordered_map<ResourceKey, std::optional<StringTable>, ResourceKeyHash> m_tables;
     Font* m_font = nullptr;
@@ -94,6 +152,13 @@ private:
     uint8_t m_language = 1;
     const Element* m_hover = nullptr;
     const Element* m_pressed = nullptr;
+    std::unordered_map<const Element*, float> m_scroll_values;
+    bool m_scrollbars = false;
+    const Element* m_dragging = nullptr; // the scrollbar held down
+    Rect m_drag_rect;                    // its box on screen
+    void drag_to(float x, float y);
+    std::optional<Rect> screen_rect(const Element* target) const;
+    void draw_scrollbar(const Element& e, const gfx::FRect& dst);
     Stats m_stats;
 };
 

@@ -6,7 +6,15 @@
   "window": {
     "width": 1280,
     "height": 720,
-    "fullscreen": false
+    "fullscreen": false,
+    "vsync": true,
+    "maxFps": 60
+  },
+  "volume": {
+    "master": 0.8,
+    "music": 0.6,
+    "effects": 1.0,
+    "ambience": 0.8
   },
   "logLevel": "info"
 }

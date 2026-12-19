@@ -1,0 +1,1414 @@
+#include "content/sim.h"
+
+#include "content/dbpf.h"
+#include "content/hash.h"
+#include "content/property_set.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <functional>
+#include <map>
+#include <numbers>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace genie {
+
+// ---------------------------------------------------------------- transforms
+
+SimTransform SimTransform::from(const sg::Transform& t)
+{
+    SimTransform a;
+    const float x = t.q[0], y = t.q[1], z = t.q[2], w = t.q[3];
+    const float n = std::sqrt(x * x + y * y + z * z + w * w);
+    if (n > 1e-6f) {
+        const float qx = x / n, qy = y / n, qz = z / n, qw = w / n;
+        a.m[0][0] = 1 - 2 * (qy * qy + qz * qz);
+        a.m[0][1] = 2 * (qx * qy - qz * qw);
+        a.m[0][2] = 2 * (qx * qz + qy * qw);
+        a.m[1][0] = 2 * (qx * qy + qz * qw);
+        a.m[1][1] = 1 - 2 * (qx * qx + qz * qz);
+        a.m[1][2] = 2 * (qy * qz - qx * qw);
+        a.m[2][0] = 2 * (qx * qz - qy * qw);
+        a.m[2][1] = 2 * (qy * qz + qx * qw);
+        a.m[2][2] = 1 - 2 * (qx * qx + qy * qy);
+    }
+    for (int r = 0; r < 3; ++r) a.m[r][3] = t.t[r];
+    return a;
+}
+
+SimTransform SimTransform::rotation(const float axis[3], float radians, const float about[3])
+{
+    const float l = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+    SimTransform r;
+    if (l < 1e-8f) return r;
+    const float x = axis[0] / l, y = axis[1] / l, z = axis[2] / l;
+    const float c = std::cos(radians), s = std::sin(radians), t = 1 - c;
+    r.m[0][0] = t * x * x + c;     r.m[0][1] = t * x * y - s * z; r.m[0][2] = t * x * z + s * y;
+    r.m[1][0] = t * x * y + s * z; r.m[1][1] = t * y * y + c;     r.m[1][2] = t * y * z - s * x;
+    r.m[2][0] = t * x * z - s * y; r.m[2][1] = t * y * z + s * x; r.m[2][2] = t * z * z + c;
+    // Turning about a point: p' = R (p - a) + a.
+    for (int i = 0; i < 3; ++i) {
+        r.m[i][3] = about[i] - (r.m[i][0] * about[0] + r.m[i][1] * about[1] + r.m[i][2] * about[2]);
+    }
+    return r;
+}
+
+SimTransform SimTransform::operator*(const SimTransform& b) const
+{
+    SimTransform o;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float s = c == 3 ? m[r][3] : 0.0f;
+            for (int k = 0; k < 3; ++k) s += m[r][k] * b.m[k][c];
+            o.m[r][c] = s;
+        }
+    }
+    return o;
+}
+
+void SimTransform::point(const float* in, float* out) const
+{
+    for (int r = 0; r < 3; ++r) out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2] + m[r][3];
+}
+
+void SimTransform::vector(const float* in, float* out) const
+{
+    for (int r = 0; r < 3; ++r) out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2];
+}
+
+const float* SimTransform::translation_column(float out[3]) const
+{
+    for (int r = 0; r < 3; ++r) out[r] = m[r][3];
+    return out;
+}
+
+SimTransform SimTransform::inverse() const
+{
+    const auto& a = m;
+    const float det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                      a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    SimTransform o;
+    if (std::fabs(det) < 1e-12f) return o;
+    const float k = 1 / det;
+    o.m[0][0] = (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * k;
+    o.m[0][1] = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * k;
+    o.m[0][2] = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * k;
+    o.m[1][0] = (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * k;
+    o.m[1][1] = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * k;
+    o.m[1][2] = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * k;
+    o.m[2][0] = (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * k;
+    o.m[2][1] = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * k;
+    o.m[2][2] = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * k;
+    for (int r = 0; r < 3; ++r) o.m[r][3] = -(o.m[r][0] * a[0][3] + o.m[r][1] * a[1][3] + o.m[r][2] * a[2][3]);
+    return o;
+}
+
+namespace {
+
+std::string lower(std::string s)
+{
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool ends_with(const std::string& s, std::string_view suffix)
+{
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool contains(const std::string& s, std::string_view part)
+{
+    return lower(s).find(part) != std::string::npos;
+}
+
+uint32_t parse_u32(const std::string* s)
+{
+    if (!s || s->empty()) return 0;
+    return static_cast<uint32_t>(std::strtoul(s->c_str(), nullptr, s->starts_with("0x") || s->starts_with("0X") ? 16 : 10));
+}
+
+std::optional<int> parse_int(const std::string* s)
+{
+    if (!s || s->empty()) return std::nullopt;
+    char* end = nullptr;
+    const long v = std::strtol(s->c_str(), &end, 10);
+    if (end == s->c_str()) return std::nullopt;
+    return static_cast<int>(v);
+}
+
+// The group a "##0x1c0532fa!name" style name points into, if it says.
+std::optional<uint32_t> name_group(const std::string& name)
+{
+    if (!name.starts_with('#')) return std::nullopt;
+    const size_t start = name.find("0x");
+    const size_t bang = name.find('!');
+    if (start == std::string::npos || bang == std::string::npos || start > bang) return std::nullopt;
+    return static_cast<uint32_t>(std::strtoul(name.substr(start + 2, bang - start - 2).c_str(), nullptr, 16));
+}
+
+constexpr float kArmDrop = 78.0f;   // degrees the upper arms come down from the bind pose
+constexpr float kElbowBend = 8.0f;  // and the forearms bend forward
+
+// Outfit slots, by bit in an outfit list's part mask.
+constexpr std::pair<uint32_t, const char*> kCategories[] = {
+    {0x01, "hair"}, {0x02, "face"}, {0x04, "top"}, {0x08, "body"}, {0x10, "bottom"}, {0x20, "accessory"},
+};
+constexpr uint32_t kEverydayOutfit = 1;
+
+struct Part {
+    std::string category;
+    std::string name;
+    sg::Primitive primitive; // positions/normals already through the shape's transform
+    std::vector<sg::Transform> bind_poses; // its geometry's inverse bind pose per joint
+    const sg::Block* material = nullptr;
+    std::shared_ptr<sg::Collection> material_owner;
+};
+
+// Everything one build needs: the character file and lookups through it.
+class Build {
+public:
+    // Keys by (type, group, instance), for keys listed without their high
+    // instance word (a skeleton is named by type, group and instance only).
+    using LowKeys = std::unordered_map<uint32_t, std::unordered_map<uint64_t, ResourceKey>>;
+
+    // `character` is the Sim's own package, if it has one (Create a Sim's
+    // Sims are put together from the game's parts alone).
+    Build(const ResourceIndex& resources, ModelLibrary& library, const DbpfPackage* character, LowKeys& low_keys)
+        : m_resources(resources), m_library(library), m_character(character), m_low_keys(low_keys)
+    {
+    }
+
+    std::optional<ResourceKey> full_key(const ResourceKey& key)
+    {
+        auto it = m_low_keys.find(key.type);
+        if (it == m_low_keys.end()) {
+            auto& map = m_low_keys[key.type];
+            for (const ResourceKey& k : m_resources.keys_of_type(key.type)) map.emplace((static_cast<uint64_t>(k.group) << 32) | k.instance, k);
+            it = m_low_keys.find(key.type);
+        }
+        const auto found = it->second.find((static_cast<uint64_t>(key.group) << 32) | key.instance);
+        if (found == it->second.end()) return std::nullopt;
+        return found->second;
+    }
+
+    // A resource: local-group keys from the character file, others from the
+    // game (falling back to the scenegraph group for scenegraph types).
+    std::optional<std::vector<uint8_t>> read(const ResourceKey& key)
+    {
+        std::string e;
+        if ((key.group == sg::kLocalGroup || key.group == 0) && m_character) {
+            for (const DbpfEntry& en : m_character->entries()) {
+                if (en.key.type == key.type && en.key.instance == key.instance && (key.instance_high == 0 || en.key.instance_high == key.instance_high)) {
+                    return m_character->read(en, e);
+                }
+            }
+        }
+        if (key.group == sg::kLocalGroup) return std::nullopt;
+        if (auto d = m_resources.read(key, e)) return d;
+        if (key.group != group_ids::Scenegraph) {
+            ResourceKey k = key;
+            k.group = group_ids::Scenegraph;
+            if (auto d = m_resources.read(k, e)) return d;
+        }
+        if (key.instance_high == 0) {
+            if (const auto full = full_key(key)) return m_resources.read(*full, e);
+        }
+        return std::nullopt;
+    }
+
+    std::optional<sg::Collection> collection(const ResourceKey& key)
+    {
+        auto d = read(key);
+        if (!d) return std::nullopt;
+        std::string e;
+        return sg::Collection::parse(*d, e);
+    }
+
+    // A scenegraph resource by name: in the character file when `local`,
+    // else in the group its name gives or the scenegraph group.
+    std::optional<sg::Collection> named(const std::string& name, uint32_t type, bool local)
+    {
+        std::string bare = sg::strip_name_prefix(name);
+        const std::string suffix = type == type_ids::ScenegraphTxmt ? "_txmt" : type == type_ids::ScenegraphGmnd ? "_gmnd" : "";
+        if (!suffix.empty() && !ends_with(lower(bare), suffix)) bare += suffix;
+        if (local) {
+            ResourceKey key = key_from_name(bare, sg::kLocalGroup, type);
+            if (auto c = collection(key)) return c;
+            // A Sim's own resources in its character file (its face's
+            // material) are keyed without the name's high instance.
+            key.instance_high = 0;
+            if (auto c = collection(key)) return c;
+        }
+        const uint32_t group = name_group(name).value_or(group_ids::Scenegraph);
+        if (auto c = collection(key_from_name(bare, group, type))) return c;
+        if (group != group_ids::Scenegraph) return collection(key_from_name(bare, group_ids::Scenegraph, type));
+        return std::nullopt;
+    }
+
+    std::vector<ResourceKey> key_list(const ResourceKey& owner)
+    {
+        std::vector<ResourceKey> keys;
+        auto d = read(ResourceKey{type_ids::ResourceKeyList, owner.group, owner.instance, owner.instance_high});
+        if (!d) return keys;
+        const auto& b = *d;
+        auto u32 = [&](size_t at) -> uint32_t {
+            uint32_t v = 0;
+            if (at + 4 <= b.size()) std::memcpy(&v, b.data() + at, 4);
+            return v;
+        };
+        size_t at = 0;
+        uint32_t version = 1, count = u32(0);
+        at = 4;
+        if (count == 0xDEADBEEF) {
+            version = u32(4);
+            count = u32(8);
+            at = 12;
+        }
+        const size_t each = version > 1 ? 16 : 12;
+        for (uint32_t i = 0; i < count && at + each <= b.size(); ++i, at += each) {
+            keys.push_back(ResourceKey{u32(at), u32(at + 4), u32(at + 8), version > 1 ? u32(at + 12) : 0});
+        }
+        return keys;
+    }
+
+    // A shape's parts at its best detail, through `xf`.
+    void add_shape(const ResourceKey& shape_key, const SimTransform& xf, const std::string& category,
+        const std::map<std::string, std::shared_ptr<sg::Collection>>& overrides, std::vector<Part>& out)
+    {
+        auto shape_c = collection(shape_key);
+        const sg::Block* shape = shape_c ? shape_c->first(sg::block::Shape) : nullptr;
+        if (!shape) {
+            ++m_missing;
+            return;
+        }
+        const bool local = shape_key.group == sg::kLocalGroup;
+        // The geometry nodes at the best detail: named, or (a Sim's own face)
+        // linked through the shape's file links.
+        uint32_t best = UINT32_MAX;
+        for (const auto& [lod, n] : shape->meshes) best = std::min(best, lod);
+        for (const auto& [lod, link] : shape->mesh_links) best = std::min(best, lod);
+        struct Node {
+            std::optional<sg::Collection> gmnd;
+            uint32_t group = 0; // where its geometry data is
+        };
+        std::vector<Node> nodes;
+        for (const auto& [lod, mesh_name] : shape->meshes) {
+            if (lod == best) nodes.push_back({named(mesh_name, type_ids::ScenegraphGmnd, local),
+                local ? sg::kLocalGroup : name_group(mesh_name).value_or(group_ids::Scenegraph)});
+        }
+        for (const auto& [lod, link] : shape->mesh_links) {
+            if (lod != best) continue;
+            const auto key = shape_c->link(link, shape_key.group);
+            if (key && key->type == type_ids::ScenegraphGmnd) nodes.push_back({collection(*key), key->group});
+            else nodes.push_back({});
+        }
+        for (Node& n : nodes) {
+            auto& gmnd = n.gmnd;
+            const sg::Block* node = gmnd ? gmnd->first(sg::block::GeometryNode) : nullptr;
+            const auto gmdc_key = node ? gmnd->link(node->geometry, n.group) : std::nullopt;
+            auto gmdc = gmdc_key ? collection(*gmdc_key) : std::nullopt;
+            const sg::Block* data = gmdc ? gmdc->first(sg::block::GeometryData) : nullptr;
+            if (!data) {
+                ++m_missing;
+                continue;
+            }
+            for (const sg::Primitive& p : data->primitives) {
+                if (contains(p.name, "shadow")) continue;
+                Part part;
+                part.category = category;
+                part.name = p.name;
+                part.primitive = p;
+                part.bind_poses = data->bind_poses;
+                const size_t n = p.positions.size() / 3;
+                for (size_t i = 0; i < n; ++i) {
+                    xf.point(&p.positions[i * 3], &part.primitive.positions[i * 3]);
+                    if (p.normals.size() == n * 3) xf.vector(&p.normals[i * 3], &part.primitive.normals[i * 3]);
+                }
+                if (auto it = overrides.find(lower(p.name)); it != overrides.end()) {
+                    part.material_owner = it->second;
+                } else {
+                    for (const auto& [prim, mat] : shape->bindings) {
+                        if (lower(prim) != lower(p.name)) continue;
+                        if (auto m = named(mat, type_ids::ScenegraphTxmt, local)) part.material_owner = std::make_shared<sg::Collection>(std::move(*m));
+                        break;
+                    }
+                }
+                if (part.material_owner) part.material = part.material_owner->first(sg::block::Material);
+                if (!part.material) continue; // unbound primitives are helpers
+                out.push_back(std::move(part));
+            }
+        }
+    }
+
+    // Every shape of a CRES, placed by the tree's transforms.
+    void add_cres(const ResourceKey& key, const std::string& category,
+        const std::map<std::string, std::shared_ptr<sg::Collection>>& overrides, std::vector<Part>& out)
+    {
+        auto c = collection(key);
+        const sg::Block* root = c ? c->first(sg::block::ResourceNode) : nullptr;
+        if (!root) {
+            ++m_missing;
+            return;
+        }
+        const uint32_t group = key.group;
+        std::function<void(const sg::Block&, const SimTransform&, int)> walk = [&](const sg::Block& node, const SimTransform& parent, int depth) {
+            if (depth > 64) return;
+            for (const sg::Ref& r : node.children) {
+                if (r.kind != sg::Ref::Kind::Internal || r.index < 0 || static_cast<size_t>(r.index) >= c->blocks.size()) continue;
+                const sg::Block& child = c->blocks[static_cast<size_t>(r.index)];
+                if (&child == &node) continue;
+                const SimTransform xf = child.has_transform ? parent * SimTransform::from(child.transform) : parent;
+                if (child.type == sg::block::ShapeRefNode) {
+                    for (const sg::Ref& s : child.shapes) {
+                        if (auto k = c->link(s, group); k && k->type == type_ids::ScenegraphShpe) add_shape(*k, xf, category, overrides, out);
+                    }
+                }
+                if (child.type == sg::block::ShapeRefNode || child.type == sg::block::TransformNode) walk(child, xf, depth + 1);
+            }
+        };
+        walk(*root, SimTransform{}, 0);
+    }
+
+    // One outfit entry: a skin entry (GZPS) or a shape/CRES key.
+    void add_entry(const std::string& category, const ResourceKey& key, std::vector<Part>& out)
+    {
+        static const std::map<std::string, std::shared_ptr<sg::Collection>> kNone;
+        if (key.type == type_ids::ScenegraphShpe) return add_shape(key, SimTransform{}, category, kNone, out);
+        if (key.type == type_ids::ScenegraphCres) return add_cres(key, category, kNone, out);
+        // Mesh overlays (glasses, beards) are written like the parts.
+        if (key.type != type_ids::SkinEntry && key.type != type_ids::MeshOverlay) return;
+        auto d = read(key);
+        std::string e;
+        auto entry = d ? PropertySet::parse(*d, e) : std::nullopt;
+        if (!entry) {
+            ++m_missing;
+            return;
+        }
+        const std::vector<ResourceKey> keys = key_list(key);
+        auto key_of = [&](const std::string& prefix) -> std::optional<ResourceKey> {
+            if (auto idx = parse_int(entry->get(prefix + "keyidx")); idx && *idx >= 0 && static_cast<size_t>(*idx) < keys.size()) {
+                const ResourceKey& k = keys[static_cast<size_t>(*idx)];
+                if (k.type != 0) return k;
+                return std::nullopt;
+            }
+            if (const std::string* type = entry->get(prefix + "restypeid")) {
+                return ResourceKey{parse_u32(type), parse_u32(entry->get(prefix + "groupid")), parse_u32(entry->get(prefix + "id")), 0};
+            }
+            return std::nullopt;
+        };
+        std::map<std::string, std::shared_ptr<sg::Collection>> overrides;
+        const int count = parse_int(entry->get("numoverrides")).value_or(0);
+        for (int i = 0; i < count && i < 64; ++i) {
+            const std::string* subset = entry->get(std::format("override{}subset", i));
+            const auto mk = key_of(std::format("override{}resource", i));
+            if (!subset || !mk) continue;
+            if (auto m = collection(*mk); m && m->first(sg::block::Material)) overrides[lower(*subset)] = std::make_shared<sg::Collection>(std::move(*m));
+        }
+        if (const auto shape = key_of("shape"); shape && shape->type == type_ids::ScenegraphShpe && read(*shape)) {
+            return add_shape(*shape, SimTransform{}, category, overrides, out);
+        }
+        if (const auto res = key_of("resource")) {
+            if (res->type == type_ids::ScenegraphCres) return add_cres(*res, category, overrides, out);
+            if (res->type == type_ids::ScenegraphShpe) return add_shape(*res, SimTransform{}, category, overrides, out);
+        }
+        ++m_missing;
+    }
+
+    // A texture decoded to RGBA (local copies in the character file first).
+    bool texture(const std::string& name, std::vector<uint8_t>& rgba, int& w, int& h)
+    {
+        std::string bare = sg::strip_name_prefix(name);
+        if (!ends_with(lower(bare), "_txtr")) bare += "_txtr";
+        std::string e;
+        if (m_character || !m_textures) return m_library.load_texture(bare, rgba, w, h, e, m_character);
+        // The game's own textures are kept decoded: Create a Sim builds a
+        // Sim for every picture in its bins, mostly from the same few.
+        const std::string key = lower(bare);
+        if (auto it = m_textures->images.find(key); it != m_textures->images.end()) {
+            rgba = it->second->rgba;
+            w = it->second->width;
+            h = it->second->height;
+            return true;
+        }
+        if (!m_library.load_texture(bare, rgba, w, h, e, nullptr)) return false;
+        constexpr size_t kBudget = size_t{256} << 20;
+        if (m_textures->bytes + rgba.size() > kBudget) {
+            m_textures->images.clear();
+            m_textures->bytes = 0;
+        }
+        m_textures->images.emplace(key, std::make_shared<const SimBuilder::TextureCache::Image>(SimBuilder::TextureCache::Image{rgba, w, h}));
+        m_textures->bytes += rgba.size();
+        return true;
+    }
+
+    void cache_textures(SimBuilder::TextureCache* cache) { m_textures = cache; }
+
+    int missing() const { return m_missing; }
+
+private:
+    const ResourceIndex& m_resources;
+    ModelLibrary& m_library;
+    const DbpfPackage* m_character;
+    LowKeys& m_low_keys;
+    SimBuilder::TextureCache* m_textures = nullptr;
+    int m_missing = 0;
+};
+
+// Lays `layer` over `base` (scaled to the base's size), by the layer's alpha.
+void composite_over(std::vector<uint8_t>& base, int bw, int bh, const std::vector<uint8_t>& layer, int lw, int lh)
+{
+    for (int y = 0; y < bh; ++y) {
+        const int sy = y * lh / bh;
+        for (int x = 0; x < bw; ++x) {
+            const int sx = x * lw / bw;
+            const uint8_t* s = &layer[(static_cast<size_t>(sy) * lw + sx) * 4];
+            uint8_t* d = &base[(static_cast<size_t>(y) * bw + x) * 4];
+            const float a = s[3] / 255.0f;
+            for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>(d[c] * (1 - a) + s[c] * a + 0.5f);
+            d[3] = std::max(d[3], s[3]);
+        }
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- skeleton
+
+int SimSkeleton::find(std::string_view name) const
+{
+    for (size_t i = 0; i < bones.size(); ++i) {
+        if (lower(bones[i].name) == lower(std::string(name))) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+SimSkeleton SimSkeleton::from(const sg::Collection& cres)
+{
+    SimSkeleton s;
+    const sg::Block* root = cres.first(sg::block::ResourceNode);
+    if (!root) return s;
+    std::function<void(const sg::Block&, const SimTransform&, int, int)> walk = [&](const sg::Block& node, const SimTransform& parent, int parent_bone, int depth) {
+        if (depth > 128) return;
+        for (const sg::Ref& r : node.children) {
+            if (r.kind != sg::Ref::Kind::Internal || r.index < 0 || static_cast<size_t>(r.index) >= cres.blocks.size()) continue;
+            const sg::Block& child = cres.blocks[static_cast<size_t>(r.index)];
+            if (&child == &node) continue;
+            // Joints are transform nodes, and shape nodes that name a joint
+            // (some doors hang their leaf on one).
+            const bool shape_joint = child.type == sg::block::ShapeRefNode && child.has_transform && child.bone_id >= 0 && child.bone_id < 1024;
+            if (child.type != sg::block::TransformNode && !shape_joint) continue;
+            Bone b;
+            b.name = child.name;
+            b.parent = parent_bone;
+            b.bone_id = child.bone_id;
+            b.local = child.transform;
+            for (const sg::Ref& x : child.extensions) {
+                if (x.kind != sg::Ref::Kind::Internal || x.index < 0 || static_cast<size_t>(x.index) >= cres.blocks.size()) continue;
+                const sg::Block& ext = cres.blocks[static_cast<size_t>(x.index)];
+                if (ext.type == sg::block::BoneDataExtension) std::memcpy(b.orientation, ext.joint_orientation, sizeof b.orientation);
+            }
+            b.world = parent * SimTransform::from(child.transform);
+            s.bones.push_back(b);
+            walk(child, b.world, static_cast<int>(s.bones.size()) - 1, depth + 1);
+        }
+    };
+    walk(*root, SimTransform{}, -1, 0);
+    return s;
+}
+
+std::unordered_map<uint32_t, std::filesystem::path> character_files_by_guid(const std::filesystem::path& characters_folder)
+{
+    constexpr size_t kGuidOffset = 0x5C;
+    std::unordered_map<uint32_t, std::filesystem::path> out;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(characters_folder, ec)) {
+        if (!entry.is_regular_file(ec) || lower(entry.path().extension().string()) != ".package") continue;
+        std::string e;
+        auto package = DbpfPackage::open(entry.path(), e);
+        if (!package) continue;
+        for (const DbpfEntry& en : package->entries()) {
+            if (en.key.type != type_ids::ObjectDefinition) continue;
+            auto d = package->read(en, e);
+            if (d && d->size() >= kGuidOffset + 4) {
+                uint32_t guid = 0;
+                std::memcpy(&guid, d->data() + kGuidOffset, 4);
+                out.emplace(guid, entry.path());
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::filesystem::path person_character_file(std::span<const uint8_t> record,
+    const std::unordered_map<uint32_t, std::filesystem::path>& by_guid)
+{
+    for (size_t i = 0; i + 4 <= record.size(); ++i) {
+        uint32_t v = 0;
+        std::memcpy(&v, record.data() + i, 4);
+        if (v == 0 || v == 0xFFFFFFFF) continue;
+        if (auto it = by_guid.find(v); it != by_guid.end()) return it->second;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------- animation
+
+std::string SimRig::idle_animation() const
+{
+    switch (age) {
+    case 'b': return {};
+    case 'p': return "p-idle-neutral-breatheLoop_anim";
+    case 'c': return "c-idle-neutral-armsSide-wtC-breatheLoop_anim";
+    default: return "a-idle-neutral-armsSide-wtC-breatheLoop_anim";
+    }
+}
+
+std::string SimRig::walk_animation() const
+{
+    const char* g = gender == 'f' ? "female" : "male";
+    switch (age) {
+    case 'b':
+    case 'p': return {}; // babies are carried; toddlers have no walk of their own
+    case 'c': return "c-walk-alt0-normal_anim";
+    case 'e': return std::format("e-{}-walk-alt0-normal_anim", g);
+    default: return std::format("a-{}-walk-alt0-normal_anim", g);
+    }
+}
+
+namespace {
+
+struct V3 {
+    float x = 0, y = 0, z = 0;
+    V3 operator+(V3 b) const { return {x + b.x, y + b.y, z + b.z}; }
+    V3 operator-(V3 b) const { return {x - b.x, y - b.y, z - b.z}; }
+    V3 operator*(float k) const { return {x * k, y * k, z * k}; }
+};
+float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+float length(V3 a) { return std::sqrt(dot(a, a)); }
+V3 normalized(V3 a)
+{
+    const float l = length(a);
+    return l > 1e-12f ? a * (1 / l) : V3{};
+}
+V3 position(const SimTransform& t) { return {t.m[0][3], t.m[1][3], t.m[2][3]}; }
+
+// Euler angles in degrees, applied X then Y then Z, as a quaternion.
+void euler_quaternion(float x, float y, float z, float q[4])
+{
+    const float k = std::numbers::pi_v<float> / 360;
+    const float sx = std::sin(x * k), cx = std::cos(x * k);
+    const float sy = std::sin(y * k), cy = std::cos(y * k);
+    const float sz = std::sin(z * k), cz = std::cos(z * k);
+    q[0] = cz * cy * sx - sz * cx * sy;
+    q[1] = cz * cx * sy + sz * cy * sx;
+    q[2] = sz * cx * cy - cz * sx * sy;
+    q[3] = cz * cx * cy + sz * sx * sy;
+}
+
+// A node's transform relative to its parent at `tick`: keyed values where
+// the animation has them, else `rest`. A keyed rotation is turned by the
+// joint's orientation (`orientation` after the keyed angles).
+SimTransform animated(std::string_view name, const sg::Transform& rest, const float orientation[4], const Animation& a, float tick)
+{
+    sg::Transform t = rest;
+    if (const AnimationChannel* r = a.find(name, AnimationChannel::Rotation); r && r->kind == AnimationChannel::EulerDegrees) {
+        float e[4];
+        euler_quaternion(r->sample(0, tick), r->sample(1, tick), r->sample(2, tick), e);
+        const float* o = orientation;
+        // t.q = o * e
+        t.q[0] = o[3] * e[0] + o[0] * e[3] + o[1] * e[2] - o[2] * e[1];
+        t.q[1] = o[3] * e[1] - o[0] * e[2] + o[1] * e[3] + o[2] * e[0];
+        t.q[2] = o[3] * e[2] + o[0] * e[1] - o[1] * e[0] + o[2] * e[3];
+        t.q[3] = o[3] * e[3] - o[0] * e[0] - o[1] * e[1] - o[2] * e[2];
+    }
+    if (const AnimationChannel* p = a.find(name, AnimationChannel::Position); p && p->kind == AnimationChannel::Vector) {
+        for (int i = 0; i < 3; ++i) t.t[i] = p->sample(static_cast<size_t>(i), tick);
+    }
+    return SimTransform::from(t);
+}
+
+class Poser {
+public:
+    Poser(const SimSkeleton& s, const Animation& a, float tick, std::vector<SimTransform>& world) : m_s(s), m_a(a), m_tick(tick), m_world(world) {}
+
+    // Two-bone IK: turns `upper` so the middle joint lies toward the pole at
+    // the distance that lets `middle` reach the target, then turns `middle`
+    // onto it; the end bone takes the orientation of `orient` when the
+    // animation turns it.
+    // `goal_at`, when given, stands in for the target's position.
+    void solve(std::string_view upper, std::string_view middle, std::string_view end, const std::string& target, const std::string& pole,
+        const std::string& orient, const V3* goal_at = nullptr)
+    {
+        if (!goal_at && !m_a.find(target, AnimationChannel::Position)) return;
+        const int a = m_s.find(upper), m = m_s.find(middle), e = m_s.find(end);
+        if (a < 0 || m < 0 || e < 0) return;
+        std::optional<SimTransform> goal;
+        if (goal_at) {
+            goal.emplace();
+            goal->m[0][3] = goal_at->x;
+            goal->m[1][3] = goal_at->y;
+            goal->m[2][3] = goal_at->z;
+        } else {
+            goal = node(target);
+        }
+        if (!goal) return;
+        const V3 rest_a = position(bone(a).world), rest_m = position(bone(m).world), rest_e = position(bone(e).world);
+        const float len_a = length(rest_m - rest_a), len_b = length(rest_e - rest_m);
+        if (len_a < 1e-5f || len_b < 1e-5f) return;
+        const V3 pa = position(w(a));
+        // Most animations key a target in their own space; some (teens'
+        // idles, for their second hand targets) key it from its skeleton
+        // parent instead. The animation's IK chains say which, and aren't
+        // read, so a target out of the limb's reach that its parent's space
+        // brings within it is taken from there (and its turn with it).
+        if (!goal_at && length(position(*goal) - pa) > (len_a + len_b) * 1.3f) {
+            if (const int t = m_s.find(target); t >= 0 && bone(t).parent >= 0) {
+                const SimTransform alt = from_parent(t, target);
+                if (length(position(alt) - pa) <= (len_a + len_b) * 1.3f) {
+                    m_from_parent.insert(target);
+                    goal = alt;
+                }
+            }
+        }
+        const V3 to_goal = position(*goal) - pa;
+        const float d = std::clamp(length(to_goal), std::fabs(len_a - len_b) + 1e-3f, len_a + len_b - 1e-3f);
+        const V3 u = normalized(to_goal);
+        if (length(u) == 0) return;
+        V3 bend = position(w(m)) - pa;
+        if (m_a.find(pole, AnimationChannel::Position)) {
+            if (const auto p = node(pole)) bend = position(*p) - pa;
+        }
+        V3 v = bend - u * dot(bend, u);
+        if (dot(v, v) < 1e-8f) {
+            v = position(w(m)) - pa;
+            v = v - u * dot(v, u);
+        }
+        if (dot(v, v) < 1e-8f) v = cross(u, V3{1, 0, 0});
+        v = normalized(v);
+        const float c = std::clamp((len_a * len_a + d * d - len_b * len_b) / (2 * len_a * d), -1.0f, 1.0f);
+        const V3 knee = pa + u * (len_a * c) + v * (len_a * std::sqrt(1 - c * c));
+        const V3 tip = pa + u * d;
+        aim(a, pa, position(w(m)) - pa, knee - pa);
+        aim(m, position(w(m)), position(w(e)) - position(w(m)), tip - position(w(m)));
+
+        const int o = m_s.find(orient);
+        if (o < 0 || !m_a.find(orient, AnimationChannel::Rotation)) return;
+        const auto target_world = node(orient);
+        if (!target_world) return;
+        // The target is keyed in the end bone's own frame: the hand (or
+        // foot) takes its turn as it is. (Taken relative to the two rest
+        // poses, it bent the hands up at the wrist.)
+        const SimTransform& wanted = *target_world;
+        const SimTransform& now = w(e);
+        // Rotation taking `now` to `wanted`: wanted.R * now.R^T, about the end joint.
+        SimTransform turn;
+        for (int r = 0; r < 3; ++r) {
+            for (int col = 0; col < 3; ++col) {
+                float s = 0;
+                for (int k = 0; k < 3; ++k) s += wanted.m[r][k] * now.m[col][k];
+                turn.m[r][col] = s;
+            }
+        }
+        const V3 at = position(now);
+        const float p[3] = {at.x, at.y, at.z};
+        float moved[3];
+        turn.vector(p, moved);
+        for (int r = 0; r < 3; ++r) turn.m[r][3] = p[r] - moved[r];
+        turn_under(e, turn);
+    }
+
+private:
+    const SimSkeleton::Bone& bone(int i) const { return m_s.bones[static_cast<size_t>(i)]; }
+    SimTransform& w(int i) { return m_world[static_cast<size_t>(i)]; }
+
+    // A node's posed world transform: the skeleton's, or for an IK target
+    // the skeleton lacks, placed from the animation alone.
+    std::optional<SimTransform> node(const std::string& name)
+    {
+        // Hand and foot targets are keyed in the animation's own space (the
+        // object's, for animations with one), whatever the skeleton hangs
+        // them from; posing them from their skeleton parent puts them
+        // somewhere else once the Sim turns.
+        const bool target = name.find("control") != std::string::npos || name.find("_ik") != std::string::npos;
+        if (const int i = m_s.find(name); i >= 0 && !(target && (m_a.find(name, AnimationChannel::Position) || m_a.find(name, AnimationChannel::Rotation)))) return w(i);
+        if (!m_a.find(name, AnimationChannel::Position) && !m_a.find(name, AnimationChannel::Rotation)) return std::nullopt;
+        if (m_from_parent.contains(name)) {
+            if (const int i = m_s.find(name); i >= 0 && bone(i).parent >= 0) return from_parent(i, name);
+        }
+        // Its turn (`rot`) too, as a joint of the skeleton: keyed angles
+        // after the joint's own orientation.
+        if (name.size() > 3 && name.ends_with("rot") && m_from_parent.contains(name.substr(0, name.size() - 3))) {
+            const int ri = m_s.find(name);
+            if (auto p = node(name.substr(0, name.size() - 3)); p && ri >= 0) return *p * animated(name, bone(ri).local, bone(ri).orientation, m_a, m_tick);
+        }
+        SimTransform parent;
+        if (name.size() > 3 && name.ends_with("rot")) {
+            if (auto p = node(name.substr(0, name.size() - 3))) {
+                parent = *p;
+            } else if (const int root = m_s.find("root_trans"); root >= 0) {
+                parent = w(root);
+            }
+        }
+        return parent * keyed(name);
+    }
+
+    // A target keyed from its skeleton parent (the hips, `root_trans`), as
+    // the skeleton's joint: keyed angles after the joint's orientation.
+    // The animations' hands-behind-the-back sit a little inside the body
+    // drawn here, so the hand is set 5 cm further out from the hips,
+    // across the floor (its turn, the `rot` node under it, is unchanged).
+    SimTransform from_parent(int i, const std::string& name)
+    {
+        const SimTransform& hips = w(bone(i).parent);
+        SimTransform t = hips * animated(name, bone(i).local, bone(i).orientation, m_a, m_tick);
+        if (!name.ends_with("rot")) {
+            const float dx = t.m[0][3] - hips.m[0][3], dy = t.m[1][3] - hips.m[1][3];
+            const float out = std::sqrt(dx * dx + dy * dy);
+            if (out > 1e-4f) {
+                constexpr float kClear = 0.10f;
+                t.m[0][3] += dx / out * kClear;
+                t.m[1][3] += dy / out * kClear;
+            }
+        }
+        return t;
+    }
+
+    // A node as the animation keys it, from nothing.
+    SimTransform keyed(const std::string& name) const
+    {
+        static constexpr float kNone[4] = {0, 0, 0, 1};
+        return animated(name, sg::Transform{}, kNone, m_a, m_tick);
+    }
+
+    bool under(int b, int ancestor) const
+    {
+        for (; b >= 0; b = bone(b).parent) {
+            if (b == ancestor) return true;
+        }
+        return false;
+    }
+
+    void turn_under(int top, const SimTransform& turn)
+    {
+        for (size_t b = 0; b < m_s.bones.size(); ++b) {
+            if (under(static_cast<int>(b), top)) m_world[b] = turn * m_world[b];
+        }
+    }
+
+    // Turns a bone and what hangs off it about `about` so `from` points along `to`.
+    void aim(int b, V3 about, V3 from, V3 to)
+    {
+        from = normalized(from);
+        to = normalized(to);
+        const V3 axis = cross(from, to);
+        if (dot(axis, axis) < 1e-12f) return;
+        const float angle = std::acos(std::clamp(dot(from, to), -1.0f, 1.0f));
+        const float ax[3] = {axis.x, axis.y, axis.z}, at[3] = {about.x, about.y, about.z};
+        turn_under(b, SimTransform::rotation(ax, angle, at));
+    }
+
+    const SimSkeleton& m_s;
+    const Animation& m_a;
+    float m_tick;
+    std::vector<SimTransform>& m_world;
+    std::unordered_set<std::string> m_from_parent; // targets keyed from their skeleton parent
+};
+
+} // namespace
+
+// Lowers an arm left in its bind pose (out to the side) to hang down, as
+// the built Sim's arms are, turned with the body it hangs from.
+void hang_arm(const SimSkeleton& skeleton, std::vector<SimTransform>& world, const std::string& side, float sign)
+{
+    const int upper = skeleton.find(side + "_upperarm");
+    const int fore = skeleton.find(side + "_forearm");
+    if (upper < 0) return;
+    const SimSkeleton::Bone& u = skeleton.bones[static_cast<size_t>(upper)];
+    // How the body above the arm has moved from the rest pose.
+    const SimTransform body = u.parent >= 0 ? world[static_cast<size_t>(u.parent)] * skeleton.bones[static_cast<size_t>(u.parent)].world.inverse() : SimTransform{};
+    float shoulder[3];
+    u.world.translation_column(shoulder);
+    const float y_axis[3] = {0, 1, 0}, x_axis[3] = {1, 0, 0};
+    const SimTransform drop = SimTransform::rotation(y_axis, sign * kArmDrop * std::numbers::pi_v<float> / 180, shoulder);
+    SimTransform lower_arm = drop;
+    if (fore >= 0) {
+        float elbow[3], at[3];
+        skeleton.bones[static_cast<size_t>(fore)].world.translation_column(elbow);
+        drop.point(elbow, at);
+        lower_arm = SimTransform::rotation(x_axis, -kElbowBend * std::numbers::pi_v<float> / 180, at) * drop;
+    }
+    auto under = [&](int b, int ancestor) {
+        for (; b >= 0; b = skeleton.bones[static_cast<size_t>(b)].parent) {
+            if (b == ancestor) return true;
+        }
+        return false;
+    };
+    const SimTransform back = body.inverse();
+    for (size_t b = 0; b < skeleton.bones.size(); ++b) {
+        if (!under(static_cast<int>(b), upper)) continue;
+        const SimTransform& turn = fore >= 0 && under(static_cast<int>(b), fore) ? lower_arm : drop;
+        world[b] = body * turn * back * world[b];
+    }
+}
+
+std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick)
+{
+    std::vector<SimTransform> world(skeleton.bones.size());
+    for (size_t b = 0; b < skeleton.bones.size(); ++b) {
+        const SimSkeleton::Bone& bone = skeleton.bones[b];
+        const SimTransform local = animated(bone.name, bone.local, bone.orientation, animation, tick);
+        world[b] = bone.parent >= 0 ? world[static_cast<size_t>(bone.parent)] * local : local;
+    }
+    Poser poser(skeleton, animation, tick, world);
+    for (const std::string side : {"l", "r"}) {
+        poser.solve(side + "_thigh", side + "_calf", side + "_foot", side + "_foot_ikctr", side + "_foot_ikpole", side + "_foot_ikctr");
+        // Arms the animation leaves to a hand target.
+        if (!animation.find(side + "_upperarm", AnimationChannel::Rotation)) {
+            // Animations key the hand to one of a few targets
+            // (`_handcontrol0`, `_handcontrol1`, ...), each with a weight
+            // (`_a`) saying how much it holds the hand: the heaviest leads
+            // (teens' idles use only their second). One the animation turns
+            // but doesn't place holds on to something it doesn't key, such
+            // as the Sim's own lap when seated: rest the hand on the thigh
+            // there, turned as that target is.
+            std::string target;
+            float heaviest = -1;
+            for (int k = 0; k < 4; ++k) {
+                const std::string name = std::format("{}_handcontrol{}", side, k);
+                if (!animation.find(name, AnimationChannel::Position) && !animation.find(name, AnimationChannel::Rotation)) continue;
+                const AnimationChannel* weight = animation.find(name + "_a", 3, 1);
+                const float held = weight ? weight->sample(0, tick) : 0.5f;
+                if (held > heaviest) heaviest = held, target = name;
+            }
+            if (target.empty()) {
+                // Neither keyed nor led to a target (a toddler's look-up,
+                // a book held in the other hand): the arm hangs at the side,
+                // as Create a Sim's Sims stand when built, not out straight
+                // as it was bound.
+                hang_arm(skeleton, world, side, side == "r" ? 1.0f : -1.0f);
+                continue;
+            }
+            const int thigh = skeleton.find(side + "_thigh"), calf = skeleton.find(side + "_calf");
+            if (!animation.find(target, AnimationChannel::Position)) {
+                if (thigh < 0 || calf < 0) continue;
+                const V3 hip = position(world[static_cast<size_t>(thigh)]), knee = position(world[static_cast<size_t>(calf)]);
+                const V3 lap = hip + (knee - hip) * 0.6f + V3{0, 0, 0.08f};
+                poser.solve(side + "_upperarm", side + "_forearm", side + "_hand", target, side + "_hand_ikpole", target + "rot", &lap);
+            } else {
+                poser.solve(side + "_upperarm", side + "_forearm", side + "_hand", target, side + "_hand_ikpole", target + "rot");
+            }
+        }
+    }
+    return world;
+}
+
+std::vector<SimTransform> joint_transforms(const SimSkeleton& skeleton, const std::vector<SimTransform>& world)
+{
+    std::vector<SimTransform> out;
+    for (size_t b = 0; b < skeleton.bones.size() && b < world.size(); ++b) {
+        const int32_t id = skeleton.bones[b].bone_id;
+        if (id < 0 || id > 1023) continue;
+        if (static_cast<size_t>(id) >= out.size()) out.resize(static_cast<size_t>(id) + 1);
+        out[static_cast<size_t>(id)] = world[b];
+    }
+    return out;
+}
+
+void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh)
+{
+    const size_t n = rig.positions.size() / 3;
+    if (n == 0 || rig.bones.size() != n * 4 || rig.weights.size() != n * 4 || mesh.vertices.size() != n * 8) return;
+    // Geometry space -> joint space as bound -> posed joint in the world.
+    std::vector<SimTransform> by_bone_id(std::min(joints.size(), rig.inverse_bind.size()));
+    for (size_t j = 0; j < by_bone_id.size(); ++j) by_bone_id[j] = joints[j] * rig.inverse_bind[j];
+    const bool normals = rig.normals.size() == n * 3;
+    for (size_t i = 0; i < n; ++i) {
+        const float* pos = &rig.positions[i * 3];
+        const float up[3] = {0, 0, 1};
+        const float* nrm = normals ? &rig.normals[i * 3] : up;
+        float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0}, total = 0;
+        for (int k = 0; k < 4; ++k) {
+            const int16_t b = rig.bones[i * 4 + k];
+            const float wt = rig.weights[i * 4 + k];
+            if (b < 0 || wt <= 0) continue;
+            float tp[3], tn[3];
+            if (static_cast<size_t>(b) < by_bone_id.size()) {
+                by_bone_id[static_cast<size_t>(b)].point(pos, tp);
+                by_bone_id[static_cast<size_t>(b)].vector(nrm, tn);
+            } else {
+                std::memcpy(tp, pos, sizeof tp);
+                std::memcpy(tn, nrm, sizeof tn);
+            }
+            for (int c = 0; c < 3; ++c) {
+                sp[c] += tp[c] * wt;
+                sn[c] += tn[c] * wt;
+            }
+            total += wt;
+        }
+        float* v = &mesh.vertices[i * 8];
+        if (total > 0) {
+            for (int c = 0; c < 3; ++c) v[c] = sp[c] / total;
+        } else {
+            std::memcpy(v, pos, 3 * sizeof(float));
+            std::memcpy(sn, nrm, sizeof sn);
+        }
+        const float l = std::sqrt(sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]);
+        for (int c = 0; c < 3; ++c) v[3 + c] = l > 0 ? sn[c] / l : (c == 2 ? 1.0f : 0.0f);
+    }
+}
+
+RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& animation, float tick)
+{
+    RootPlacement out;
+    // Sims' skeletons split the root into a moving and a turning node.
+    int root = skeleton.find("root_rot");
+    if (root < 0) root = skeleton.find("root");
+    if (root < 0) return out;
+    // The chain from the top down to the root, as animated.
+    std::vector<int> chain;
+    for (int b = root; b >= 0; b = skeleton.bones[static_cast<size_t>(b)].parent) chain.push_back(b);
+    SimTransform world;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const SimSkeleton::Bone& bone = skeleton.bones[static_cast<size_t>(*it)];
+        world = world * animated(bone.name, bone.local, bone.orientation, animation, tick);
+    }
+    // Turned from the way the Sim faces at rest.
+    const SimTransform turn = world * skeleton.bones[static_cast<size_t>(root)].world.inverse();
+    const float ahead[3] = {0, 1, 0};
+    float f[3];
+    turn.vector(ahead, f);
+    out.x = world.m[0][3];
+    out.y = world.m[1][3];
+    out.yaw = std::atan2(-f[0], f[1]);
+    out.found = true;
+    return out;
+}
+
+std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick)
+{
+    const auto world = pose_skeleton(skeleton, animation, tick);
+    std::vector<SimTransform> out;
+    for (size_t b = 0; b < skeleton.bones.size() && b < world.size(); ++b) {
+        const int32_t id = skeleton.bones[b].bone_id;
+        if (id < 0 || id > 1023) continue;
+        if (static_cast<size_t>(id) >= out.size()) out.resize(static_cast<size_t>(id) + 1);
+        out[static_cast<size_t>(id)] = world[b] * skeleton.bones[b].world.inverse();
+    }
+    return out;
+}
+
+void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out)
+{
+    out.vertices.resize(rest.vertices.size());
+    const size_t n = rest.vertices.size() / 8;
+    if (rest.joints.empty()) {
+        out.vertices = rest.vertices;
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const float* src = &rest.vertices[i * 8];
+        float* dst = &out.vertices[i * 8];
+        const int16_t j = rest.joints.size() == 1 ? rest.joints[0] : rest.joints[i];
+        if (j < 0 || static_cast<size_t>(j) >= deltas.size()) {
+            std::memcpy(dst, src, 8 * sizeof(float));
+            continue;
+        }
+        deltas[static_cast<size_t>(j)].point(src, dst);
+        deltas[static_cast<size_t>(j)].vector(src + 3, dst + 3);
+        dst[6] = src[6];
+        dst[7] = src[7];
+    }
+}
+
+namespace {
+
+// A Sim's model from its parts: posed with arms at the sides, with bare skin
+// of `tone` under clothes and each part's textures layered. `age_flag` is the
+// game's age bit (1 toddler, 2 child, 4 teen, 8 adult, 16 elder, 32 baby).
+std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>& parts, const SimSkeleton& skeleton, int tone,
+    int age_flag, const std::string& name, SimBuilder::Stats* stats, SimRig* rig, char gender = 0)
+{
+    std::string prefix;
+    for (const Part& p : parts) {
+        if (p.category != "body" && p.category != "top" && p.category != "bottom") continue;
+        const std::string n = lower(sg::strip_name_prefix(p.material->name));
+        if (n.size() >= 2) prefix = n.substr(0, 2);
+        break;
+    }
+    // The bare skin under the clothes is the age's (children and toddlers
+    // have one for both genders: "cu", "pu") or the age's and gender's own.
+    // The clothes' names don't always say which ("cf" clothes go over "cu"
+    // skin), so the Sim's own age and gender come first.
+    const char age_letter = age_flag == 1 ? 'p' : age_flag == 2 ? 'c' : age_flag == 4 ? 't' : age_flag == 8 ? 'a' : age_flag == 16 ? 'e' : 0;
+    if (!gender && prefix.size() >= 2 && (prefix[1] == 'f' || prefix[1] == 'm')) gender = prefix[1];
+    std::vector<std::string> bodies;
+    if (age_letter && gender) bodies.push_back(std::string{age_letter, gender});
+    if (age_letter) bodies.push_back(std::string{age_letter, 'u'}); // children and toddlers share one skin
+    if (!prefix.empty()) bodies.push_back(prefix);
+    const char a = age_letter ? age_letter : prefix.empty() ? 0 : prefix[0];
+    if (a) bodies.push_back(std::string{a, 'f'}), bodies.push_back(std::string{a, 'm'});
+    std::string skin_texture;
+    for (const std::string& body : bodies) {
+        if (auto c = build.named(std::format("{}bodynaked_nude_s{}", body, tone), type_ids::ScenegraphTxmt, false)) {
+            if (const sg::Block* m = c->first(sg::block::Material)) {
+                if (const std::string* t = m->property("stdMatBaseTextureName")) skin_texture = *t;
+            }
+        }
+        if (!skin_texture.empty()) break;
+    }
+
+    // Pose: arms down from the bind pose (per bone id).
+    std::unordered_map<int32_t, SimTransform> pose;
+    for (const auto& [side, sign] : {std::pair{"r", 1.0f}, std::pair{"l", -1.0f}}) {
+        const int upper = skeleton.find(std::format("{}_upperarm", side));
+        const int fore = skeleton.find(std::format("{}_forearm", side));
+        if (upper < 0) continue;
+        float shoulder[3];
+        skeleton.bones[static_cast<size_t>(upper)].world.translation_column(shoulder);
+        const float y_axis[3] = {0, 1, 0}, x_axis[3] = {1, 0, 0};
+        const SimTransform drop = SimTransform::rotation(y_axis, sign * kArmDrop * std::numbers::pi_v<float> / 180, shoulder);
+        SimTransform lower_arm = drop;
+        if (fore >= 0) {
+            float elbow[3], at[3];
+            skeleton.bones[static_cast<size_t>(fore)].world.translation_column(elbow);
+            drop.point(elbow, at);
+            lower_arm = SimTransform::rotation(x_axis, -kElbowBend * std::numbers::pi_v<float> / 180, at) * drop;
+        }
+        auto under = [&](int b, int ancestor) {
+            for (; b >= 0; b = skeleton.bones[static_cast<size_t>(b)].parent) {
+                if (b == ancestor) return true;
+            }
+            return false;
+        };
+        for (size_t b = 0; b < skeleton.bones.size(); ++b) {
+            const int32_t id = skeleton.bones[b].bone_id;
+            if (id < 0 || id > 1023 || !under(static_cast<int>(b), upper)) continue;
+            pose[id] = fore >= 0 && under(static_cast<int>(b), fore) ? lower_arm : drop;
+        }
+    }
+
+    if (rig) {
+        rig->skeleton = skeleton;
+        rig->meshes.clear();
+        // Age flags: 1 toddler, 2 child, 4 teen, 8 adult, 16 elder, 32 baby.
+        switch (age_flag) {
+        case 1: rig->age = 'p'; break;
+        case 2: rig->age = 'c'; break;
+        case 4: rig->age = 't'; break;
+        case 8: rig->age = 'a'; break;
+        case 16: rig->age = 'e'; break;
+        case 32: rig->age = 'b'; break;
+        default: rig->age = prefix.empty() ? 'a' : prefix[0]; break;
+        }
+        rig->gender = gender ? gender : prefix.size() >= 2 && prefix[1] == 'f' ? 'f' : 'm';
+    }
+
+    // Meshes, skinned into the pose, with their textures layered.
+    auto model = std::make_shared<Model>();
+    model->name = name;
+    std::map<std::string, std::shared_ptr<const ModelImage>> images;
+    int missing_textures = 0;
+    for (const Part& part : parts) {
+        const sg::Block& mat = *part.material;
+        std::vector<std::string> layers;
+        if (const int n = parse_int(mat.property("numTexturesToComposite")).value_or(0); n > 0) {
+            for (int i = 0; i < n && i < 16; ++i) {
+                if (const std::string* t = mat.property(std::format("baseTexture{}", i)); t && !t->empty()) layers.push_back(*t);
+            }
+        }
+        const std::string* base = mat.property("stdMatBaseTextureName");
+        if (layers.empty() && base && !base->empty()) {
+            if ((part.category == "body" || part.category == "top" || part.category == "bottom") && !skin_texture.empty()) layers.push_back(skin_texture);
+            layers.push_back(*base);
+        }
+
+        ModelMesh mesh;
+        mesh.part = part.name;
+        mesh.geometry = part.category;
+        const std::string blend = lower(mat.property("stdMatAlphaBlendMode") ? *mat.property("stdMatAlphaBlendMode") : std::string{});
+        const bool cutout = layers.size() == 1 &&
+                            ((mat.property("stdMatAlphaTestEnabled") && parse_int(mat.property("stdMatAlphaTestEnabled")).value_or(0) != 0) ||
+                                (!blend.empty() && blend != "none"));
+        if (!layers.empty()) {
+            std::string id;
+            for (const auto& l : layers) id += lower(l) + "|";
+            auto it = images.find(id);
+            if (it == images.end()) {
+                auto img = std::make_shared<ModelImage>();
+                for (const std::string& l : layers) {
+                    std::vector<uint8_t> rgba;
+                    int w = 0, h = 0;
+                    if (!build.texture(l, rgba, w, h) || w <= 0 || h <= 0) {
+                        ++missing_textures;
+                        continue;
+                    }
+                    if (img->rgba.empty()) {
+                        img->width = w;
+                        img->height = h;
+                        img->rgba = std::move(rgba);
+                    } else {
+                        composite_over(img->rgba, img->width, img->height, rgba, w, h);
+                    }
+                }
+                if (!img->rgba.empty() && !cutout) {
+                    for (size_t i = 3; i < img->rgba.size(); i += 4) img->rgba[i] = 255;
+                }
+                it = images.emplace(id, img->rgba.empty() ? nullptr : std::shared_ptr<const ModelImage>(img)).first;
+            }
+            if (it->second) {
+                mesh.material.image = it->second;
+                mesh.material.texture = std::format("sim:{}:{}", model->name, id);
+            }
+        }
+        if (cutout) {
+            mesh.material.alpha_test = true;
+            mesh.material.alpha_ref = 0.5f;
+        }
+
+        const sg::Primitive& p = part.primitive;
+        const size_t n = p.positions.size() / 3;
+        const bool skinned = p.bones.size() == n * 4 && p.weights.size() == n * 4 && !pose.empty();
+        mesh.vertices.resize(n * 8);
+        for (size_t i = 0; i < n; ++i) {
+            float* v = &mesh.vertices[i * 8];
+            const float* pos = &p.positions[i * 3];
+            const float up[3] = {0, 0, 1};
+            const float* nrm = p.normals.size() == n * 3 ? &p.normals[i * 3] : up;
+            float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0}, total = 0;
+            if (skinned) {
+                for (int k = 0; k < 4; ++k) {
+                    const int16_t b = p.bones[i * 4 + k];
+                    const float w = p.weights[i * 4 + k];
+                    if (b < 0 || w <= 0) continue;
+                    float tp[3], tn[3];
+                    if (auto it = pose.find(b); it != pose.end()) {
+                        it->second.point(pos, tp);
+                        it->second.vector(nrm, tn);
+                    } else {
+                        std::memcpy(tp, pos, sizeof tp);
+                        std::memcpy(tn, nrm, sizeof tn);
+                    }
+                    for (int c = 0; c < 3; ++c) {
+                        sp[c] += tp[c] * w;
+                        sn[c] += tn[c] * w;
+                    }
+                    total += w;
+                }
+            }
+            if (total > 0) {
+                for (int c = 0; c < 3; ++c) v[c] = sp[c] / total;
+            } else {
+                std::memcpy(v, pos, 3 * sizeof(float));
+                std::memcpy(sn, nrm, sizeof sn);
+            }
+            const float l = std::sqrt(sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]);
+            for (int c = 0; c < 3; ++c) v[3 + c] = l > 0 ? sn[c] / l : (c == 2 ? 1.0f : 0.0f);
+            if (p.uvs.size() == n * 2) {
+                v[6] = p.uvs[i * 2];
+                v[7] = p.uvs[i * 2 + 1];
+            }
+        }
+        mesh.indices = p.indices;
+        model->meshes.push_back(std::move(mesh));
+        if (rig) {
+            SimRig::Mesh& r = rig->meshes.emplace_back();
+            if (p.bones.size() == n * 4 && p.weights.size() == n * 4) {
+                r.positions = p.positions;
+                r.normals = p.normals;
+                r.bones = p.bones;
+                r.weights = p.weights;
+                // The geometry's own bind pose where it has one for a joint,
+                // else the skeleton's rest pose. Some hair binds its hair
+                // joints (which Sims' animations leave alone) turned another
+                // way than the skeleton has them; bound like that the hair
+                // would swing out from the head, so those joints are bound
+                // as below and the hair stays as it was made.
+                for (const SimSkeleton::Bone& bone : skeleton.bones) {
+                    if (bone.bone_id < 0 || bone.bone_id > 1023) continue;
+                    const size_t id = static_cast<size_t>(bone.bone_id);
+                    if (id >= r.inverse_bind.size()) r.inverse_bind.resize(id + 1);
+                    r.inverse_bind[id] = bone.world.inverse();
+                    if (id >= part.bind_poses.size()) continue;
+                    const SimTransform inverse = SimTransform::from(part.bind_poses[id]);
+                    r.inverse_bind[id] = inverse;
+                    const SimTransform bound = inverse.inverse();
+                    float trace = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        for (int k = 0; k < 3; ++k) trace += bone.world.m[k][i] * bound.m[k][i];
+                    }
+                    const bool turned = (trace - 1) * 0.5f < 0.94f; // more than ~20 degrees
+                    if (!turned || bone.name.find("hair") == std::string::npos) continue;
+                    // Adults' hair takes the rest pose itself. Teens' hair is
+                    // made on their own (smaller) heads, which their skeleton
+                    // doesn't have at rest: their bangs keep the bind's place,
+                    // turned as the head they hang from is bound.
+                    SimTransform fixed = bone.world;
+                    if (age_flag == 4) {
+                        for (int up = bone.parent; up >= 0; up = skeleton.bones[static_cast<size_t>(up)].parent) {
+                            const SimSkeleton::Bone& head = skeleton.bones[static_cast<size_t>(up)];
+                            if (head.name.find("hair") != std::string::npos) continue;
+                            if (head.bone_id >= 0 && static_cast<size_t>(head.bone_id) < part.bind_poses.size()) {
+                                fixed = SimTransform::from(part.bind_poses[static_cast<size_t>(head.bone_id)]).inverse() * head.world.inverse() * bone.world;
+                            }
+                            break;
+                        }
+                        for (int k = 0; k < 3; ++k) fixed.m[k][3] = bound.m[k][3];
+                    }
+                    r.inverse_bind[id] = fixed.inverse();
+                }
+            }
+        }
+    }
+
+    bool first = true;
+    for (const auto& mesh : model->meshes) {
+        for (size_t i = 0; i + 8 <= mesh.vertices.size(); i += 8) {
+            for (int k = 0; k < 3; ++k) {
+                const float v = mesh.vertices[i + k];
+                model->bounds_min[k] = first ? v : std::min(model->bounds_min[k], v);
+                model->bounds_max[k] = first ? v : std::max(model->bounds_max[k], v);
+            }
+            first = false;
+        }
+    }
+    if (stats) {
+        stats->parts = static_cast<int>(parts.size());
+        stats->missing_parts = build.missing();
+        stats->missing_textures = missing_textures;
+        stats->skeleton = !skeleton.bones.empty();
+    }
+    return model;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- builder
+
+std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& character_file, std::string& error, Stats* stats, SimRig* rig)
+{
+    auto package = DbpfPackage::open(character_file, error);
+    if (!package) return nullptr;
+    Build build(m_resources, m_library, &*package, m_low_keys);
+
+    std::optional<PropertySet> appearance;
+    ResourceKey appearance_key;
+    for (const DbpfEntry& en : package->entries()) {
+        if (en.key.type != type_ids::SimAppearance) continue;
+        std::string e;
+        if (auto d = package->read(en, e)) appearance = PropertySet::parse(*d, e);
+        appearance_key = en.key;
+        break;
+    }
+    if (!appearance) {
+        error = "no appearance";
+        return nullptr;
+    }
+    const std::vector<ResourceKey> keys = build.key_list(appearance_key);
+    auto entry_key = [&](const std::string* value) -> std::optional<ResourceKey> {
+        if (!value) return std::nullopt;
+        if (value->find(':') != std::string::npos) {
+            ResourceKey k;
+            uint32_t* f[3] = {&k.type, &k.group, &k.instance};
+            size_t at = 0;
+            for (int i = 0; i < 3; ++i) {
+                const size_t colon = value->find(':', at);
+                *f[i] = static_cast<uint32_t>(std::strtoul(value->substr(at, colon - at).c_str(), nullptr, 16));
+                if (colon == std::string::npos) break;
+                at = colon + 1;
+            }
+            return k;
+        }
+        const auto idx = parse_int(value);
+        if (!idx || *idx < 0 || static_cast<size_t>(*idx) >= keys.size() || keys[static_cast<size_t>(*idx)].type == 0) return std::nullopt;
+        return keys[static_cast<size_t>(*idx)];
+    };
+
+    // Skeleton, for posing.
+    SimSkeleton skeleton;
+    if (const auto sk = entry_key(appearance->get("skeletonkeyidx"))) {
+        if (auto c = build.collection(*sk)) skeleton = SimSkeleton::from(*c);
+    }
+
+    // The everyday outfit's entries.
+    std::vector<Part> parts;
+    const int lists = parse_int(appearance->get("listcnt")).value_or(0);
+    for (int i = 0; i < lists && i < 256; ++i) {
+        const uint32_t composite = parse_u32(appearance->get(std::format("lk{}", i)));
+        if (composite >> 16 != kEverydayOutfit) continue;
+        std::string category = "other";
+        for (const auto& [bit, name] : kCategories) {
+            if (composite & bit) {
+                category = name;
+                break;
+            }
+        }
+        const int count = parse_int(appearance->get(std::format("ls{}", i))).value_or(0);
+        for (int j = 0; j < count && j < 16; ++j) {
+            if (const auto k = entry_key(appearance->get(std::format("le{}_{}", i, j)))) build.add_entry(category, *k, parts);
+        }
+    }
+    if (parts.empty()) {
+        error = "no outfit parts";
+        return nullptr;
+    }
+
+    // Skin tone (1-5) and the body prefix ("am", "af", ...) for bare skin under clothes.
+    int tone = 1;
+    if (const std::string* s = appearance->get("skincolor"); s && s->size() >= 8) {
+        tone = std::clamp(static_cast<int>(std::strtoul(s->substr(0, 8).c_str(), nullptr, 16)), 1, 5);
+    }
+    const int age_flag = parse_int(appearance->get("age")).value_or(0);
+    const int gender_flag = parse_int(appearance->get("gender")).value_or(0); // 1 female, 2 male
+    return assemble_sim(build, parts, skeleton, tone, age_flag, character_file.stem().string(), stats, rig,
+        gender_flag == 1 ? 'f' : gender_flag == 2 ? 'm' : 0);
+}
+
+uint32_t age_flag(char age)
+{
+    switch (age) {
+    case 'p': return 1;
+    case 'c': return 2;
+    case 't': return 4;
+    case 'e': return 16;
+    case 'b': return 32;
+    default: return 8;
+    }
+}
+
+char age_letter(uint32_t flag)
+{
+    if (flag & 8) return 'a';
+    if (flag & 4) return 't';
+    if (flag & 16) return 'e';
+    if (flag & 2) return 'c';
+    if (flag & 1) return 'p';
+    if (flag & 32) return 'b';
+    return 'a';
+}
+
+std::shared_ptr<const Model> SimBuilder::build(const SimLook& look, std::string& error, Stats* stats, SimRig* rig)
+{
+    Build build(m_resources, m_library, nullptr, m_low_keys);
+    build.cache_textures(&m_textures);
+    // Teens, adults and elders share the adult skeleton.
+    const char* skeleton_name = look.age == 'c' ? "cuskel_cres" : look.age == 'p' ? "puskel_cres" : look.age == 'b' ? "buskel_cres" : "auskel_cres";
+    SimSkeleton skeleton;
+    if (auto c = build.named(skeleton_name, type_ids::ScenegraphCres, false)) skeleton = SimSkeleton::from(*c);
+    std::vector<Part> parts;
+    for (const SimLook::Part& p : look.parts) build.add_entry(p.category, p.key, parts);
+    if (parts.empty()) {
+        error = "no parts";
+        return nullptr;
+    }
+    return assemble_sim(build, parts, skeleton, std::clamp(look.skin_tone, 1, 5), static_cast<int>(age_flag(look.age)),
+        std::format("cas:{}{}", look.age, look.gender), stats, rig, look.gender);
+}
+
+} // namespace genie

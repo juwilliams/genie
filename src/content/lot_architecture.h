@@ -1,6 +1,7 @@
 #pragma once
 
 #include "content/dbpf.h"
+#include "content/lot_openings.h"
 #include "content/resource_index.h"
 
 #include <cstdint>
@@ -18,6 +19,8 @@ inline constexpr uint32_t LotStringMap = 0xCAC4FC40; // id -> name tables (floor
 inline constexpr uint32_t Lot3DArray = 0x2A51171B;   // per-level grids (floor patterns, elevation, ...)
 inline constexpr uint32_t LotWallGraph = 0x0A284D0B; // wall graph (also gives the lowest level)
 inline constexpr uint32_t LotWallLayer = 0x8A84D7B0; // wall type and coverings per wall segment
+inline constexpr uint32_t LotRoof = 0xAB9406AA;      // roof outlines
+inline constexpr uint32_t CatalogRoof = 0xACA8EA06;  // roof style catalog entry (textures)
 inline constexpr uint32_t CatalogObject = 0xCCA8E925; // buy/build catalog entry (property set)
 } // namespace type_ids
 
@@ -29,6 +32,7 @@ inline constexpr uint32_t FloorPatterns = 0;
 inline constexpr uint32_t Elevation = 1;
 inline constexpr uint32_t WallGraph = 0x18;
 inline constexpr uint32_t WallLayer = 4;
+inline constexpr uint32_t Roof = 0;
 } // namespace lot_instances
 
 // "cStringMap": small ids used in the grids, mapped to covering names or
@@ -104,6 +108,46 @@ struct WallLayer {
     static std::optional<WallLayer> parse(std::span<const uint8_t> data, std::string& error);
 };
 
+// One roof as placed in build mode: a shape stretched over a rectangle
+// (corner to corner; diagonal shapes use the rectangle turned 45 degrees).
+struct RoofEntry {
+    enum Type : int32_t {
+        ShedGable = 1,
+        ShedHip = 2,
+        ShortGable = 3,
+        LongGable = 4,
+        Hip = 5,
+        Mansard = 6,
+        Cone = 7,
+        Dome = 8,
+        Octagonal = 9,
+        DiagonalLongGable = 10,
+        DiagonalShortGable = 11,
+        DiagonalHip = 12,
+        DiagonalShedGable = 13,
+        DiagonalShedHip = 14,
+        GreenhouseLongGable = 15,
+        PagodaHip = 16,
+        PagodaLongGable = 17,
+        PagodaShedGable = 18,
+        DiagonalPagodaHip = 19,
+        DiagonalPagodaLongGable = 20,
+        DiagonalPagodaShedGable = 21,
+    };
+    int32_t id = 0;
+    float x_from = 0, y_from = 0;
+    int32_t level_from = 0;
+    float x_to = 0, y_to = 0;
+    int32_t level_to = 0;
+    int32_t type = 0;
+    uint32_t pattern = 0; // roof style catalog GUID
+    float angle = 0.5f;   // rise per half tile
+    int32_t style = 0;
+
+    // The lot's roofs (the resource has no class name, unlike the others).
+    static std::optional<std::vector<RoofEntry>> parse_all(std::span<const uint8_t> data, std::string& error);
+};
+
 // The parts of a lot's architecture the lot view draws.
 struct LotArchitecture {
     StringMap floor_map;
@@ -115,6 +159,7 @@ struct LotArchitecture {
     WallGraph wall_graph;
     WallLayer wall_layer;
     std::string walls_error; // why there are no walls, if they couldn't be read
+    std::vector<RoofEntry> roofs;
 
     static std::optional<LotArchitecture> load(const DbpfPackage& package, std::string& error);
 };
@@ -137,6 +182,7 @@ std::string floor_material_name(const std::string& value, const std::function<co
 
 inline constexpr float kWallHeight = 3.0f;
 inline constexpr float kWallThickness = 0.075f; // half the wall's width
+inline constexpr float kWallStubHeight = 0.3f;  // what's left of a lowered wall (walls down, cutaway)
 inline constexpr const char* kWallTopMaterial = "wall_top";
 inline constexpr const char* kWallFallbackMaterial = "wall_wallboard";
 
@@ -146,12 +192,74 @@ std::string wall_material_name(const std::string& value, const std::function<con
 
 // Builds every floor tile, plus the visible edges of floors above the ground
 // (named kFloorEdgeMaterial). `material_of` maps a floor map value to a material.
-std::vector<LotMesh> build_floors(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of);
+// `only_level`, if not negative, builds that level alone (an index into the grids).
+std::vector<LotMesh> build_floors(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of,
+    int only_level = -1);
 
 // Builds the walls, with their tops (named kWallTopMaterial) and the ends of
-// free-standing walls. Gable walls under roofs and fence rails are left out.
+// free-standing walls; gable walls follow the roofs above them. Fence rails
+// are left out.
 // `material_of` maps a wall map value to a material; empty means no surface.
-std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of);
+// Door and window holes are cut where `openings` lie on a wall; `cut`, if
+// given, says for each opening whether it cut any wall.
+// How tall to build a wall line above its floor, at its start and its end
+// (its top slopes between them): negative for its full height; both 0 to
+// leave it out.
+struct WallHeights {
+    float from = -1, to = -1;
+    bool left_out() const { return from == 0 && to == 0; }
+    bool whole() const { return from < 0 && to < 0; }
+    // The height at `t` (0 at the start, 1 at the end); a large number where whole.
+    float at(float t) const
+    {
+        const float a = from < 0 ? 1e6f : from, b = to < 0 ? 1e6f : to;
+        return a + (b - a) * t;
+    }
+    bool operator==(const WallHeights&) const = default;
+};
+// `height_of`, if given, says per wall line (index into the wall graph's
+// lines) how tall to build it. Walls built lower keep their wallpaper's foot.
+std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of,
+    const std::vector<WallOpening>& openings = {}, std::vector<bool>* cut = nullptr,
+    const std::function<WallHeights(size_t)>& height_of = {});
+
+// Wall views (walls down, cutaway, floor by floor).
+// The level (index into the grids) a wall line stands on; -1 if its corners are missing.
+int wall_line_level(const LotArchitecture& arch, size_t line);
+// The wall line's kind (WallLayer::Type, or a fence's GUID).
+int32_t wall_line_type(const LotArchitecture& arch, size_t line);
+// Whether walls down and cutaway lower the wall line: whole walls only, not
+// fences, foundations, deck or pool sides, or the gables under roofs.
+bool is_lowerable_wall(const LotArchitecture& arch, size_t line);
+// The highest level with any floor or wall on it (gables aside).
+int top_built_level(const LotArchitecture& arch);
+// The wall lines the cutaway view lowers for a camera looking from the
+// direction (`toward_x`, `toward_y`) in the lot's plan: every inside wall,
+// and the outside walls facing the camera with more of the house behind them.
+std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, float toward_y);
+// Per wall line, which of its sides are indoors (bit 1 its left, bit 2 its
+// right, as in build_walls); 0 for lines that aren't whole walls.
+std::vector<uint8_t> indoor_sides(const LotArchitecture& arch);
+// An outside wall: indoors on one side only.
+bool is_exterior_wall(const std::vector<uint8_t>& sides, size_t line);
+// Cutaway cuts the walls whose face turns at most 60 degrees from the camera
+// (|cos| of the angle at least this): both front walls of a room seen from
+// near a diagonal, only the one most across the view seen nearly head-on.
+inline constexpr float kCutawayFacing = 0.5f;
+// How far from a corner a lowered wall slopes back down to its stub (tiles):
+// one wall tile, as the game's corner wedges.
+inline constexpr float kCutawayRamp = 1.0f;
+// The cutaway view's walls, per wall line: those in the way lowered, and
+// rising to full height where they end at a corner with an outside wall
+// running back from the camera, as the game cuts them.
+std::vector<WallHeights> cutaway_heights(const LotArchitecture& arch, float toward_x, float toward_y);
+// Walls down: every lowerable wall lowered.
+std::vector<WallHeights> walls_down_heights(const LotArchitecture& arch);
+// The wall line passing through (x, y) on the level holding height z, and
+// where along it (`t`: 0 at its start, 1 at its end); -1 if none.
+int wall_line_through(const LotArchitecture& arch, float x, float y, float z, float& t, float tolerance = 0.05f);
+// The wall line a door or window's hole lies on; -1 if none.
+int wall_line_of(const LotArchitecture& arch, const WallOpening& opening);
 
 // Catalog GUID -> material name, from every catalog entry that names one.
 std::unordered_map<uint32_t, std::string> load_catalog_materials(const ResourceIndex& index, size_t& failures);

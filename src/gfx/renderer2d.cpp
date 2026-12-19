@@ -123,6 +123,7 @@ bool Renderer2D::init(std::string& error)
 
 std::unique_ptr<Texture> Renderer2D::create_texture(int width, int height, const uint8_t* rgba, bool repeat)
 {
+    flush(); // queued quads must draw with their own texture before the binding changes
     std::unique_ptr<Texture> t(new Texture());
     t->m_width = width;
     t->m_height = height;
@@ -138,6 +139,17 @@ std::unique_ptr<Texture> Renderer2D::create_texture(int width, int height, const
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, wrap);
     m_batch_tex = 0; // binding changed
     return t;
+}
+
+void Renderer2D::update_texture(Texture& texture, const uint8_t* rgba)
+{
+    flush(); // quads already queued draw with the old pixels
+    gl::BindTexture(gl::TEXTURE_2D, texture.m_id);
+    gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+    gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<GLint>(gl::RGBA8), texture.m_width, texture.m_height, 0, gl::RGBA,
+        gl::UNSIGNED_BYTE, rgba);
+    gl::GenerateMipmap(gl::TEXTURE_2D);
+    m_batch_tex = 0; // binding changed
 }
 
 void Renderer2D::set_logical_size(float w, float h)

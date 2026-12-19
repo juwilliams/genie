@@ -63,7 +63,8 @@ bool NeighborhoodChooser::attach(ui::View& menu, std::vector<Neighborhood> hoods
         m_icon_x[i] = cx - w / 2 + (static_cast<float>(i) - 1.0f) * w;
     }
     m_icon_y = cy - h / 2;
-    for (size_t i = 0; i < kIcons; ++i) m_icons[i]->set_offset(m_icon_x[i], m_icon_y);
+    for (size_t i = 0; i < kIcons; ++i) m_icons[i]->set_offset(m_origin_x + m_icon_x[i], m_origin_y + m_icon_y);
+    for (auto& video : m_videos) video = std::make_unique<VideoTexture>(m_renderer);
 
     m_page = 0;
     refresh();
@@ -77,6 +78,7 @@ void NeighborhoodChooser::refresh()
         const size_t index = m_page * kIcons + i;
         if (index >= m_hoods.size()) {
             icon.set_visible(false);
+            if (m_videos[i]) m_videos[i]->close();
             continue;
         }
         icon.set_visible(true);
@@ -94,6 +96,12 @@ void NeighborhoodChooser::refresh()
                 log::warn("{} thumbnail: {}", n.info.prefix, error);
             }
         }
+        // The animated preview plays over the still picture.
+        if (m_videos[i]) {
+            auto reia = n.package_path;
+            reia.replace_extension(".reia");
+            if (m_videos[i]->open(reia)) icon.clear_image(kIconThumbnailId);
+        }
     }
     // Paging buttons only when there is more than one page.
     if (m_menu) {
@@ -102,9 +110,38 @@ void NeighborhoodChooser::refresh()
     }
 }
 
+void NeighborhoodChooser::update(double dt)
+{
+    for (auto& video : m_videos) {
+        if (video) video->update(dt);
+    }
+}
+
+void NeighborhoodChooser::set_origin(float x, float y)
+{
+    m_origin_x = x;
+    m_origin_y = y;
+    for (size_t i = 0; i < kIcons; ++i) {
+        if (m_icons[i]) m_icons[i]->set_offset(m_origin_x + m_icon_x[i], m_origin_y + m_icon_y);
+    }
+}
+
 void NeighborhoodChooser::draw()
 {
-    for (size_t i = 0; i < kIcons; ++i) m_icons[i]->draw_at(m_icon_x[i], m_icon_y);
+    for (size_t i = 0; i < kIcons; ++i) {
+        const float x = m_origin_x + m_icon_x[i], y = m_origin_y + m_icon_y;
+        // The video first, in the tile's picture frame, so the frame's edge is drawn over it.
+        const ui::Element* thumb = m_icons[i]->visible() && m_videos[i] && m_videos[i]->texture() ? m_icons[i]->find(kIconThumbnailId) : nullptr;
+        if (thumb) {
+            ui::Rect r = absolute_rect(*thumb);
+            const ui::Element* root = thumb;
+            while (root->parent) root = root->parent;
+            r.x -= root->area.x;
+            r.y -= root->area.y;
+            m_renderer->draw(*m_videos[i]->texture(), nullptr, {x + r.x, y + r.y, r.w, r.h});
+        }
+        m_icons[i]->draw_at(x, y);
+    }
 }
 
 void NeighborhoodChooser::on_mouse_move(float x, float y)

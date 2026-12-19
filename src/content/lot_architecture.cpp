@@ -1,6 +1,7 @@
 #include "content/lot_architecture.h"
 
 #include "content/binary_reader.h"
+#include "content/lot_roof.h"
 #include "content/property_set.h"
 
 #include <algorithm>
@@ -205,6 +206,35 @@ std::optional<WallLayer> WallLayer::parse(std::span<const uint8_t> data, std::st
     return layer;
 }
 
+std::optional<std::vector<RoofEntry>> RoofEntry::parse_all(std::span<const uint8_t> data, std::string& error)
+{
+    BinaryReader r(data);
+    r.skip(64);
+    const uint32_t id = r.u32();
+    const uint32_t version = r.u32();
+    const int32_t count = r.i32();
+    const size_t size = 36 + (version >= 2 ? 4 : 0) + (version >= 3 ? 4 : 0);
+    if (!r.ok() || id != type_ids::LotRoof || count < 0 || static_cast<size_t>(count) * size > r.remaining()) {
+        error = "not a roof resource";
+        return std::nullopt;
+    }
+    std::vector<RoofEntry> out(static_cast<size_t>(count));
+    for (RoofEntry& e : out) {
+        e.id = r.i32();
+        e.x_from = r.f32();
+        e.y_from = r.f32();
+        e.level_from = r.i32();
+        e.x_to = r.f32();
+        e.y_to = r.f32();
+        e.level_to = r.i32();
+        e.type = r.i32();
+        e.pattern = r.u32();
+        if (version >= 2) e.angle = r.f32();
+        if (version >= 3) e.style = r.i32();
+    }
+    return out;
+}
+
 std::optional<LotArchitecture> LotArchitecture::load(const DbpfPackage& package, std::string& error)
 {
     LotArchitecture arch;
@@ -226,6 +256,10 @@ std::optional<LotArchitecture> LotArchitecture::load(const DbpfPackage& package,
     arch.floor_map = std::move(*floor_map);
     arch.floor_patterns = std::move(*patterns);
     arch.elevation = std::move(*elevation);
+
+    std::string roof_error;
+    auto roofs = read_local(package, type_ids::LotRoof, lot_instances::Roof, roof_error);
+    if (auto entries = roofs ? RoofEntry::parse_all(*roofs, roof_error) : std::nullopt) arch.roofs = std::move(*entries);
 
     std::string& werr = arch.walls_error;
     auto graph = read_local(package, type_ids::LotWallGraph, lot_instances::WallGraph, werr);
@@ -272,7 +306,8 @@ std::string wall_material_name(const std::string& value, const std::function<con
     return (value.starts_with("wall_") ? value : "wall_" + value) + "_base";
 }
 
-std::vector<LotMesh> build_floors(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of)
+std::vector<LotMesh> build_floors(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of,
+    int only_level)
 {
     const Array3D& pat = arch.floor_patterns;
     const Array3D& elev = arch.elevation;
@@ -321,6 +356,7 @@ std::vector<LotMesh> build_floors(const LotArchitecture& arch, const std::functi
     // Pattern components: x, y, z, w = triangles on the tile's -x, +y, +x, -y sides.
     enum { X = 0, Y = 1, Z = 2, W = 3 };
     for (int level = 0; level < pat.depth; ++level) {
+        if (only_level >= 0 && level != only_level) continue;
         const bool above_ground = level > -arch.base_floor;
         for (int x = 0; x < pat.width; ++x) {
             for (int y = 0; y < pat.height; ++y) {
@@ -402,13 +438,16 @@ bool is_thick(const WallLayer::Entry& e)
 
 } // namespace
 
-std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of)
+std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::function<std::string(const std::string&)>& material_of,
+    const std::vector<WallOpening>& openings, std::vector<bool>* cut, const std::function<WallHeights(size_t)>& height_of)
 {
+    if (cut) cut->assign(openings.size(), false);
     const WallGraph& graph = arch.wall_graph;
     const Array3D& elev = arch.elevation;
     std::vector<LotMesh> out;
     if (graph.lines.empty() || elev.depth == 0) return out;
 
+    const RoofCollection roofs(arch.roofs, elev, arch.base_floor);
     std::unordered_map<int32_t, const WallGraph::Position*> positions;
     for (const auto& p : graph.positions) positions[p.id] = &p;
     auto position = [&](int32_t id) -> const WallGraph::Position* {
@@ -527,9 +566,16 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         if (!from || !to) continue;
         const int level = from->level - arch.base_floor;
         if (level < 0 || level >= elev.depth) continue;
+        const WallHeights wanted = height_of ? height_of(i) : WallHeights{};
+        if (wanted.left_out()) continue;
+        const bool lowered = wanted.from > 0 || wanted.to > 0;
+        // How tall the wall may stand, from its start (0) to its end (1).
+        auto wanted_at = [&](float t) {
+            const float a = wanted.from < 0 ? 1e6f : wanted.from, b = wanted.to < 0 ? 1e6f : wanted.to;
+            return a + (b - a) * t;
+        };
         const WallLayer::Entry layer = layer_of(line);
-        // Gable walls follow the roof above them, which isn't built yet.
-        if (layer.type == WallLayer::Roof) continue;
+        const bool roof_wall = layer.type == WallLayer::Roof;
         bool half = false;
         if (is_fence(layer.type)) {
             if (layer.pattern1 == 0xFFFF && layer.pattern2 == 0xFFFF) continue; // rail only
@@ -551,22 +597,27 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         w[1] = {mx, my, interp(level, mx, my)};
         w[2] = {to->x, to->y, corner(level, to->x, to->y)};
         const bool top_level = level + 1 >= elev.depth;
-        auto upper = [&](const V3& bottom, bool exact) {
+        auto upper = [&](const V3& bottom, bool exact, float t) {
             float h = top_level ? bottom.z + kWallHeight : (exact ? corner(level + 1, bottom.x, bottom.y) : interp(level + 1, bottom.x, bottom.y));
-            if (half) h = std::min(h, bottom.z + 1.0f);
+            // Gable walls rise to the roof above them, stopping just under it.
+            if (roof_wall) h = std::max(roofs.height_at(bottom.x, bottom.y, from->level, h, kWallThickness * 2.5f), bottom.z);
+            else if (half) h = std::min(h, bottom.z + 1.0f);
+            if (lowered) h = std::max(std::min(h, bottom.z + wanted_at(t)), bottom.z);
             return V3{bottom.x, bottom.y, h};
         };
-        w[3] = upper(w[2], true);
-        w[4] = upper(w[1], false);
-        w[5] = upper(w[0], true);
+        w[3] = upper(w[2], true, 1.0f);
+        w[4] = upper(w[1], false, 0.5f);
+        w[5] = upper(w[0], true, 0.0f);
 
         const float v_start = (w[5].z - w[0].z) / kWallHeight;
         const float v_mid = (w[4].z - w[1].z) / kWallHeight;
         const float v_end = (w[3].z - w[2].z) / kWallHeight;
-        // Wallpaper is anchored to the top of a full wall and to the bottom of a half wall.
+        // Wallpaper is anchored to the top of a full wall, and to the bottom
+        // of half walls and gables.
+        const bool bottom = half || roof_wall || lowered;
         float uv[6][2] = {
-            {0, half ? 1 : v_start}, {0.5f, half ? 1 : v_mid}, {1, half ? 1 : v_end},
-            {1, half ? 1 - v_end : 0}, {0.5f, half ? 1 - v_mid : 0}, {0, half ? 1 - v_start : 0},
+            {0, bottom ? 1 : v_start}, {0.5f, bottom ? 1 : v_mid}, {1, bottom ? 1 : v_end},
+            {1, bottom ? 1 - v_end : 0}, {0.5f, bottom ? 1 - v_mid : 0}, {0, bottom ? 1 - v_start : 0},
         };
         if (!thick && is_deck(layer.type)) {
             // Deck skirts stop under the deck's floor.
@@ -588,6 +639,7 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
 
         V3 r[6];
         for (int k = 0; k < 6; ++k) r[k] = w[k];
+        V3 top_centers[2];
         if (thick) {
             const Member fm = member(line.from, i);
             const Member tm = member(line.to, i);
@@ -601,18 +653,183 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
                 r[k] = w[k] + r_off[k];
                 w[k] = w[k] + l_off[k];
             }
-            // The top of the wall, from face to face.
-            const V3 top[8] = {w[5], w[4], w[3], r[3], r[4], r[5], center_start, center_end};
-            float top_uv[8][2];
-            for (int k = 0; k < 8; ++k) {
-                top_uv[k][0] = 0;
-                top_uv[k][1] = top[k].y;
-            }
-            add(mesh(kWallTopMaterial), top, top_uv, 8, V3{0, 0, 1}, {1, 0, 4, 5, 4, 0, 2, 1, 3, 4, 3, 1, 7, 2, 3, 6, 5, 0});
+            top_centers[0] = center_start;
+            top_centers[1] = center_end;
         }
 
-        if (left) add(mesh(*left), w, uv, 6, left_n, {0, 5, 4, 4, 1, 0, 1, 4, 3, 3, 2, 1});
-        if (right) {
+        // Door and window holes in this wall: (along the wall from its start, bottom, top).
+        struct Hole {
+            float s0, s1, z0, z1;
+        };
+        std::vector<Hole> holes;
+        std::vector<std::pair<float, bool>> hole_sides; // where an opening really ends, and which way its side faces
+        const float fa = w[0].z, fb = w[2].z, ta = w[5].z, tb = w[3].z;
+        // A lowered wall's top may slope (cutaway): holes are cut under it all the same.
+        const bool flat = std::abs(fa - fb) < 0.05f && (lowered || std::abs(ta - tb) < 0.05f);
+        const float top_max = std::max(ta, tb);
+        auto top_at = [&](float along) { return ta + (tb - ta) * std::clamp(along / len, 0.0f, 1.0f); };
+        auto v_of = [&](float z) { return bottom ? 1 - (z - fa) / kWallHeight : (ta - z) / kWallHeight; };
+        if (thick && !roof_wall && flat && !openings.empty()) {
+            for (size_t k = 0; k < openings.size(); ++k) {
+                const WallOpening& o = openings[k];
+                auto along = [&](const float* p) { return (p[0] - from->x) * dx + (p[1] - from->y) * dy; };
+                auto across = [&](const float* p) { return (p[0] - from->x) * dy - (p[1] - from->y) * dx; };
+                if (std::abs(across(o.a)) > 0.05f || std::abs(across(o.b)) > 0.05f) continue; // not on this wall line
+                float rs0 = along(o.a), rs1 = along(o.b);
+                bool e0 = o.edge_a, e1 = o.edge_b;
+                if (rs0 > rs1) {
+                    std::swap(rs0, rs1);
+                    std::swap(e0, e1);
+                }
+                const float s0 = std::clamp(rs0, 0.0f, len), s1 = std::clamp(rs1, 0.0f, len);
+                const float z0 = std::max(o.z0, std::max(fa, fb)), z1 = std::min(o.z1, lowered ? top_max : std::min(ta, tb));
+                if (s1 - s0 <= 0.01f || z1 - z0 <= 0.05f) continue;
+                holes.push_back({s0, s1, z0, z1});
+                if (cut && k < cut->size()) (*cut)[k] = true;
+                // Side faces only at the opening's real ends, not where this wall piece clips it.
+                if (e0 && rs0 >= 0) hole_sides.emplace_back(s0, true);
+                if (e1 && rs1 <= len) hole_sides.emplace_back(s1, false);
+            }
+        }
+
+        if (!holes.empty()) {
+            const V3 start{from->x, from->y, 0};
+            const Member fm = member(line.from, i);
+            const Member tm = member(line.to, i);
+            // One face split into a grid at the holes' edges, keeping the cells outside them.
+            auto face = [&](const std::string& material, V3 offset, V3 normal, float start_ext, float end_ext, bool flip_u) {
+                const float length = len + start_ext + end_ext;
+                if (length < 1e-3f) return;
+                std::vector<float> ss{0, length}, zs{fa, top_max};
+                for (const Hole& h : holes) {
+                    for (float v : {h.s0 + start_ext, h.s1 + start_ext}) {
+                        if (v > 0 && v < length) ss.push_back(v);
+                    }
+                    zs.push_back(h.z0);
+                    zs.push_back(h.z1);
+                }
+                std::sort(ss.begin(), ss.end());
+                std::sort(zs.begin(), zs.end());
+                auto at = [&](float sv, float z) {
+                    V3 p = start + dir * (sv - start_ext) + offset;
+                    p.z = z;
+                    return p;
+                };
+                for (size_t a = 0; a + 1 < ss.size(); ++a) {
+                    for (size_t b = 0; b + 1 < zs.size(); ++b) {
+                        const float s0 = ss[a], s1 = ss[a + 1], z0 = zs[b], z1 = zs[b + 1];
+                        if (s1 - s0 < 1e-4f || z1 - z0 < 1e-4f || z0 < fa - 1e-4f || z1 > top_max + 1e-4f) continue;
+                        const float ms = (s0 + s1) / 2 - start_ext, mz = (z0 + z1) / 2;
+                        bool inside = false;
+                        for (const Hole& h : holes) inside = inside || (ms > h.s0 && ms < h.s1 && mz > h.z0 && mz < h.z1);
+                        if (inside) continue;
+                        auto u = [&](float sv) { return flip_u ? (length - sv) : sv; };
+                        // The cell, cut off where a sloping top passes through it.
+                        auto under = [&](float sv, float z) { return top_at(sv - start_ext) - z; };
+                        std::vector<std::pair<float, float>> poly{{s0, z0}, {s1, z0}, {s1, z1}, {s0, z1}}, kept;
+                        for (size_t k = 0; k < poly.size(); ++k) {
+                            const auto [sa, za] = poly[k];
+                            const auto [sb, zb] = poly[(k + 1) % poly.size()];
+                            const float fa_ = under(sa, za), fb_ = under(sb, zb);
+                            if (fa_ >= -1e-5f) kept.emplace_back(sa, za);
+                            if ((fa_ >= -1e-5f) != (fb_ >= -1e-5f)) {
+                                const float t = fa_ / (fa_ - fb_);
+                                kept.emplace_back(sa + (sb - sa) * t, za + (zb - za) * t);
+                            }
+                        }
+                        if (kept.size() < 3) continue;
+                        LotMesh& m = mesh(material);
+                        const uint32_t base = static_cast<uint32_t>(m.vertices.size() / 8);
+                        for (const auto& [sv, z] : kept) {
+                            const V3 p = at(sv, z);
+                            m.vertices.insert(m.vertices.end(), {p.x, p.y, p.z, normal.x, normal.y, normal.z, u(sv), v_of(z)});
+                        }
+                        for (uint32_t k = 1; k + 1 < kept.size(); ++k) m.indices.insert(m.indices.end(), {base, base + k, base + k + 1});
+                    }
+                }
+            };
+            const V3 off_l = left_n * kWallThickness;
+            if (left) face(*left, off_l, left_n, fm.left, tm.left, false);
+            if (right) face(*right, off_l * -1, right_n, fm.right, tm.right, true);
+
+            // Line each hole through the wall's thickness, so nothing shows round a frame.
+            if (const std::string* reveal = left ? left : right) {
+                const float depth = 2 * kWallThickness / kWallHeight;
+                auto at = [&](float sv, float z, float side) {
+                    V3 p = start + dir * sv + off_l * side;
+                    p.z = z;
+                    return p;
+                };
+                for (const auto& [sv, forward] : hole_sides) {
+                    for (const Hole& h : holes) {
+                        if (sv < h.s0 - 1e-4f || sv > h.s1 + 1e-4f) continue;
+                        const float z1 = std::min(h.z1, top_at(sv));
+                        if (z1 <= h.z0 + 1e-4f) break;
+                        const V3 q[4] = {at(sv, h.z0, 1), at(sv, h.z0, -1), at(sv, z1, -1), at(sv, z1, 1)};
+                        const float quv[4][2] = {{0, 1}, {depth, 1}, {depth, 0}, {0, 0}};
+                        add(mesh(*reveal), q, quv, 4, forward ? dir : dir * -1, {0, 1, 2, 2, 3, 0});
+                        break;
+                    }
+                }
+                for (const Hole& h : holes) {
+                    const float w_ = h.s1 - h.s0;
+                    const float quv[4][2] = {{0, 0}, {w_, 0}, {w_, depth}, {0, depth}};
+                    const V3 top_q[4] = {at(h.s0, h.z1, 1), at(h.s1, h.z1, 1), at(h.s1, h.z1, -1), at(h.s0, h.z1, -1)};
+                    // No lintel where the wall has been cut down through the opening.
+                    if (h.z1 < std::min(top_at(h.s0), top_at(h.s1)) - 1e-3f) add(mesh(*reveal), top_q, quv, 4, V3{0, 0, -1}, {0, 1, 2, 2, 3, 0});
+                    if (h.z0 > std::max(fa, fb) + 0.02f) {
+                        const V3 bottom_q[4] = {at(h.s0, h.z0, 1), at(h.s1, h.z0, 1), at(h.s1, h.z0, -1), at(h.s0, h.z0, -1)};
+                        add(mesh(*reveal), bottom_q, quv, 4, V3{0, 0, 1}, {0, 1, 2, 2, 3, 0});
+                    }
+                }
+            }
+        }
+
+        // The top of the wall, from face to face; open over doorways the wall
+        // has been cut down through.
+        if (thick) {
+            std::vector<std::pair<float, float>> gaps;
+            for (const Hole& h : holes) {
+                if (h.z1 >= std::min(top_at(h.s0), top_at(h.s1)) - 0.01f) gaps.emplace_back(h.s0, h.s1);
+            }
+            if (gaps.empty()) {
+                const V3 top[8] = {w[5], w[4], w[3], r[3], r[4], r[5], top_centers[0], top_centers[1]};
+                float top_uv[8][2];
+                for (int k = 0; k < 8; ++k) {
+                    top_uv[k][0] = 0;
+                    top_uv[k][1] = top[k].y;
+                }
+                add(mesh(kWallTopMaterial), top, top_uv, 8, V3{0, 0, 1}, {1, 0, 4, 5, 4, 0, 2, 1, 3, 4, 3, 1, 7, 2, 3, 6, 5, 0});
+            } else {
+                std::sort(gaps.begin(), gaps.end());
+                std::vector<std::pair<float, float>> solid;
+                float at_s = 0;
+                for (const auto& [g0, g1] : gaps) {
+                    if (g0 > at_s + 1e-3f) solid.emplace_back(at_s, g0);
+                    at_s = std::max(at_s, g1);
+                }
+                if (len > at_s + 1e-3f) solid.emplace_back(at_s, len);
+                const V3 off_l = left_n * kWallThickness;
+                auto edge = [&](float sv, float side) {
+                    V3 p = V3{from->x, from->y, 0} + dir * sv + off_l * side;
+                    p.z = top_at(sv);
+                    return p;
+                };
+                for (const auto& [a, b] : solid) {
+                    const V3 q[4] = {a <= 1e-3f ? w[5] : edge(a, 1), b >= len - 1e-3f ? w[3] : edge(b, 1), b >= len - 1e-3f ? r[3] : edge(b, -1),
+                        a <= 1e-3f ? r[5] : edge(a, -1)};
+                    float quv[4][2];
+                    for (int k = 0; k < 4; ++k) {
+                        quv[k][0] = 0;
+                        quv[k][1] = q[k].y;
+                    }
+                    add(mesh(kWallTopMaterial), q, quv, 4, V3{0, 0, 1}, {1, 0, 2, 3, 2, 0});
+                }
+            }
+        }
+
+        if (left && holes.empty()) add(mesh(*left), w, uv, 6, left_n, {0, 5, 4, 4, 1, 0, 1, 4, 3, 3, 2, 1});
+        if (right && holes.empty()) {
             float ruv[6][2];
             std::memcpy(ruv, uv, sizeof(uv));
             ruv[0][0] = 1;
@@ -622,16 +839,33 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
             add(mesh(*right), r, ruv, 6, right_n, {0, 1, 4, 4, 5, 0, 1, 2, 3, 3, 4, 1});
         }
 
-        // Close off the ends of walls that stop on their own.
+        // Close off the ends of walls that stop on their own, or that stand
+        // taller than every wall they meet (walls down and cutaway).
+        auto end_height = [&](size_t l, int32_t junction) {
+            const WallHeights h = height_of(l);
+            if (h.left_out()) return -1e9f;
+            const float v = graph.lines[l].from == junction ? h.from : h.to;
+            return v < 0 ? 1e9f : v;
+        };
+        auto open_end = [&](int32_t junction) {
+            const auto& members = junctions[junction];
+            if (members.size() <= 1) return true;
+            if (!height_of) return false;
+            const float mine = end_height(i, junction);
+            for (const Member& m : members) {
+                if (m.line != i && end_height(m.line, junction) >= mine - 1e-3f) return false;
+            }
+            return true;
+        };
         if (thick) {
             const float cap_u = 1 - kWallThickness * 2;
-            if (right && junctions[line.to].size() == 1) {
+            if (right && open_end(line.to)) {
                 const float bottom_v = (w[3].z - w[2].z) / kWallHeight;
                 const V3 end[4] = {w[2], r[2], r[3], w[3]};
                 const float end_uv[4][2] = {{cap_u, bottom_v}, {1, bottom_v}, {1, 0}, {cap_u, 0}};
                 add(mesh(*right), end, end_uv, 4, dir, {0, 3, 2, 2, 1, 0});
             }
-            if (left && junctions[line.from].size() == 1) {
+            if (left && open_end(line.from)) {
                 const float bottom_v = (w[5].z - w[0].z) / kWallHeight;
                 const V3 end[4] = {r[0], w[0], w[5], r[5]};
                 const float end_uv[4][2] = {{cap_u, bottom_v}, {1, bottom_v}, {1, 0}, {cap_u, 0}};
@@ -640,6 +874,336 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         }
     }
     return out;
+}
+
+namespace {
+
+const WallGraph::Position* find_position(const WallGraph& graph, int32_t id)
+{
+    for (const auto& p : graph.positions) {
+        if (p.id == id) return &p;
+    }
+    return nullptr;
+}
+
+// Whether the tile under (x, y) has any floor on a level.
+bool floored(const LotArchitecture& arch, int level, float x, float y)
+{
+    const Array3D& pat = arch.floor_patterns;
+    if (x < 0 || y < 0 || level < 0 || level >= pat.depth) return false;
+    const int tx = static_cast<int>(x), ty = static_cast<int>(y);
+    if (tx >= pat.width || ty >= pat.height) return false;
+    for (int k = 0; k < 4; ++k) {
+        if (pat.u16(level, tx, ty, k) != 0) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+int wall_line_level(const LotArchitecture& arch, size_t line)
+{
+    if (line >= arch.wall_graph.lines.size()) return -1;
+    const WallGraph::Position* from = find_position(arch.wall_graph, arch.wall_graph.lines[line].from);
+    return from ? from->level - arch.base_floor : -1;
+}
+
+int32_t wall_line_type(const LotArchitecture& arch, size_t line)
+{
+    if (line >= arch.wall_graph.lines.size()) return WallLayer::ThinFence;
+    auto it = arch.wall_layer.walls.find(arch.wall_graph.lines[line].layer);
+    return it == arch.wall_layer.walls.end() ? WallLayer::ThinFence : it->second.type;
+}
+
+bool is_lowerable_wall(const LotArchitecture& arch, size_t line) { return wall_line_type(arch, line) == WallLayer::Normal; }
+
+int top_built_level(const LotArchitecture& arch)
+{
+    int top = std::max(0, -arch.base_floor);
+    const Array3D& pat = arch.floor_patterns;
+    for (int level = pat.depth - 1; level > top; --level) {
+        bool any = false;
+        for (int x = 0; x < pat.width && !any; ++x) {
+            for (int y = 0; y < pat.height && !any; ++y) any = floored(arch, level, x + 0.5f, y + 0.5f);
+        }
+        if (any) {
+            top = level;
+            break;
+        }
+    }
+    for (size_t i = 0; i < arch.wall_graph.lines.size(); ++i) {
+        if (wall_line_type(arch, i) == WallLayer::Roof) continue;
+        top = std::max(top, wall_line_level(arch, i));
+    }
+    return top;
+}
+
+std::vector<uint8_t> indoor_sides(const LotArchitecture& arch)
+{
+    const WallGraph& graph = arch.wall_graph;
+    std::vector<uint8_t> out(graph.lines.size(), 0);
+    struct Sides {
+        bool ok = false;
+        float lx = 0, ly = 0, rx = 0, ry = 0; // points just off the wall's middle, left and right
+        int level = 0;
+    };
+    std::vector<Sides> sides(graph.lines.size());
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        if (!is_lowerable_wall(arch, i)) continue;
+        const WallGraph::Position* a = find_position(graph, graph.lines[i].from);
+        const WallGraph::Position* b = find_position(graph, graph.lines[i].to);
+        if (!a || !b) continue;
+        float dx = b->x - a->x, dy = b->y - a->y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len <= 0) continue;
+        dx /= len, dy /= len;
+        const float mx = (a->x + b->x) / 2, my = (a->y + b->y) / 2;
+        // Left is (dy, -dx), as in build_walls.
+        sides[i] = {true, mx + dy * 0.5f, my - dx * 0.5f, mx - dy * 0.5f, my + dx * 0.5f, a->level - arch.base_floor};
+    }
+
+    // Rooms: 0 is outdoors. Which of a line's two rooms lies on its left is
+    // learned from the lot itself, from walls between a room and outdoors
+    // where only the room side has a floor. Without enough of those, a side
+    // with a floor counts as indoors.
+    int left_first = 0, right_first = 0;
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        const Sides& s = sides[i];
+        const WallGraph::Line& line = graph.lines[i];
+        if (!s.ok || (line.room1 == 0) == (line.room2 == 0)) continue;
+        const bool left_floor = floored(arch, s.level, s.lx, s.ly), right_floor = floored(arch, s.level, s.rx, s.ry);
+        if (left_floor == right_floor) continue;
+        const bool room1_indoors_side_left = left_floor == (line.room1 != 0);
+        (room1_indoors_side_left ? left_first : right_first) += 1;
+    }
+    // Lots changed in Build mode have their rooms worked out (room1 on the
+    // left) even where nothing tells which side is which yet (no floors).
+    bool any_rooms = false;
+    for (const auto& line : graph.lines) any_rooms = any_rooms || line.room1 != 0 || line.room2 != 0;
+    const bool rooms_known = (std::max(left_first, right_first) >= 3 && std::max(left_first, right_first) > 2 * std::min(left_first, right_first)) ||
+        (any_rooms && left_first + right_first == 0);
+    const bool room1_left = left_first >= right_first;
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        const Sides& s = sides[i];
+        if (!s.ok) continue;
+        const WallGraph::Line& line = graph.lines[i];
+        bool left, right;
+        if (rooms_known) {
+            left = (room1_left ? line.room1 : line.room2) != 0;
+            right = (room1_left ? line.room2 : line.room1) != 0;
+        } else {
+            left = floored(arch, s.level, s.lx, s.ly);
+            right = floored(arch, s.level, s.rx, s.ry);
+        }
+        out[i] = static_cast<uint8_t>((left ? 1 : 0) | (right ? 2 : 0));
+    }
+    return out;
+}
+
+bool is_exterior_wall(const std::vector<uint8_t>& sides, size_t line)
+{
+    return line < sides.size() && (sides[line] == 1 || sides[line] == 2);
+}
+
+std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, float toward_y)
+{
+    const WallGraph& graph = arch.wall_graph;
+    std::vector<bool> out(graph.lines.size(), false);
+    if (const float l = std::sqrt(toward_x * toward_x + toward_y * toward_y); l > 0) toward_x /= l, toward_y /= l;
+    const std::vector<uint8_t> indoors = indoor_sides(arch);
+
+    struct Segment {
+        float ax, ay, bx, by;
+        int level;
+    };
+    std::vector<Segment> segments(graph.lines.size(), Segment{0, 0, 0, 0, -1});
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        if (!is_lowerable_wall(arch, i)) continue;
+        const WallGraph::Position* a = find_position(graph, graph.lines[i].from);
+        const WallGraph::Position* b = find_position(graph, graph.lines[i].to);
+        if (a && b && (a->x != b->x || a->y != b->y)) segments[i] = {a->x, a->y, b->x, b->y, a->level};
+    }
+    // Whether, looking from the middle of line `i` along (dx, dy), another
+    // wall of its floor stands in the way.
+    auto wall_along = [&](size_t i, float dx, float dy) {
+        const Segment& s = segments[i];
+        const float ox = (s.ax + s.bx) / 2, oy = (s.ay + s.by) / 2;
+        for (size_t k = 0; k < segments.size(); ++k) {
+            const Segment& w = segments[k];
+            if (k == i || w.level != s.level || w.level < 0) continue;
+            // Solve o + d * r = w.a + (w.b - w.a) * u for r > 0, u in [0, 1].
+            const float ex = w.bx - w.ax, ey = w.by - w.ay;
+            const float det = ex * dy - ey * dx; // of [d, -e]
+            if (std::abs(det) < 1e-6f) continue;
+            const float px = w.ax - ox, py = w.ay - oy;
+            const float r = (ex * py - ey * px) / det;
+            const float u = (dx * py - dy * px) / det;
+            if (r > 0.05f && u >= 0 && u <= 1) return true;
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        const Segment& s = segments[i];
+        if (s.level < 0) continue;
+        float dx = s.bx - s.ax, dy = s.by - s.ay;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        dx /= len, dy /= len;
+        // Every inside wall (rooms on both sides, walled in on both sides) is
+        // lowered, whichever way it runs, as in the game.
+        if (indoors[i] == 3 && wall_along(i, dy, -dx) && wall_along(i, -dy, dx)) {
+            out[i] = true;
+            continue;
+        }
+        // Other walls only when facing the camera fairly squarely; those seen
+        // more nearly edge-on (turned over 60 degrees away) stay up.
+        const float facing = dy * toward_x - dx * toward_y; // how squarely the left face (normal (dy, -dx)) looks at the camera
+        if (std::abs(facing) < kCutawayFacing) continue;
+        // There must be a room on the side away from the camera to see into,
+        // and more of the house behind: looking on past the wall, another wall
+        // of its floor stands in the way. The far walls of the house, with
+        // only the yard (or an open porch) behind them, stay up.
+        out[i] = (indoors[i] & (facing < 0 ? 1 : 2)) != 0 && wall_along(i, -toward_x, -toward_y);
+    }
+    return out;
+}
+
+std::vector<WallHeights> walls_down_heights(const LotArchitecture& arch)
+{
+    std::vector<WallHeights> out(arch.wall_graph.lines.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (is_lowerable_wall(arch, i)) out[i] = {kWallStubHeight, kWallStubHeight};
+    }
+    return out;
+}
+
+std::vector<WallHeights> cutaway_heights(const LotArchitecture& arch, float toward_x, float toward_y)
+{
+    const WallGraph& graph = arch.wall_graph;
+    const std::vector<bool> cut = cutaway_walls(arch, toward_x, toward_y);
+    const std::vector<uint8_t> indoors = indoor_sides(arch);
+    std::vector<WallHeights> out(graph.lines.size());
+    std::unordered_map<int32_t, const WallGraph::Position*> positions;
+    for (const auto& p : graph.positions) positions[p.id] = &p;
+    std::unordered_map<int32_t, std::vector<size_t>> at_junction;
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        at_junction[graph.lines[i].from].push_back(i);
+        at_junction[graph.lines[i].to].push_back(i);
+    }
+    // A line's direction leaving one of its ends, and its length.
+    auto direction = [&](size_t line, int32_t from_junction, float& x, float& y) {
+        const WallGraph::Line& l = graph.lines[line];
+        auto a = positions.find(from_junction);
+        auto b = positions.find(l.from == from_junction ? l.to : l.from);
+        if (a == positions.end() || b == positions.end()) return 0.0f;
+        x = b->second->x - a->second->x, y = b->second->y - a->second->y;
+        const float len = std::sqrt(x * x + y * y);
+        if (len > 0) x /= len, y /= len;
+        return len;
+    };
+    const float tl = std::sqrt(toward_x * toward_x + toward_y * toward_y);
+    const float ax = tl > 0 ? -toward_x / tl : 0, ay = tl > 0 ? -toward_y / tl : 0; // away from the camera
+
+    // Where a run of lowered wall ends at a corner with an outside wall running
+    // back (one that stays up), the lowered wall rises to meet it, as in the game:
+    // full height at the corner, down to the stub kCutawayRamp along.
+    constexpr float kFar = 1e9f;
+    std::vector<float> from_d(graph.lines.size(), kFar), to_d(graph.lines.size(), kFar);
+    struct Step {
+        size_t line;
+        int32_t junction;
+        float distance;
+    };
+    std::vector<Step> todo;
+    for (const auto& [j, members] : at_junction) {
+        bool corner = false;
+        for (size_t m : members) {
+            float dx = 0, dy = 0;
+            // Only an outside wall gets a wedge; where a cut wall meets an inside wall it stays down.
+            if (!cut[m] && is_exterior_wall(indoors, m) && direction(m, j, dx, dy) > 0 && dx * ax + dy * ay > 0.3f) corner = true;
+        }
+        if (!corner) continue;
+        for (size_t i : members) {
+            if (!cut[i]) continue;
+            // Only where the lowered run stops: not where it carries straight on through.
+            float dx = 0, dy = 0;
+            if (direction(i, j, dx, dy) <= 0) continue;
+            bool through = false;
+            for (size_t m : members) {
+                float mx = 0, my = 0;
+                if (m != i && cut[m] && direction(m, j, mx, my) > 0 && mx * dx + my * dy < -0.99f) through = true;
+            }
+            if (!through) todo.push_back({i, j, 0.0f});
+        }
+    }
+    while (!todo.empty()) {
+        const Step step = todo.back();
+        todo.pop_back();
+        const WallGraph::Line& l = graph.lines[step.line];
+        float dx = 0, dy = 0;
+        const float len = direction(step.line, step.junction, dx, dy);
+        float& near = l.from == step.junction ? from_d[step.line] : to_d[step.line];
+        float& far = l.from == step.junction ? to_d[step.line] : from_d[step.line];
+        if (step.distance >= near - 1e-4f) continue;
+        near = step.distance;
+        far = std::min(far, step.distance + len);
+        if (step.distance + len >= kCutawayRamp) continue;
+        // On along the same straight lowered wall.
+        const int32_t next = l.from == step.junction ? l.to : l.from;
+        for (size_t m : at_junction[next]) {
+            if (m == step.line || !cut[m]) continue;
+            float mx = 0, my = 0;
+            if (direction(m, next, mx, my) <= 0 || mx * dx + my * dy < 0.99f) continue;
+            todo.push_back({m, next, step.distance + len});
+        }
+    }
+    auto ramp = [](float d) { return kWallHeight - (kWallHeight - kWallStubHeight) * std::min(d, kCutawayRamp) / kCutawayRamp; };
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        if (cut[i]) out[i] = {ramp(from_d[i]), ramp(to_d[i])};
+    }
+    return out;
+}
+
+int wall_line_through(const LotArchitecture& arch, float x, float y, float z, float& t, float tolerance)
+{
+    const WallGraph& graph = arch.wall_graph;
+    const Array3D& elev = arch.elevation;
+    const float p[2] = {x, y};
+    int best = -1;
+    float best_floor = 0;
+    for (size_t i = 0; i < graph.lines.size(); ++i) {
+        const WallGraph::Position* a = find_position(graph, graph.lines[i].from);
+        const WallGraph::Position* b = find_position(graph, graph.lines[i].to);
+        if (!a || !b) continue;
+        float dx = b->x - a->x, dy = b->y - a->y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len <= 0) continue;
+        dx /= len, dy /= len;
+        const float along = (p[0] - a->x) * dx + (p[1] - a->y) * dy;
+        const float across = (p[0] - a->x) * dy - (p[1] - a->y) * dx;
+        if (std::abs(across) > tolerance || along < -1e-3f || along > len + 1e-3f) continue;
+        const int level = a->level - arch.base_floor;
+        if (level < 0 || level >= elev.depth || elev.width <= 0 || elev.height <= 0) continue;
+        const int cx = std::clamp(static_cast<int>(a->x), 0, elev.width - 1), cy = std::clamp(static_cast<int>(a->y), 0, elev.height - 1);
+        const float floor = elev.f32(level, cx, cy);
+        if (z < floor - 0.1f || z > floor + kWallHeight - 0.05f) continue;
+        // Of walls stacked on one line (a foundation under a house's walls,
+        // one storey over another), the one on the highest floor under z.
+        // On a tie, a whole wall wins over a foundation or deck side.
+        const bool better = best < 0 || floor > best_floor + 0.01f ||
+            (std::abs(floor - best_floor) <= 0.01f && is_lowerable_wall(arch, i) && !is_lowerable_wall(arch, static_cast<size_t>(best)));
+        if (!better) continue;
+        best = static_cast<int>(i);
+        best_floor = floor;
+        t = std::clamp(along / len, 0.0f, 1.0f);
+    }
+    return best;
+}
+
+int wall_line_of(const LotArchitecture& arch, const WallOpening& opening)
+{
+    float t = 0;
+    return wall_line_through(arch, (opening.a[0] + opening.b[0]) / 2, (opening.a[1] + opening.b[1]) / 2, (opening.z0 + opening.z1) / 2, t);
 }
 
 std::unordered_map<uint32_t, std::string> load_catalog_materials(const ResourceIndex& index, size_t& failures)

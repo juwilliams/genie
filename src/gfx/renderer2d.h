@@ -46,10 +46,14 @@ public:
     bool init(std::string& error);
 
     std::unique_ptr<Texture> create_texture(int width, int height, const uint8_t* rgba, bool repeat = false);
+    // Replaces a texture's pixels (same size), for pictures that change, such as videos.
+    void update_texture(Texture& texture, const uint8_t* rgba);
 
     // Begin a frame for a window of the given pixel size.
     void begin(int window_w, int window_h);
     void set_logical_size(float w, float h);
+    float logical_width() const { return m_logical_w; }
+    float logical_height() const { return m_logical_h; }
     // Converts window pixel coordinates to logical coordinates.
     void window_to_logical(float wx, float wy, float& lx, float& ly) const;
 

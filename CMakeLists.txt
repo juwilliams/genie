@@ -16,6 +16,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# MSVC's RelWithDebInfo only inlines functions marked inline (/Ob1), which
+# leaves small helpers (vector access, math) as calls in every loop; inline
+# as a Release build does, and keep the debug info.
+if(MSVC)
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO}")
+endif()
+
 option(GENIE_BUILD_TESTS "Build genie unit tests" ON)
 
 include(cmake/Dependencies.cmake)

@@ -26,7 +26,7 @@ std::optional<LotInfo> LotInfo::parse(std::span<const uint8_t> data, std::string
     if (base >= 5) r.u32(); // flags
     if (base > 5) {
         lot.name = r.str32();
-        r.str32(); // description
+        lot.description = r.str32();
     }
     if (base > 3) {
         const uint32_t heights = r.u32();

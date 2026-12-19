@@ -82,6 +82,21 @@ TEST_CASE("font style lines parse name and size")
     CHECK(!FontStyles::parse_line("NoQuotes = 12", name, size));
 }
 
+TEST_CASE("font styles keep their faces, size and weight")
+{
+    std::string name;
+    FontStyle style;
+    CHECK(FontStyles::parse_style(R"(BodyText = "ITC Benguiat Gothic", "11", "bold|aa=bg", 0x085f0560)", name, style));
+    CHECK(name == "BodyText");
+    CHECK(style.size == 11.0f);
+    CHECK(style.bold);
+    CHECK(!style.italic);
+    CHECK(!style.faces.empty() && style.faces.front() == "ITC Benguiat Gothic");
+    CHECK(FontStyles::parse_style(R"(Tip = "HelveticaNeueLT Std Medium", "10", "aa=bg", 0x1)", name, style));
+    CHECK(!style.bold);
+    CHECK(style.size == 10.0f);
+}
+
 TEST_CASE("utf8 decoding handles multibyte and invalid input")
 {
     auto cps = decode_utf8("A\xC3\xA9\xE2\x82\xAC\xFF");
