@@ -85,10 +85,17 @@ struct Model {
     // "slot_counter_std_0" that holds another object) sits in the model's
     // space, by lowercase name.
     std::unordered_map<std::string, sg::Transform> nodes;
+    // The same nodes by their name's hash (CRC-32/MPEG-2 of the name as
+    // the model spells it), as animations name them: to the key in `nodes`.
+    std::unordered_map<uint32_t, std::string> node_hashes;
     // A sink's mask (a texture name, without "_txtr"): where it cuts the top
     // of the counter it sits in. Its alpha, read at the counter top's own
     // texture coordinates, is 0 where the hole is. Empty for other objects.
     std::string cutout;
+    // Swarm effects the model plays (its "EffectsList"): (slot node name,
+    // effect name). The slot is a key of `nodes` once lowercased. A
+    // neighborhood effect decoration's meshes only mark where it is.
+    std::vector<std::pair<std::string, std::string>> effects;
     size_t triangle_count() const;
 };
 

@@ -2,14 +2,17 @@
 
 #include "app/ambience.h"
 #include "content/audio.h"
+#include "content/music_titles.h"
 #include "content/resource_index.h"
 #include "platform/audio_mixer.h"
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <list>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -46,6 +49,15 @@ public:
     // Switches the music to suit a screen; tracks decode in the background.
     void set_music(Music music);
     Music music() const { return m_music; }
+
+    // The game's music lists (stations and each screen's music), read once.
+    const std::vector<MusicList>& music_lists();
+    // Which songs may play (the Audio page's ticks); by default all of them.
+    // Call again after the ticks change: a song turned off stops.
+    using TrackFilter = std::function<bool(uint32_t list, const ResourceKey& track)>;
+    void set_track_filter(TrackFilter filter);
+    // Plays one song now (the Audio page's list), then the screen's music carries on.
+    void preview(const ResourceKey& track);
     // Call once a frame: starts decoded music, moves to the next track and
     // plays the ambience.
     void update();
@@ -59,6 +71,7 @@ private:
     };
     std::shared_ptr<const PcmSound> load(const ResourceKey& key);
     std::vector<Track> tracks_for(Music music);
+    void rebuild_playlist();
     void start_next_track();
 
     const ResourceIndex& m_resources;
@@ -74,6 +87,11 @@ private:
 
     Music m_music = Music::None;
     std::vector<Track> m_playlist;
+    std::optional<std::vector<MusicList>> m_lists;
+    TrackFilter m_filter;
+    ResourceKey m_current_track{};        // the song playing (or being decoded)
+    bool m_previewing = false;                  // m_current_track is a preview
+    std::optional<ResourceKey> m_preview_request; // to decode once the decode under way is done
     size_t m_next_track = 0;
     bool m_loop_single = false;
     std::future<std::shared_ptr<const PcmSound>> m_pending;

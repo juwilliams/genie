@@ -18,14 +18,20 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <numbers>
+#include <set>
+#include <thread>
 #include <unordered_map>
 
 namespace genie {
 namespace {
+
+std::optional<int> layout_constant(const ui::Element* e, std::string_view key);
 
 // The game's Create a Sim layouts in ui.package (1024x768 set).
 constexpr uint32_t kUiGroup = 0xA99D8A11;
@@ -135,10 +141,14 @@ ui::Element* anchor_marker(ui::Element& e, uint32_t& anchor)
 
 std::string caption_of(const ui::Element& e) { return std::string(e.get("caption").value_or("")); }
 
-// The parts that stay when the clothes change: the head's.
+// The parts that stay when the clothes change: the head's, and what's worn
+// or painted on the face.
 bool worn_over_face(const std::string& category)
 {
-    return category == "hair" || category == "face" || category == "glasses" || category == "facialhair";
+    for (const char* c : {"hair", "face", "glasses", "facialhair", "stubble", "brows", "lipstick", "costume", "blush", "eyeliner", "eyeshadow"}) {
+        if (category == c) return true;
+    }
+    return false;
 }
 
 // A tone GUID caption ("00000002-0000-...") as its number, or 0.
@@ -200,6 +210,94 @@ gfx::Vec3 to_scene(gfx::Vec3 p) { return {p.x, p.z, -p.y}; }
 
 } // namespace
 
+// The thread the bins' pictures are built on.
+struct CreateASim::ThumbWorker {
+    explicit ThumbWorker(const ResourceIndex& resources) : models(resources), builder(resources, models), thread([this] { run(); }) {}
+    ~ThumbWorker()
+    {
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        wake.notify_all();
+        thread.join();
+    }
+    void add(ThumbJob job)
+    {
+        {
+            std::lock_guard lock(mutex);
+            jobs.push_back(std::move(job));
+        }
+        wake.notify_one();
+    }
+    // Models built since last asked, and whether any are still to build.
+    bool take(std::deque<std::pair<ThumbJob, std::shared_ptr<const Model>>>& out)
+    {
+        std::lock_guard lock(mutex);
+        for (auto& d : done) out.push_back(std::move(d));
+        done.clear();
+        return !jobs.empty() || busy;
+    }
+    void drop_faces(uint64_t before)
+    {
+        std::lock_guard lock(mutex);
+        std::erase_if(jobs, [&](const ThumbJob& j) { return !j.face.empty() && j.generation < before; });
+    }
+    void run()
+    {
+        for (;;) {
+            ThumbJob job;
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [&] { return stop || !jobs.empty(); });
+                if (stop) return;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+                busy = true;
+            }
+            std::string error;
+            SimRig rig;
+            std::shared_ptr<const Model> model = builder.build(job.look, error, nullptr, job.idle ? &rig : nullptr);
+            if (model && job.idle && job.idle->duration_ticks > 0 && !rig.skeleton.bones.empty()) model = posed(*model, rig, *job.idle);
+            std::lock_guard lock(mutex);
+            done.push_back({std::move(job), std::move(model)});
+            busy = false;
+        }
+    }
+
+    // The model in the idle's first frame, as the Sim in the studio stands
+    // (a model as built has its arms lowered by rule, which teens' arms
+    // don't take well).
+    static std::shared_ptr<const Model> posed(const Model& built, const SimRig& rig, const Animation& idle)
+    {
+        auto out = std::make_shared<Model>(built);
+        const auto by_bone = joint_transforms(rig.skeleton, pose_skeleton(rig.skeleton, idle, 0));
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        for (size_t m = 0; m < out->meshes.size(); ++m) {
+            ModelMesh& mesh = out->meshes[m];
+            if (m < rig.meshes.size() && !rig.meshes[m].positions.empty()) skin_sim_mesh(rig.meshes[m], by_bone, mesh);
+            for (size_t v = 0; v + 2 < mesh.vertices.size(); v += 8) {
+                for (size_t c = 0; c < 3; ++c) lo[c] = std::min(lo[c], mesh.vertices[v + c]), hi[c] = std::max(hi[c], mesh.vertices[v + c]);
+            }
+        }
+        if (lo[0] <= hi[0]) {
+            std::memcpy(out->bounds_min, lo, sizeof lo);
+            std::memcpy(out->bounds_max, hi, sizeof hi);
+        }
+        return out;
+    }
+
+    ModelLibrary models;
+    SimBuilder builder;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<ThumbJob> jobs;
+    std::deque<std::pair<ThumbJob, std::shared_ptr<const Model>>> done;
+    bool busy = false;
+    bool stop = false;
+    std::thread thread; // last, so it starts with the rest ready
+};
+
 CreateASim::CreateASim(gfx::Renderer2D* renderer, const ResourceIndex& resources, ui::Font* font, const ui::FontStyles* styles,
     uint8_t language)
     : m_renderer(renderer)
@@ -213,6 +311,7 @@ CreateASim::CreateASim(gfx::Renderer2D* renderer, const ResourceIndex& resources
 
 CreateASim::~CreateASim()
 {
+    m_thumb_worker.reset(); // its thread stops before the rest goes
     release_mirror();
 }
 
@@ -276,6 +375,9 @@ bool CreateASim::load(std::string& error)
             if (m_clothes_grid.panel == &p && &e == m_clothes_grid.area) draw_grid(m_clothes_grid);
             if (m_head_grid.panel == &p && &e == m_head_grid.area) draw_grid(m_head_grid);
             if (m_overlay_grid.panel == &p && &e == m_overlay_grid.area) draw_grid(m_overlay_grid);
+            for (Grid& g : m_makeup_grids) {
+                if (g.panel == &p && &e == g.area) draw_grid(g);
+            }
             if (m_arch_grid.panel == &p && &e == m_arch_grid.area) draw_grid(m_arch_grid);
             if (m_mod_grid.panel == &p && &e == m_mod_grid.area) draw_modifiers(m_mod_grid);
             if (&p == &m_steps[5]) draw_personality(e, x, y, w, h);
@@ -336,6 +438,19 @@ bool CreateASim::load(std::string& error)
             if (c->id == 0x4011) m_overlay_grid.area = c.get();
         }
     }
+    // Its makeup tab's rows, each a strip of its own.
+    constexpr std::array<uint32_t, 4> kMakeupRows{0x6ca52069, 0xad474c78, 0x6ca52068, 0x6ca52067}; // eyeshadow, eyeliner, blush, lipstick
+    for (size_t r = 0; r < kMakeupRows.size(); ++r) {
+        Grid& g = m_makeup_grids[r];
+        g.panel = &m_steps[3];
+        m_makeup_rows[r] = m_steps[3].view->find(kMakeupRows[r]);
+        if (!m_makeup_rows[r]) continue;
+        for (auto& c : m_makeup_rows[r]->children) {
+            if (c->id == 0x4011) g.area = c.get();
+        }
+        g.columns = layout_constant(m_makeup_rows[r], "kOverlayGridNumColumns").value_or(3);
+        g.rows = layout_constant(m_makeup_rows[r], "kOverlayGridNumRows").value_or(1);
+    }
     // Step 5: the clothing grid, everyday outfits first.
     m_clothes_grid.panel = &m_steps[4];
     for (auto& c : m_steps[4].view->root()->children) {
@@ -359,6 +474,7 @@ void CreateASim::begin()
 {
     for (Visual& v : m_visuals) {
         if (v.model >= 0) m_scene.remove(v.model);
+        drop_props(v);
     }
     m_visuals.clear();
     m_household.clear();
@@ -785,6 +901,7 @@ void CreateASim::build_visual(size_t member)
     std::string error;
     SimBuilder::Stats stats;
     SimRig rig;
+    fit_overlays(m_household[member]);
     auto model = m_builder.build(m_household[member].look, error, &stats, &rig);
     if (v.model >= 0) m_scene.remove(v.model);
     v.model = -1;
@@ -827,6 +944,13 @@ std::shared_ptr<const Animation> CreateASim::cas_animation(const SimRig& rig, st
         for (const std::string& name : {std::format("{}-cas-{}-{}_anim", age, stem, g), std::format("{}-cas-{}-{}-start_anim", age, stem, g),
                  std::format("{}-cas-{}_anim", age, stem)}) {
             if (auto a = animation(name)) return a;
+        }
+    }
+    // Adults have Create a Sim juggles that start and stop only: in between,
+    // the everyday juggle's loops.
+    if (stem.starts_with("playful-juggle-loop")) {
+        for (const char age : ages) {
+            if (auto a = animation(std::format("{}-{}_anim", age, stem))) return a;
         }
     }
     return nullptr;
@@ -1532,7 +1656,8 @@ void CreateASim::pose(size_t member, float yaw, const gfx::Vec3& at, float time,
         m_reshape_due = false;
         apply_face(v, m_household[member]);
     }
-    out.push_back({v.model, gfx::Mat4::game_to_view() * gfx::Mat4::translation(at.x, at.y, at.z) * gfx::Mat4::rotation_z(yaw)});
+    const gfx::Mat4 placed = gfx::Mat4::translation(at.x, at.y, at.z) * gfx::Mat4::rotation_z(yaw);
+    out.push_back({v.model, gfx::Mat4::game_to_view() * placed});
     if (v.rig.skeleton.bones.empty()) return;
 
     // Now and then, a Create a Sim idle: mostly one that shows the Sim's
@@ -1615,6 +1740,186 @@ void CreateASim::pose(size_t member, float yaw, const gfx::Vec3& at, float time,
         skin_sim_mesh(v.rig.meshes[m], by_bone, v.mesh.meshes[m]);
         m_scene.update_vertices(v.model, m, v.mesh.meshes[m].vertices);
     }
+    show_props(v, tick, world, placed, out);
+}
+
+const CreateASim::PropSource* CreateASim::prop_source(const std::string& resource)
+{
+    if (auto it = m_prop_sources.find(resource); it != m_prop_sources.end()) return it->second.get();
+    std::shared_ptr<PropSource> s = std::make_shared<PropSource>();
+    std::string error;
+    if (auto d = m_resources.read(key_from_name(resource + "_cres", group_ids::Scenegraph, type_ids::ScenegraphCres), error)) {
+        if (auto c = sg::Collection::parse(*d, error)) s->skeleton = SimSkeleton::from(*c);
+    }
+    s->rest = m_models.load(resource + "_cres", error);
+    if (!s->rest && s->skeleton.bones.empty()) {
+        log::debug("Create a Sim: no {} to show ({})", resource, error);
+        s.reset();
+    }
+    return m_prop_sources.emplace(resource, std::move(s)).first->second.get();
+}
+
+void CreateASim::drop_props(Visual& v)
+{
+    for (auto& [name, p] : v.props) {
+        if (p.model >= 0) m_scene.remove(p.model);
+    }
+    v.props.clear();
+}
+
+void CreateASim::show_props(Visual& v, float tick, const std::vector<SimTransform>& world, const gfx::Mat4& placed,
+    std::vector<gfx::ModelInstance>& out)
+{
+    if (!v.playing) return;
+    const Animation& a = *v.playing;
+    std::string name = a.name;
+    if (name.ends_with("_anim")) name.resize(name.size() - 5);
+    if (name.size() < 3 || name[1] != '-') return;
+    const char age = name[0];
+    const std::string rest = name.substr(2); // "cas-idle-mean-f"
+    auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    auto matrix = [](const SimTransform& t) {
+        gfx::Mat4 m;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) m.m[c * 4 + r] = t.m[r][c];
+        }
+        return m;
+    };
+    // The adults' animations, that teens play too, place things for the
+    // adults' size: on a teen, all of it (the objects too) a little smaller.
+    gfx::Mat4 sized;
+    if (!name.starts_with("t-") && !name.starts_with("t2")) {
+        const float k = v.rig.skeleton.scale;
+        sized.m[0] = sized.m[5] = sized.m[10] = k;
+    }
+    // An object's own animation, by the name an event gives or the ones the
+    // game pairs with this idle; the first that exists (the events sometimes
+    // name the other gender's, or a "book2" there is no such animation for).
+    auto object_animation = [&](std::vector<std::string> names) -> std::shared_ptr<const Animation> {
+        std::vector<std::string> tried;
+        for (const std::string& n : names) {
+            if (n.empty()) continue;
+            std::string b = n;
+            if (const size_t at = b.find("book2"); at != std::string::npos) b.replace(at, 5, "book");
+            std::string g = b;
+            if (const size_t at = g.find("-f-"); at != std::string::npos) g.replace(at, 3, "-m-");
+            else if (const size_t at2 = g.find("-m-"); at2 != std::string::npos) g.replace(at2, 3, "-f-");
+            if (g.ends_with("-f")) g.back() = 'm';
+            else if (g.ends_with("-m")) g.back() = 'f';
+            for (const std::string& c : {n, b, g}) {
+                if (auto found = animation(c + "_anim")) return found;
+            }
+        }
+        return nullptr;
+    };
+    // Poses a prop with `anim` at `at` (ticks into it) and draws it at `where`.
+    auto draw = [&](const std::string& key, const std::string& resource, const Animation* anim, float at, const gfx::Mat4& where) {
+        const PropSource* src = prop_source(resource);
+        if (!src || !src->rest) return;
+        auto it = v.props.find(key);
+        if (it == v.props.end()) {
+            Visual::Prop p;
+            p.posed = *src->rest;
+            p.model = m_scene.add(p.posed);
+            it = v.props.emplace(key, std::move(p)).first;
+        }
+        Visual::Prop& p = it->second;
+        if (anim && !src->skeleton.bones.empty()) {
+            const auto deltas = object_joint_deltas(src->skeleton, *anim, std::max(at, 0.0f));
+            for (size_t m = 0; m < p.posed.meshes.size() && m < src->rest->meshes.size(); ++m) {
+                if (src->rest->meshes[m].joints.empty()) continue;
+                pose_object_mesh(src->rest->meshes[m], deltas, p.posed.meshes[m]);
+                m_scene.update_vertices(p.model, m, p.posed.meshes[m].vertices);
+            }
+        }
+        out.push_back({p.model, gfx::Mat4::game_to_view() * where});
+    };
+
+    // Snapped objects: the idle's events, replayed up to now, say what is
+    // out ("book1:__teddyBear__": the "book1" copy of a teddy bear) and
+    // where: in the Sim's hand, or at its feet moving by its own animation
+    // (tossed in from above, put away), or gone ("Oblivion").
+    struct Snap {
+        std::string resource, bone, pose;
+        float since = 0;
+        bool shown = false;
+    };
+    std::map<std::string, Snap> snaps;
+    bool balls = false, appear = false;
+    for (const AnimationEvent& e : a.events) {
+        if (e.type != 1005) continue;
+        if (lower(e.value("comment")).find("appear balls") != std::string::npos) {
+            appear = true;
+            if (e.tick <= tick) balls = true;
+            continue;
+        }
+        if (e.tick > tick) continue;
+        const std::string root = e.value("snapObjectRoot");
+        const size_t colon = root.find(':');
+        if (colon == std::string::npos) continue;
+        Snap& s = snaps[lower(root.substr(0, colon))];
+        std::string resource = root.substr(colon + 1);
+        while (!resource.empty() && resource.front() == '_') resource.erase(resource.begin());
+        while (!resource.empty() && resource.back() == '_') resource.pop_back();
+        const std::string slot = e.value("snapTargetSlot");
+        const size_t on = slot.find(':');
+        if (on == std::string::npos || resource.empty()) {
+            s.shown = false;
+            continue;
+        }
+        std::string bone = slot.substr(on + 1);
+        while (!bone.empty() && bone.front() == '_') bone.erase(bone.begin());
+        while (!bone.empty() && bone.back() == '_') bone.pop_back();
+        bone = lower(bone);
+        s.resource = resource;
+        s.bone = bone == "auskel" || bone == "tuskel" ? std::string() : bone;
+        s.pose = e.value("snapObjectPose");
+        s.since = e.tick;
+        s.shown = true;
+    }
+    std::set<std::string> drawn;
+    for (const auto& [copy, s] : snaps) {
+        if (!s.shown) continue;
+        const std::string o2 = std::format("o2{}-", age);
+        std::shared_ptr<const Animation> anim;
+        if (!s.pose.empty()) {
+            anim = object_animation({s.pose});
+        } else {
+            // In hand: the animation the game plays on the object alongside
+            // this one ("o2a-cas-idle-mean-f-inHands", "o2a-book-cas-idle-serious-f").
+            anim = object_animation({o2 + rest + "-inHands", o2 + copy + "-" + rest, o2 + lower(s.resource) + "-" + rest});
+        }
+        gfx::Mat4 where = placed * sized;
+        if (!s.bone.empty()) {
+            const int bone = v.rig.skeleton.find(s.bone);
+            if (bone < 0 || static_cast<size_t>(bone) >= world.size()) continue;
+            where = placed * matrix(world[static_cast<size_t>(bone)]);
+        }
+        // One of each object at a time: a copy put away as the other comes
+        // out shares its model.
+        if (!drawn.insert(s.resource).second) continue;
+        draw(s.resource, s.resource, anim.get(), tick - s.since, where);
+    }
+
+    // Juggling: three balls, each on a slot of the rig the juggle's own
+    // object animation moves, from when they appear until the juggle ends.
+    if (name.find("playful-juggle") != std::string::npos && (balls || !appear)) {
+        std::string stem = rest;
+        if (stem.starts_with("cas-")) stem.erase(0, 4);
+        if (stem.ends_with("-f") || stem.ends_with("-m")) stem.resize(stem.size() - 2);
+        auto rig_anim = object_animation({std::format("o2{}-{}", age, stem), "o2a-" + stem});
+        const PropSource* rig = prop_source("jugglingRig");
+        if (!rig_anim || !rig || rig->skeleton.bones.empty()) return;
+        const auto pose = pose_skeleton(rig->skeleton, *rig_anim, tick, Animation::Skeletons::Object);
+        for (int i = 0; i < 3; ++i) {
+            const int slot = rig->skeleton.find(std::format("slot_jugglingrig_{}", i));
+            if (slot < 0 || static_cast<size_t>(slot) >= pose.size()) continue;
+            draw("jugglingBall", "jugglingBall", nullptr, 0, placed * sized * matrix(pose[static_cast<size_t>(slot)]));
+        }
+    }
 }
 
 const Animation* CreateASim::layered(const Animation& over, const Animation* under)
@@ -1659,6 +1964,7 @@ void CreateASim::finish_edit(bool keep)
         m_household.erase(m_household.begin() + m_current);
         if (static_cast<size_t>(m_current) < m_visuals.size()) {
             if (m_visuals[static_cast<size_t>(m_current)].model >= 0) m_scene.remove(m_visuals[static_cast<size_t>(m_current)].model);
+            drop_props(m_visuals[static_cast<size_t>(m_current)]);
             m_visuals.erase(m_visuals.begin() + m_current);
         }
         m_current = std::max(0, std::min(m_current, static_cast<int>(m_household.size()) - 1));
@@ -1762,6 +2068,7 @@ void CreateASim::click_member(size_t index, const ui::Element& e)
         m_household.erase(m_household.begin() + static_cast<std::ptrdiff_t>(index));
         if (index < m_visuals.size()) {
             if (m_visuals[index].model >= 0) m_scene.remove(m_visuals[index].model);
+            drop_props(m_visuals[index]);
             m_visuals.erase(m_visuals.begin() + static_cast<std::ptrdiff_t>(index));
         }
         m_current = std::max(0, std::min(m_current, static_cast<int>(m_household.size()) - 1));
@@ -2132,7 +2439,13 @@ CreatedFamily CreateASim::created_family() const
         m.aspiration = s.aspiration;
         m.zodiac = s.zodiac;
         m.personality = s.personality;
-        if (i < m_visuals.size()) m.portrait = m_visuals[i].portrait;
+        if (i < m_visuals.size()) {
+            m.portrait = m_visuals[i].portrait;
+            if (m_visuals[i].model >= 0) {
+                m.body = std::make_shared<const Model>(m_visuals[i].mesh);
+                m.rig = std::make_shared<const SimRig>(m_visuals[i].rig);
+            }
+        }
         f.members.push_back(std::move(m));
     }
     for (const Relation& r : m_relations) f.relations.push_back({static_cast<CreatedFamily::Relation::Kind>(r.kind), r.a, r.b});
@@ -2348,12 +2661,19 @@ void CreateASim::fill_head_grid()
         m_face_thumbs_for = who;
         m_face_thumbs.clear();
         m_face_thumb_queue.clear();
+        ++m_face_generation;
+        if (m_thumb_worker) m_thumb_worker->drop_faces(m_face_generation);
     }
 }
 
 void CreateASim::load_overlays()
 {
     m_overlays.clear();
+    auto tone_of = [](const PropertySet& props) {
+        // The hair tone is written as a GUID whose first part is the tone.
+        const std::string* tone = props.get("hairtone");
+        return tone ? static_cast<int>(std::strtoul(tone->c_str(), nullptr, 16)) : 0;
+    };
     for (const ResourceKey& key : m_resources.keys_of_type(type_ids::MeshOverlay)) {
         std::string error;
         auto data = m_resources.read(key, error);
@@ -2362,13 +2682,107 @@ void CreateASim::load_overlays()
         const std::string* type = props->get("type");
         const std::string* name = props->get("name");
         if (!type || *type != "meshoverlay" || !name) continue;
-        Overlay o{*name, key, props->get_u32("age").value_or(0), props->get_u32("gender").value_or(0), props->get_u32("subtype").value_or(0), 0};
-        // The hair tone is written as a GUID whose first part is the tone.
-        if (const std::string* tone = props->get("hairtone")) o.hair_tone = static_cast<int>(std::strtoul(tone->c_str(), nullptr, 16));
+        const uint32_t subtype = props->get_u32("subtype").value_or(0);
+        Overlay o{*name, key, props->get_u32("age").value_or(0), props->get_u32("gender").value_or(0), subtype, tone_of(*props),
+            subtype == 0 ? "facialhair" : "glasses"};
         m_overlays.push_back(std::move(o));
     }
+    const size_t meshes = m_overlays.size();
+    for (const ResourceKey& key : m_resources.keys_of_type(type_ids::TextureOverlay)) {
+        std::string error;
+        auto data = m_resources.read(key, error);
+        auto props = data ? PropertySet::parse(*data, error) : std::nullopt;
+        if (!props) continue;
+        const std::string* type = props->get("type");
+        const std::string* name = props->get("name");
+        if (!type || *type != "textureoverlay" || !name) continue;
+        // Flag 1: the game's own, not offered (zits, hickeys, the alien's eyes).
+        if (props->get_u32("flags").value_or(0) & 1) continue;
+        // By subtype, and bin where one subtype fills two (eyeliner, eyeshadow).
+        const uint32_t subtype = props->get_u32("subtype").value_or(0), bin = props->get_u32("bin").value_or(0);
+        std::string category;
+        switch (subtype) {
+        case 0: category = bin == 1 ? "stubble" : "facialhair"; break;
+        case 1: category = "brows"; break;
+        case 2: category = "lipstick"; break;
+        case 4: category = "costume"; break;
+        case 6: category = "blush"; break;
+        case 7: category = bin == 6 ? "eyeliner" : "eyeshadow"; break;
+        default: continue; // eye colours (genetics, not makeup), the burglar's mask
+        }
+        m_overlays.push_back({*name, key, props->get_u32("age").value_or(0), props->get_u32("gender").value_or(0), subtype, tone_of(*props),
+            std::move(category)});
+    }
     std::sort(m_overlays.begin(), m_overlays.end(), [](const Overlay& a, const Overlay& b) { return a.name < b.name; });
-    log::info("Create a Sim: {} mesh overlays (glasses, facial hair)", m_overlays.size());
+    log::info("Create a Sim: {} mesh overlays (glasses, facial hair), {} painted (eyebrows, makeup, stubble)", meshes,
+        m_overlays.size() - meshes);
+    // Each category's none, last (by name, sorted ahead of nothing).
+    for (const char* category : {"glasses", "facialhair", "stubble", "brows", "lipstick", "costume", "blush", "eyeliner", "eyeshadow"}) {
+        Overlay none;
+        none.category = category;
+        none.ages = none.genders = ~0u;
+        m_overlays.push_back(std::move(none));
+    }
+}
+
+int CreateASim::no_overlay(const std::string& category) const
+{
+    for (size_t i = 0; i < m_overlays.size(); ++i) {
+        if (m_overlays[i].key.type == 0 && m_overlays[i].category == category) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool CreateASim::overlay_fits(const Overlay& o, const CasSim& s) const
+{
+    const uint32_t gender = s.look.gender == 'f' ? cas::kFemale : cas::kMale;
+    if (!(o.ages & age_flag(s.look.age)) || !(o.genders & gender)) return false;
+    // Hair-coloured ones (eyebrows, beards, stubble) in the hair's tone.
+    const int tone = s.hair_tone == cas::kGrey ? 5 : s.hair_tone;
+    return o.hair_tone == 0 || o.hair_tone == tone;
+}
+
+void CreateASim::fit_overlays(CasSim& s) const
+{
+    auto overlay_of = [&](const SimLook::Part& p) -> const Overlay* {
+        for (const Overlay& o : m_overlays) {
+            if (o.key.type != 0 && o.key == p.key) return &o;
+        }
+        return nullptr;
+    };
+    // The same style (the name less its tone: "uuface_browcombed") that fits.
+    auto refit = [&](const Overlay& o) -> const Overlay* {
+        const std::string stem = o.name.substr(0, o.name.rfind('_'));
+        for (const Overlay& c : m_overlays) {
+            if (c.key.type != 0 && c.category == o.category && c.name.substr(0, c.name.rfind('_')) == stem && overlay_fits(c, s)) return &c;
+        }
+        return nullptr;
+    };
+    bool brows = false;
+    for (auto it = s.look.parts.begin(); it != s.look.parts.end();) {
+        const Overlay* o = overlay_of(*it);
+        if (!o || overlay_fits(*o, s)) {
+            brows = brows || (o && o->category == "brows");
+            ++it;
+            continue;
+        }
+        if (const Overlay* fit = refit(*o)) {
+            it->key = fit->key;
+            brows = brows || fit->category == "brows";
+            ++it;
+        } else {
+            it = s.look.parts.erase(it);
+        }
+    }
+    // Every Sim has eyebrows: combed ones, unless none of those fit.
+    if (!brows) {
+        const Overlay* pick = nullptr;
+        for (const Overlay& o : m_overlays) {
+            if (o.key.type == 0 || o.category != "brows" || !overlay_fits(o, s)) continue;
+            if (!pick || (o.name.starts_with("uuface_browcombed") && !pick->name.starts_with("uuface_browcombed"))) pick = &o;
+        }
+        if (pick) s.look.parts.push_back({pick->category, pick->key});
+    }
 }
 
 void CreateASim::fill_overlay_grid()
@@ -2390,34 +2804,37 @@ void CreateASim::fill_overlay_grid()
     for (uint32_t t = 0; t < 6; ++t) {
         if (ui::Element* b = four.find(0x6c6e0000 + t)) four.set_latched(b, static_cast<int>(t) == m_cosmetics_tab);
     }
-    // Facial hair for men, in the hair's tone.
-    std::vector<int> overlays;
-    if (m_cosmetics_tab == 1 || m_cosmetics_tab == 5) {
-        const uint32_t subtype = m_cosmetics_tab == 5 ? 0 : 5;
-        const uint32_t age = age_flag(s.look.age), gender = s.look.gender == 'f' ? cas::kFemale : cas::kMale;
-        const int tone = s.hair_tone == cas::kGrey ? 5 : s.hair_tone;
-        overlays.push_back(-1);
+    // A category's choices that fit the Sim, none first (eyebrows can't
+    // come off).
+    auto choices = [&](const std::string& category) {
+        std::vector<int> out;
+        if (category != "brows") out.push_back(no_overlay(category));
         for (size_t i = 0; i < m_overlays.size(); ++i) {
             const Overlay& o = m_overlays[i];
-            if (o.subtype != subtype || !(o.ages & age) || !(o.genders & gender)) continue;
-            if (o.hair_tone != 0 && o.hair_tone != tone) continue;
-            overlays.push_back(static_cast<int>(i));
+            if (o.key.type != 0 && o.category == category && overlay_fits(o, s)) out.push_back(static_cast<int>(i));
         }
-        if (overlays.size() == 1) overlays.clear();
-    }
-    if (overlays != m_overlay_grid.overlays) {
-        m_overlay_grid.overlays = std::move(overlays);
-        m_overlay_grid.page = std::min(m_overlay_grid.page, m_overlay_grid.pages() - 1);
-    }
+        if (out.size() == 1 && out[0] == no_overlay(category)) out.clear();
+        return out;
+    };
+    auto set = [](Grid& grid, std::vector<int> overlays) {
+        if (overlays == grid.overlays) return;
+        grid.overlays = std::move(overlays);
+        grid.page = std::min(grid.page, grid.pages() - 1);
+    };
+    constexpr const char* kTabCategories[6] = {"brows", "glasses", "", "costume", "stubble", "facialhair"};
+    const int tab = std::clamp(m_cosmetics_tab, 0, 5);
+    set(m_overlay_grid, makeup ? std::vector<int>{} : choices(kTabCategories[tab]));
+    constexpr const char* kRows[4] = {"eyeshadow", "eyeliner", "blush", "lipstick"};
+    for (size_t r = 0; r < m_makeup_grids.size(); ++r) set(m_makeup_grids[r], makeup ? choices(kRows[r]) : std::vector<int>{});
 }
 
 void CreateASim::wear_overlay(int overlay)
 {
+    if (overlay < 0 || static_cast<size_t>(overlay) >= m_overlays.size()) return;
     CasSim& s = sim();
-    const uint32_t subtype = overlay >= 0 ? m_overlays[static_cast<size_t>(overlay)].subtype : (m_cosmetics_tab == 5 ? 0u : 5u);
-    const std::string category = overlay_category(subtype);
-    std::erase_if(s.look.parts, [&](const SimLook::Part& p) { return p.category == category; });
-    if (overlay >= 0) s.look.parts.push_back({category, m_overlays[static_cast<size_t>(overlay)].key});
+    const Overlay& o = m_overlays[static_cast<size_t>(overlay)];
+    std::erase_if(s.look.parts, [&](const SimLook::Part& p) { return p.category == o.category; });
+    if (o.key.type != 0) s.look.parts.push_back({o.category, o.key});
     rebuild_sim();
 }
 
@@ -2656,10 +3073,11 @@ void CreateASim::draw_grid(Grid& grid)
         const float x = gx + static_cast<float>(i % grid.columns) * cw + 3, y = gy + static_cast<float>(i / grid.columns) * ch + 3;
         if (!grid.overlays.empty()) {
             const int o = grid.overlays[static_cast<size_t>(index)];
-            const bool worn = o < 0 ? std::none_of(s.look.parts.begin(), s.look.parts.end(),
-                                          [&](const SimLook::Part& p) { return p.category == overlay_category(m_cosmetics_tab == 5 ? 0 : 5); })
-                                    : std::any_of(s.look.parts.begin(), s.look.parts.end(),
-                                          [&](const SimLook::Part& p) { return p.key == m_overlays[static_cast<size_t>(o)].key; });
+            const Overlay& ov = m_overlays[static_cast<size_t>(o)];
+            const bool worn = ov.key.type == 0 ? std::none_of(s.look.parts.begin(), s.look.parts.end(),
+                                                     [&](const SimLook::Part& p) { return p.category == ov.category; })
+                                               : std::any_of(s.look.parts.begin(), s.look.parts.end(),
+                                                     [&](const SimLook::Part& p) { return p.key == ov.key; });
             m_renderer->fill_rect({x, y, cw - 6, ch - 6}, worn ? gfx::Color{255, 255, 255, 120} : gfx::Color{20, 40, 90, 90});
             if (const gfx::Texture* t = face_thumbnail(std::format("xmol:{}", o))) draw_fitted(*t, {x, y, cw - 6, ch - 6});
             if (index == grid.hovered) m_renderer->fill_rect({x, y, cw - 6, ch - 6}, {255, 255, 200, 50});
@@ -2722,96 +3140,143 @@ const gfx::Texture* CreateASim::thumbnail(const CasPart& part)
     return it->second.texture.get();
 }
 
+void CreateASim::submit_thumb(ThumbJob job)
+{
+    if (!m_thumb_worker) m_thumb_worker = std::make_unique<ThumbWorker>(m_resources);
+    m_thumb_worker->add(std::move(job));
+}
+
+void CreateASim::finish_thumb(const ThumbJob& job, const Model* model)
+{
+    constexpr int kSize = 128;
+    Thumb* thumb = nullptr;
+    if (job.face.empty()) {
+        thumb = &m_thumbs[job.part];
+    } else {
+        if (job.generation != m_face_generation) return; // the Sim has changed since
+        thumb = &m_face_thumbs[job.face];
+    }
+    if (!model) {
+        thumb->failed = true;
+        return;
+    }
+    // What's painted on the face (makeup, eyebrows, stubble) is pictured
+    // close up on the face.
+    bool close = false;
+    if (job.face.starts_with("xmol:")) {
+        const int o = std::atoi(job.face.c_str() + 5);
+        if (o >= 0 && static_cast<size_t>(o) < m_overlays.size()) {
+            const std::string& c = m_overlays[static_cast<size_t>(o)].category;
+            close = c != "glasses" && c != "facialhair";
+        }
+    }
+    if (close) {
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        for (const ModelMesh& mesh : model->meshes) {
+            if (mesh.part != "face") continue;
+            for (size_t v = 0; v + 2 < mesh.vertices.size(); v += 8) {
+                for (size_t c = 0; c < 3; ++c) lo[c] = std::min(lo[c], mesh.vertices[v + c]), hi[c] = std::max(hi[c], mesh.vertices[v + c]);
+            }
+        }
+        if (lo[0] < hi[0]) {
+            // From the chin to the brows: the head's top is hair.
+            Model framed = *model;
+            const float h = hi[2] - lo[2];
+            hi[2] = lo[2] + 0.78f * h;
+            lo[2] = lo[2] + 0.08f * h;
+            for (size_t c = 0; c < 3; ++c) framed.bounds_min[c] = lo[c], framed.bounds_max[c] = hi[c];
+            auto rgba = snapshot(framed, false, kSize, 0.35f + std::numbers::pi_v<float>, job.tall);
+            thumb->texture = m_renderer->create_texture(kSize, job.tall, rgba.data());
+            return;
+        }
+    }
+    auto rgba = snapshot(*model, job.head, kSize, 0.35f + std::numbers::pi_v<float>, job.tall);
+    thumb->texture = m_renderer->create_texture(kSize, job.tall, rgba.data());
+}
+
 void CreateASim::render_thumbnails(int width, int height)
 {
-    // A few per frame, drawn into the corner of the back buffer before the
-    // frame itself and read back.
+    // The models are built on the pictures' own thread; here they're drawn
+    // into the corner of the back buffer before the frame itself and read
+    // back, as many as fit in a few milliseconds.
     constexpr int kSize = 128;
     if (width < kSize * 2 || height < kSize * 2) return;
     const auto start = SDL_GetTicks();
-    // With nothing on screen waiting, the bins' other pictures are drawn
-    // ahead (the open step's first, from its page on), one a frame so
-    // they're there before they're asked for.
-    Uint64 budget = 30;
-    const bool ahead = m_thumb_queue.empty() && m_face_thumb_queue.empty() && !m_household.empty() && start >= m_ahead_after;
-    if (ahead) {
-        Grid* order[] = {&m_hair_grid, &m_clothes_grid, &m_head_grid, &m_overlay_grid};
-        if (m_step == 1) std::swap(order[0], order[2]);
-        if (m_step == 3) std::swap(order[0], order[3]);
-        if (m_step == 4) std::swap(order[0], order[1]);
-        int queued = 0;
-        for (Grid* g : order) {
-            const int n = g->size();
-            const int from = n ? (g->page * g->count_per_page()) % n : 0;
-            for (int k = 0; k < n && queued < 1; ++k) {
-                const size_t i = static_cast<size_t>((from + k) % n);
-                if (i < g->items.size()) {
-                    if (!m_thumbs.contains(g->items[i]->key)) thumbnail(*g->items[i]), ++queued;
-                } else if (i - g->items.size() < g->faces.size()) {
-                    const std::string& f = g->faces[i - g->items.size()];
-                    if (!m_face_thumbs.contains(f)) face_thumbnail(f), ++queued;
-                } else {
-                    const std::string key = std::format("xmol:{}", g->overlays[i - g->items.size() - g->faces.size()]);
-                    if (!m_face_thumbs.contains(key)) face_thumbnail(key), ++queued;
-                }
-            }
-            if (queued) break;
-        }
-        budget = 1;
-    }
-    while (!m_thumb_queue.empty() && SDL_GetTicks() - start < budget) {
+    constexpr Uint64 kBudget = 4;
+
+    // What's on screen and asked for: handed to the thread as asked.
+    while (!m_thumb_queue.empty()) {
         const CasPart* part = m_thumb_queue.front();
         m_thumb_queue.pop_front();
-        Thumb& thumb = m_thumbs[part->key];
         const CasSim& s = sim();
         // The part on a plain Sim of this age, gender and tone: hair with the
         // face, clothes on their own.
-        SimLook look;
-        look.age = s.look.age;
-        look.gender = s.look.gender;
-        look.skin_tone = s.look.skin_tone;
+        ThumbJob job;
+        job.part = part->key;
+        job.look.age = s.look.age;
+        job.look.gender = s.look.gender;
+        job.look.skin_tone = s.look.skin_tone;
         const bool hair = part->outfit == cas::kHair;
         if (hair) {
-            if (const CasPart* face = m_catalog.default_face(look.age, look.gender, look.skin_tone)) look.parts.push_back({"face", face->key});
+            if (const CasPart* face = m_catalog.default_face(job.look.age, job.look.gender, job.look.skin_tone)) job.look.parts.push_back({"face", face->key});
         }
         const std::string cat = hair ? "hair" : part->outfit == cas::kTop ? "top" : part->outfit == cas::kBottom ? "bottom" : "body";
-        look.parts.push_back({cat, part->key});
-        std::string error;
-        auto model = m_builder.build(look, error);
-        if (!model) {
-            thumb.failed = true;
-            continue;
-        }
-        // Seen from the front, as the Sim stands facing the camera.
-        // As tall as the bin's cells are, so the picture keeps its shape.
-        const int tall = std::clamp(static_cast<int>(std::lround(kSize / cell_aspect(hair ? m_hair_grid : m_clothes_grid))), kSize / 2, kSize * 2);
-        auto rgba = snapshot(*model, hair, kSize, 0.35f + std::numbers::pi_v<float>, tall);
-        thumb.texture = m_renderer->create_texture(kSize, tall, rgba.data());
+        job.look.parts.push_back({cat, part->key});
+        // Seen from the front, as the Sim stands facing the camera, as tall
+        // as the bin's cells are, so the picture keeps its shape.
+        job.head = hair;
+        if (static_cast<size_t>(m_current) < m_visuals.size()) job.idle = m_visuals[static_cast<size_t>(m_current)].idle;
+        job.tall = std::clamp(static_cast<int>(std::lround(kSize / cell_aspect(hair ? m_hair_grid : m_clothes_grid))), kSize / 2, kSize * 2);
+        submit_thumb(std::move(job));
     }
-    // The head bin's pictures: the Sim's own head with each face, still.
+
+    // Built models, drawn.
+    bool building = false;
+    if (m_thumb_worker) building = m_thumb_worker->take(m_thumb_built);
+    while (!m_thumb_built.empty() && SDL_GetTicks() - start < kBudget) {
+        auto [job, model] = std::move(m_thumb_built.front());
+        m_thumb_built.pop_front();
+        finish_thumb(job, model.get());
+    }
+
+    // The head bin's pictures: the Sim's own head with each face, still
+    // (drawn here: they reshape the Sim's own head), and with each makeup
+    // (built on the thread).
     if (!m_household.empty() && static_cast<size_t>(m_current) < m_visuals.size()) {
         const Visual& v = m_visuals[static_cast<size_t>(m_current)];
-        while (!m_face_thumb_queue.empty() && SDL_GetTicks() - start < budget && v.model >= 0) {
-            const std::string face = m_face_thumb_queue.front();
-            m_face_thumb_queue.pop_front();
+        bool drew_face = false;
+        for (size_t k = 0; k < m_face_thumb_queue.size() && v.model >= 0;) {
+            const std::string face = m_face_thumb_queue[k];
             if (face.starts_with("xmol:")) {
+                m_face_thumb_queue.erase(m_face_thumb_queue.begin() + static_cast<std::ptrdiff_t>(k));
                 // The Sim's head wearing the overlay (or without, for none).
                 const int o = std::atoi(face.c_str() + 5);
-                SimLook look = m_household[static_cast<size_t>(m_current)].look;
-                const std::string category = overlay_category(o >= 0 ? m_overlays[static_cast<size_t>(o)].subtype : (m_cosmetics_tab == 5 ? 0u : 5u));
-                std::erase_if(look.parts, [&](const SimLook::Part& p) { return p.category == category; });
-                if (o >= 0) look.parts.push_back({category, m_overlays[static_cast<size_t>(o)].key});
-                std::string error;
-                auto model = m_builder.build(look, error);
-                if (!model) {
-                    m_face_thumbs[face].failed = true;
-                    continue;
+                ThumbJob job;
+                job.face = face;
+                job.generation = m_face_generation;
+                job.look = m_household[static_cast<size_t>(m_current)].look;
+                if (o < 0 || static_cast<size_t>(o) >= m_overlays.size()) continue;
+                const Overlay& ov = m_overlays[static_cast<size_t>(o)];
+                std::erase_if(job.look.parts, [&](const SimLook::Part& p) { return p.category == ov.category; });
+                if (ov.key.type != 0) job.look.parts.push_back({ov.category, ov.key});
+                job.head = true;
+                job.idle = v.idle;
+                // As tall as the cells of the grid it's in.
+                const Grid* in = &m_overlay_grid;
+                for (const Grid& g : m_makeup_grids) {
+                    if (std::find(g.overlays.begin(), g.overlays.end(), o) != g.overlays.end()) in = &g;
                 }
-                const int tall = std::clamp(static_cast<int>(std::lround(kSize / cell_aspect(m_overlay_grid))), kSize / 2, kSize * 2);
-                auto rgba = snapshot(*model, true, kSize, 0.35f + std::numbers::pi_v<float>, tall);
-                m_face_thumbs[face].texture = m_renderer->create_texture(kSize, tall, rgba.data());
+                job.tall = std::clamp(static_cast<int>(std::lround(kSize / cell_aspect(*in))), kSize / 2, kSize * 2);
+                submit_thumb(std::move(job));
                 continue;
             }
+            // One face a frame, and only with time left over.
+            if (drew_face || SDL_GetTicks() - start >= kBudget) {
+                ++k;
+                continue;
+            }
+            drew_face = true;
+            m_face_thumb_queue.erase(m_face_thumb_queue.begin() + static_cast<std::ptrdiff_t>(k));
             // The Sim's head with just that face: no regions or sliders.
             Visual still;
             still.mesh = v.mesh;
@@ -2856,9 +3321,40 @@ void CreateASim::render_thumbnails(int width, int height)
             m_face_thumbs[face].texture = m_renderer->create_texture(kSize, tall, rgba.data());
         }
     }
-    // Drawing ahead takes at most a quarter of the time, so the studio
-    // keeps moving while it does.
-    if (ahead) m_ahead_after = SDL_GetTicks() + 3 * (SDL_GetTicks() - start);
+
+    // With nothing on screen waiting, the bins' other pictures are made
+    // ahead (the open step's first, from its page on), one at a time, so
+    // they're there before they're asked for.
+    const bool idle = !building && m_thumb_built.empty() && m_face_thumb_queue.empty();
+    if (idle && !m_household.empty() && SDL_GetTicks() >= m_ahead_after) {
+        Grid* order[] = {&m_hair_grid, &m_clothes_grid, &m_head_grid, &m_overlay_grid, &m_makeup_grids[0], &m_makeup_grids[1],
+            &m_makeup_grids[2], &m_makeup_grids[3]};
+        if (m_step == 1) std::swap(order[0], order[2]);
+        if (m_step == 3) std::swap(order[0], order[3]), std::rotate(order + 1, order + 4, order + 8);
+        if (m_step == 4) std::swap(order[0], order[1]);
+        bool queued = false;
+        for (Grid* g : order) {
+            const int n = g->size();
+            const int from = n ? (g->page * g->count_per_page()) % n : 0;
+            for (int k = 0; k < n && !queued; ++k) {
+                const size_t i = static_cast<size_t>((from + k) % n);
+                if (i < g->items.size()) {
+                    if (!m_thumbs.contains(g->items[i]->key)) thumbnail(*g->items[i]), queued = true;
+                } else if (i - g->items.size() < g->faces.size()) {
+                    const std::string& f = g->faces[i - g->items.size()];
+                    if (!m_face_thumbs.contains(f)) face_thumbnail(f), queued = true;
+                } else {
+                    const std::string key = std::format("xmol:{}", g->overlays[i - g->items.size() - g->faces.size()]);
+                    if (!m_face_thumbs.contains(key)) face_thumbnail(key), queued = true;
+                }
+            }
+            if (queued) break;
+        }
+        // A face drawn ahead here costs this thread its time: those wait a
+        // little between them.
+        m_ahead_after = SDL_GetTicks() + 2 * (SDL_GetTicks() - start);
+    }
+
     // The household buttons' pictures: each member's head.
     for (size_t i = 0; i < m_visuals.size(); ++i) {
         Visual& v = m_visuals[i];
@@ -2960,6 +3456,7 @@ void CreateASim::mouse_move(float px, float py)
     m_hair_grid.hovered = m_step == 2 ? grid_cell_at(m_hair_grid, x, y) : -1;
     m_head_grid.hovered = m_step == 1 ? grid_cell_at(m_head_grid, x, y) : -1;
     m_overlay_grid.hovered = m_step == 3 ? grid_cell_at(m_overlay_grid, x, y) : -1;
+    for (Grid& g : m_makeup_grids) g.hovered = m_step == 3 ? grid_cell_at(g, x, y) : -1;
     m_arch_grid.hovered = m_step == 2 ? grid_cell_at(m_arch_grid, x, y) : -1;
     m_mod_grid.hovered = m_step == 2 ? grid_cell_at(m_mod_grid, x, y) : -1;
     if (m_sliding >= 0) slide(x, y, false);
@@ -2986,6 +3483,7 @@ void CreateASim::mouse_down(float px, float py, bool right)
     // The open step's panel is on top of the main layout.
     if (m_editing_sim && (step.view->covers(x, y) || grid_cell_at(m_hair_grid, x, y) >= 0 || grid_cell_at(m_clothes_grid, x, y) >= 0 ||
                             grid_cell_at(m_head_grid, x, y) >= 0 || grid_cell_at(m_overlay_grid, x, y) >= 0 ||
+                            std::any_of(m_makeup_grids.begin(), m_makeup_grids.end(), [&](const Grid& g) { return grid_cell_at(g, x, y) >= 0; }) ||
                             grid_cell_at(m_arch_grid, x, y) >= 0 || grid_cell_at(m_mod_grid, x, y) >= 0)) {
         if (m_step == 2 && grid_cell_at(m_mod_grid, x, y) >= 0) {
             slide(x, y, true);
@@ -3045,6 +3543,9 @@ void CreateASim::mouse_up(float px, float py, bool right)
     }
     if (&panel == &m_steps[3] && m_step == 3) {
         if (const int cell = grid_cell_at(m_overlay_grid, x, y); cell >= 0) return pick(m_overlay_grid, cell);
+        for (Grid& g : m_makeup_grids) {
+            if (const int cell = grid_cell_at(g, x, y); cell >= 0) return pick(g, cell);
+        }
     }
     // The name fields are text boxes, not buttons: a click in one starts typing there.
     for (const char* field : {"Enter First Name", "Enter Family Name"}) {
@@ -3176,9 +3677,17 @@ void CreateASim::click(Panel& panel, const ui::Element& e)
             m_overlay_grid.page = 0;
             refresh_panels();
         }
-        if (e.id == 0x4009 || tip == "Next") m_overlay_grid.page = (m_overlay_grid.page + 1) % m_overlay_grid.pages();
-        if (e.id == 0x4008 || tip == "Previous") m_overlay_grid.page = (m_overlay_grid.page + m_overlay_grid.pages() - 1) % m_overlay_grid.pages();
-        if (caption == "delete button") wear_overlay(-1);
+        // The arrows and the remove button of the big grid, or of the
+        // makeup row they're on.
+        Grid* grid = &m_overlay_grid;
+        std::string category = m_overlay_grid.overlays.empty() ? std::string() : m_overlays[static_cast<size_t>(m_overlay_grid.overlays.back())].category;
+        constexpr const char* kRows[4] = {"eyeshadow", "eyeliner", "blush", "lipstick"};
+        for (size_t r = 0; r < m_makeup_rows.size(); ++r) {
+            if (m_makeup_rows[r] && e.parent == m_makeup_rows[r]) grid = &m_makeup_grids[r], category = kRows[r];
+        }
+        if (e.id == 0x4009 || tip == "Next") grid->page = (grid->page + 1) % grid->pages();
+        if (e.id == 0x4008 || tip == "Previous") grid->page = (grid->page + grid->pages() - 1) % grid->pages();
+        if (caption == "delete button" && category != "brows") wear_overlay(no_overlay(category));
     }
     // Step 3: its tabs, the face tabs' pages, hair colors and pages.
     if (&panel == &m_steps[2]) {
@@ -3585,7 +4094,7 @@ void CreateASim::draw_scene(int width, int height)
             vp = cam.projection(aspect) * cam.view() * flip;
         }
         if (m_editing_sim && static_cast<size_t>(m_current) < m_visuals.size()) pose(static_cast<size_t>(m_current), m_sim_yaw, at, time, instances);
-        if (body.found && face.found && m_mirror.instance >= 0 && static_cast<size_t>(m_mirror.instance) < instances.size() &&
+        if (m_reflections && body.found && face.found && m_mirror.instance >= 0 && static_cast<size_t>(m_mirror.instance) < instances.size() &&
             prepare_mirror(width, height)) {
             mirrored = true;
             const gfx::Vec3 eye_game = body.eye * (1 - m_zoom) + face.eye * m_zoom;

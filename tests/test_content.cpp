@@ -580,6 +580,15 @@ TEST_CASE("arched doors and windows are openings; a wedding arch is not")
     CHECK(!is_opening_name("sinkCounterValue"));
 }
 
+TEST_CASE("doors and gates swing open; windows do not")
+{
+    CHECK(swings_open("doorSingleValue"));
+    CHECK(swings_open("fencePicketGate"));
+    CHECK(swings_open("!fenceDeckAgedWoodGateTwoTile"));
+    CHECK(!swings_open("windowColonialTallArch"));
+    CHECK(!swings_open("fencePicket"));
+}
+
 TEST_CASE("a container slot names the bone that holds what sits in it")
 {
     // A SLOT like a counter's: slot items are 78 bytes, the bone index at 70.

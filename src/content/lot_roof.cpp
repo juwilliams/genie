@@ -305,15 +305,28 @@ struct RoofShape {
     }
 };
 
-void draw_trim(LotMesh& trim, LotMesh& edges, V3 from, V3 to)
+// The band down a roof's open edge: trim on top, the shingles' cut side
+// below. The renderer draws these one-sided (the two ridge bands lie back to
+// back), so each band faces away from the tile it closes, `inside`.
+void draw_trim(LotMesh& trim, LotMesh& edges, V3 from, V3 to, V3 inside)
 {
     static const float uv[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
-    V3 v[4] = {from, to, to + V3{0, 0, -kThicknessTop}, from + V3{0, 0, -kThicknessTop}};
-    add_triangle(trim, v[0], v[1], v[2], uv[0], uv[1], uv[2]);
-    add_triangle(trim, v[2], v[3], v[0], uv[2], uv[3], uv[0]);
-    V3 e[4] = {v[3], v[2], v[2] + V3{0, 0, -kThicknessInner}, v[3] + V3{0, 0, -kThicknessInner}};
-    add_triangle(edges, e[0], e[1], e[2], uv[0], uv[1], uv[2]);
-    add_triangle(edges, e[2], e[3], e[0], uv[2], uv[3], uv[0]);
+    const V3 along = to - from, mid = (from + to) * 0.5f - inside;
+    // (to - from) x down is the band's normal for the winding below.
+    const bool flip = along.y * mid.x - along.x * mid.y > 0;
+    auto quad = [&](LotMesh& m, const V3 (&q)[4]) {
+        if (flip) {
+            add_triangle(m, q[0], q[2], q[1], uv[0], uv[2], uv[1]);
+            add_triangle(m, q[2], q[0], q[3], uv[2], uv[0], uv[3]);
+        } else {
+            add_triangle(m, q[0], q[1], q[2], uv[0], uv[1], uv[2]);
+            add_triangle(m, q[2], q[3], q[0], uv[2], uv[3], uv[0]);
+        }
+    };
+    const V3 v[4] = {from, to, to + V3{0, 0, -kThicknessTop}, from + V3{0, 0, -kThicknessTop}};
+    quad(trim, v);
+    const V3 e[4] = {v[3], v[2], v[2] + V3{0, 0, -kThicknessInner}, v[3] + V3{0, 0, -kThicknessInner}};
+    quad(edges, e);
 }
 
 void RoofEdge::build(LotMesh& top, LotMesh& edges, LotMesh& trim, LotMesh& under) const
@@ -373,10 +386,10 @@ void RoofEdge::build(LotMesh& top, LotMesh& edges, LotMesh& trim, LotMesh& under
                 if (!(cut & CutBottom)) tri(2, 3, 4);
                 if (!(cut & CutLeft)) tri(3, 0, 4);
             }
-            if (y == 0 && !(cut & CutTop)) draw_trim(trim, edges, v[1], v[0]);
-            if (y == m_h - 1 && !(cut & CutBottom)) draw_trim(trim, edges, v[3], v[2]);
-            if (m_l_end != EdgeEnd::Normal && x == 0 && !(cut & CutLeft)) draw_trim(trim, edges, v[0], v[3]);
-            if (m_r_end != EdgeEnd::Normal && x == m_w - 1 && !(cut & CutRight)) draw_trim(trim, edges, v[2], v[1]);
+            if (y == 0 && !(cut & CutTop)) draw_trim(trim, edges, v[1], v[0], v[4]);
+            if (y == m_h - 1 && !(cut & CutBottom)) draw_trim(trim, edges, v[3], v[2], v[4]);
+            if (m_l_end != EdgeEnd::Normal && x == 0 && !(cut & CutLeft)) draw_trim(trim, edges, v[0], v[3], v[4]);
+            if (m_r_end != EdgeEnd::Normal && x == m_w - 1 && !(cut & CutRight)) draw_trim(trim, edges, v[2], v[1], v[4]);
         }
         y_base += y_tile.z;
     }

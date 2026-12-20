@@ -10,6 +10,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <unordered_set>
 
 namespace genie {
 namespace {
@@ -522,6 +523,48 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         join(line.from, i, false);
         join(line.to, i, true);
     }
+    // Where a wall standing taller meets one cut lower (walls down, cutaway)
+    // at a corner, the taller one ends square across the whole corner and the
+    // lower one stops at its face, as in the game: a mitred corner would leave
+    // the taller wall's slanted end showing above the lower one.
+    std::unordered_set<uint64_t> squared; // (junction, line) pairs given square ends
+    if (height_of) {
+        auto end_of = [&](size_t l, int32_t junction) {
+            const WallHeights h = height_of(l);
+            if (h.left_out()) return -1e9f;
+            const float v = graph.lines[l].from == junction ? h.from : h.to;
+            return v < 0 ? 1e9f : v;
+        };
+        auto away = [&](size_t l, int32_t junction, float& x, float& y) {
+            const WallGraph::Line& ln = graph.lines[l];
+            const WallGraph::Position* a = position(junction);
+            const WallGraph::Position* b = position(ln.from == junction ? ln.to : ln.from);
+            if (!a || !b) return false;
+            x = b->x - a->x, y = b->y - a->y;
+            const float d = std::sqrt(x * x + y * y);
+            if (d <= 0) return false;
+            x /= d, y /= d;
+            return true;
+        };
+        for (auto& [junction, members] : junctions) {
+            if (members.size() != 2) continue;
+            Member& a = members[0];
+            Member& b = members[1];
+            float ax = 0, ay = 0, bx = 0, by = 0;
+            if (!away(a.line, junction, ax, ay) || !away(b.line, junction, bx, by) || std::abs(ax * bx + ay * by) > 0.2f) continue;
+            const float ha = end_of(a.line, junction), hb = end_of(b.line, junction);
+            if (std::abs(ha - hb) < 1e-3f || std::min(ha, hb) < 0) continue;
+            Member& tall = ha > hb ? a : b;
+            Member& low = ha > hb ? b : a;
+            tall.left = tall.right = kWallThickness;
+            low.left = low.right = -kWallThickness;
+            squared.insert((static_cast<uint64_t>(static_cast<uint32_t>(junction)) << 32) | tall.line);
+            squared.insert((static_cast<uint64_t>(static_cast<uint32_t>(junction)) << 32) | low.line);
+        }
+    }
+    auto is_squared = [&](int32_t junction, size_t line) {
+        return squared.contains((static_cast<uint64_t>(static_cast<uint32_t>(junction)) << 32) | line);
+    };
     auto member = [&](int32_t junction, size_t line) -> Member {
         for (const Member& m : junctions[junction]) {
             if (m.line == line) return {m.line, m.left == kInf ? 0 : m.left, m.right == kInf ? 0 : m.right};
@@ -608,6 +651,12 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         w[3] = upper(w[2], true, 1.0f);
         w[4] = upper(w[1], false, 0.5f);
         w[5] = upper(w[0], true, 0.0f);
+        // The height the wall would stand at a point, before any lowering.
+        auto upper_full = [&](const V3& bottom) {
+            float h = top_level ? bottom.z + kWallHeight : interp(level + 1, bottom.x, bottom.y);
+            if (half) h = std::min(h, bottom.z + 1.0f);
+            return h;
+        };
 
         const float v_start = (w[5].z - w[0].z) / kWallHeight;
         const float v_mid = (w[4].z - w[1].z) / kWallHeight;
@@ -640,6 +689,17 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         V3 r[6];
         for (int k = 0; k < 6; ++k) r[k] = w[k];
         V3 top_centers[2];
+        // Where a sloping (cutaway) top falls: from the shorter face's mitred
+        // end at the start to the shorter face's end at the finish.
+        const bool sloped = thick && lowered && std::abs(wanted_at(0) - wanted_at(1)) > 1e-4f;
+        float slope_a0 = 0, slope_run = len;
+        if (sloped) {
+            const Member fm = member(line.from, i), tm = member(line.to, i);
+            slope_a0 = std::max({0.0f, -fm.left, -fm.right});
+            const float a1 = std::max({0.0f, -tm.left, -tm.right});
+            slope_run = std::max(len - slope_a0 - a1, 1e-3f);
+        }
+        auto slope_t = [&](float along) { return std::clamp((along - slope_a0) / slope_run, 0.0f, 1.0f); };
         if (thick) {
             const Member fm = member(line.from, i);
             const Member tm = member(line.to, i);
@@ -653,8 +713,27 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
                 r[k] = w[k] + r_off[k];
                 w[k] = w[k] + l_off[k];
             }
-            top_centers[0] = center_start;
-            top_centers[1] = center_end;
+            // A square end needs no corner piece from the junction point.
+            top_centers[0] = is_squared(line.from, i) ? (w[5] + r[5]) * 0.5f : center_start;
+            top_centers[1] = is_squared(line.to, i) ? (w[3] + r[3]) * 0.5f : center_end;
+            // A sloped (cutaway) top is one plane through the wall: both faces
+            // fall alike, by where they are along the wall. Their mitred corners
+            // reach different lengths, so taking each face's ends as the wall's
+            // ends would tilt the slope of the longer (outside) face. The slope
+            // starts where the shorter face's end is, so the top stays level
+            // across the corner.
+            if (sloped) {
+                auto level_at = [&](V3& top, const V3& foot, float along, float full) {
+                    top.z = std::max(std::min(full, foot.z + wanted_at(slope_t(along))), foot.z);
+                };
+                const float full5 = upper_full(w[0]), full4 = upper_full(w[1]), full3 = upper_full(w[2]);
+                level_at(w[5], w[0], -fm.left, full5);
+                level_at(r[5], r[0], -fm.right, full5);
+                level_at(w[4], w[1], len / 2, full4);
+                level_at(r[4], r[1], len / 2, full4);
+                level_at(w[3], w[2], len + tm.left, full3);
+                level_at(r[3], r[2], len + tm.right, full3);
+            }
         }
 
         // Door and window holes in this wall: (along the wall from its start, bottom, top).
@@ -663,11 +742,19 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
         };
         std::vector<Hole> holes;
         std::vector<std::pair<float, bool>> hole_sides; // where an opening really ends, and which way its side faces
-        const float fa = w[0].z, fb = w[2].z, ta = w[5].z, tb = w[3].z;
+        const float fa = w[0].z, fb = w[2].z;
+        const float full_a = upper_full(w[0]), full_b = upper_full(w[2]);
+        const float ta = sloped ? std::max(std::min(full_a, fa + wanted_at(0)), fa) : w[5].z;
+        const float tb = sloped ? std::max(std::min(full_b, fb + wanted_at(1)), fb) : w[3].z;
         // A lowered wall's top may slope (cutaway): holes are cut under it all the same.
         const bool flat = std::abs(fa - fb) < 0.05f && (lowered || std::abs(ta - tb) < 0.05f);
         const float top_max = std::max(ta, tb);
-        auto top_at = [&](float along) { return ta + (tb - ta) * std::clamp(along / len, 0.0f, 1.0f); };
+        auto top_at = [&](float along) {
+            if (!sloped) return ta + (tb - ta) * std::clamp(along / len, 0.0f, 1.0f);
+            const float u = std::clamp(along / len, 0.0f, 1.0f);
+            const float foot = fa + (fb - fa) * u, full = full_a + (full_b - full_a) * u;
+            return std::max(std::min(full, foot + wanted_at(slope_t(along))), foot);
+        };
         auto v_of = [&](float z) { return bottom ? 1 - (z - fa) / kWallHeight : (ta - z) / kWallHeight; };
         if (thick && !roof_wall && flat && !openings.empty()) {
             for (size_t k = 0; k < openings.size(); ++k) {
@@ -828,6 +915,13 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
             }
         }
 
+        // A sloped top was moved face by face after the UVs were set: each
+        // face's wallpaper follows its own height, so its lines stay level.
+        auto fit_top = [&](float (&face_uv)[6][2], const V3 (&face)[6]) {
+            if (!sloped || !bottom) return;
+            for (int k = 3; k < 6; ++k) face_uv[k][1] = 1 - (face[k].z - face[5 - k].z) / kWallHeight;
+        };
+        fit_top(uv, w);
         if (left && holes.empty()) add(mesh(*left), w, uv, 6, left_n, {0, 5, 4, 4, 1, 0, 1, 4, 3, 3, 2, 1});
         if (right && holes.empty()) {
             float ruv[6][2];
@@ -836,6 +930,7 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
             ruv[2][0] = 0;
             ruv[3][0] = 0;
             ruv[5][0] = 1;
+            fit_top(ruv, r);
             add(mesh(*right), r, ruv, 6, right_n, {0, 1, 4, 4, 5, 0, 1, 2, 3, 3, 4, 1});
         }
 
@@ -857,20 +952,48 @@ std::vector<LotMesh> build_walls(const LotArchitecture& arch, const std::functio
             }
             return true;
         };
+        // An end that shows is covered, either side of the wall's line, as
+        // that side's face is. A taller wall squared off across a corner
+        // shows its end where the lower wall's outside face runs on, so all
+        // of it takes the covering of its own side away from the lower wall.
+        auto outer_side = [&](int32_t junction) -> const std::string* {
+            if (!is_squared(junction, i)) return nullptr;
+            const WallGraph::Position* j = position(junction);
+            for (const Member& m : junctions[junction]) {
+                if (m.line == i || !j) continue;
+                const WallGraph::Line& other = graph.lines[m.line];
+                const WallGraph::Position* far = position(other.from == junction ? other.to : other.from);
+                if (!far) continue;
+                const float ox = far->x - j->x, oy = far->y - j->y;
+                return ox * left_n.x + oy * left_n.y < 0 ? left : right;
+            }
+            return nullptr;
+        };
+        auto cap = [&](const V3 (&q)[4], const V3& normal, const std::string* first, const std::string* second, const std::string* whole) {
+            // q: the bottom and top of the end, from one face (first's) to the other.
+            const float bottom_v = (q[3].z - q[0].z) / kWallHeight;
+            const float cap_u = 1 - kWallThickness * 2, mid_u = 1 - kWallThickness;
+            if (whole) {
+                const float uv[4][2] = {{cap_u, bottom_v}, {1, bottom_v}, {1, 0}, {cap_u, 0}};
+                const V3 end[4] = {q[0], q[1], q[2], q[3]};
+                add(mesh(*whole), end, uv, 4, normal, {0, 3, 2, 2, 1, 0});
+                return;
+            }
+            const V3 c0 = (q[0] + q[1]) * 0.5f, c1 = (q[2] + q[3]) * 0.5f;
+            if (first) {
+                const V3 end[4] = {q[0], c0, c1, q[3]};
+                const float uv[4][2] = {{cap_u, bottom_v}, {mid_u, bottom_v}, {mid_u, 0}, {cap_u, 0}};
+                add(mesh(*first), end, uv, 4, normal, {0, 3, 2, 2, 1, 0});
+            }
+            if (second) {
+                const V3 end[4] = {c0, q[1], q[2], c1};
+                const float uv[4][2] = {{mid_u, bottom_v}, {1, bottom_v}, {1, 0}, {mid_u, 0}};
+                add(mesh(*second), end, uv, 4, normal, {0, 3, 2, 2, 1, 0});
+            }
+        };
         if (thick) {
-            const float cap_u = 1 - kWallThickness * 2;
-            if (right && open_end(line.to)) {
-                const float bottom_v = (w[3].z - w[2].z) / kWallHeight;
-                const V3 end[4] = {w[2], r[2], r[3], w[3]};
-                const float end_uv[4][2] = {{cap_u, bottom_v}, {1, bottom_v}, {1, 0}, {cap_u, 0}};
-                add(mesh(*right), end, end_uv, 4, dir, {0, 3, 2, 2, 1, 0});
-            }
-            if (left && open_end(line.from)) {
-                const float bottom_v = (w[5].z - w[0].z) / kWallHeight;
-                const V3 end[4] = {r[0], w[0], w[5], r[5]};
-                const float end_uv[4][2] = {{cap_u, bottom_v}, {1, bottom_v}, {1, 0}, {cap_u, 0}};
-                add(mesh(*left), end, end_uv, 4, dir * -1, {0, 3, 2, 2, 1, 0});
-            }
+            if (open_end(line.to)) cap({w[2], r[2], r[3], w[3]}, dir, left, right, outer_side(line.to));
+            if (open_end(line.from)) cap({r[0], w[0], w[5], r[5]}, dir * -1, right, left, outer_side(line.from));
         }
     }
     return out;
@@ -917,6 +1040,15 @@ int32_t wall_line_type(const LotArchitecture& arch, size_t line)
 
 bool is_lowerable_wall(const LotArchitecture& arch, size_t line) { return wall_line_type(arch, line) == WallLayer::Normal; }
 
+bool is_half_wall(const LotArchitecture& arch, size_t line)
+{
+    if (line >= arch.wall_graph.lines.size()) return false;
+    auto it = arch.wall_layer.walls.find(arch.wall_graph.lines[line].layer);
+    if (it == arch.wall_layer.walls.end()) return false;
+    const WallLayer::Entry& e = it->second;
+    return is_fence(e.type) && (e.pattern1 != 0xFFFF || e.pattern2 != 0xFFFF);
+}
+
 int top_built_level(const LotArchitecture& arch)
 {
     int top = std::max(0, -arch.base_floor);
@@ -938,10 +1070,11 @@ int top_built_level(const LotArchitecture& arch)
     return top;
 }
 
-std::vector<uint8_t> indoor_sides(const LotArchitecture& arch)
+WallLineRooms wall_line_rooms(const LotArchitecture& arch)
 {
     const WallGraph& graph = arch.wall_graph;
-    std::vector<uint8_t> out(graph.lines.size(), 0);
+    WallLineRooms out;
+    out.sides.assign(graph.lines.size(), {0, 0});
     struct Sides {
         bool ok = false;
         float lx = 0, ly = 0, rx = 0, ry = 0; // points just off the wall's middle, left and right
@@ -983,19 +1116,27 @@ std::vector<uint8_t> indoor_sides(const LotArchitecture& arch)
     const bool rooms_known = (std::max(left_first, right_first) >= 3 && std::max(left_first, right_first) > 2 * std::min(left_first, right_first)) ||
         (any_rooms && left_first + right_first == 0);
     const bool room1_left = left_first >= right_first;
+    out.known = rooms_known;
     for (size_t i = 0; i < graph.lines.size(); ++i) {
         const Sides& s = sides[i];
         if (!s.ok) continue;
         const WallGraph::Line& line = graph.lines[i];
-        bool left, right;
         if (rooms_known) {
-            left = (room1_left ? line.room1 : line.room2) != 0;
-            right = (room1_left ? line.room2 : line.room1) != 0;
+            out.sides[i] = {room1_left ? line.room1 : line.room2, room1_left ? line.room2 : line.room1};
         } else {
-            left = floored(arch, s.level, s.lx, s.ly);
-            right = floored(arch, s.level, s.rx, s.ry);
+            // Unknown rooms: a floored side stands for "a room" (-1).
+            out.sides[i] = {floored(arch, s.level, s.lx, s.ly) ? -1 : 0, floored(arch, s.level, s.rx, s.ry) ? -1 : 0};
         }
-        out[i] = static_cast<uint8_t>((left ? 1 : 0) | (right ? 2 : 0));
+    }
+    return out;
+}
+
+std::vector<uint8_t> indoor_sides(const LotArchitecture& arch)
+{
+    const WallLineRooms rooms = wall_line_rooms(arch);
+    std::vector<uint8_t> out(rooms.sides.size(), 0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<uint8_t>((rooms.sides[i].first != 0 ? 1 : 0) | (rooms.sides[i].second != 0 ? 2 : 0));
     }
     return out;
 }
@@ -1010,6 +1151,7 @@ std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, flo
     const WallGraph& graph = arch.wall_graph;
     std::vector<bool> out(graph.lines.size(), false);
     if (const float l = std::sqrt(toward_x * toward_x + toward_y * toward_y); l > 0) toward_x /= l, toward_y /= l;
+    const WallLineRooms rooms = wall_line_rooms(arch);
     const std::vector<uint8_t> indoors = indoor_sides(arch);
 
     struct Segment {
@@ -1043,6 +1185,47 @@ std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, flo
         return false;
     };
 
+    // With the lot's rooms known, as in the game: each enclosed room drops
+    // the walls between the camera and its middle (those whose outside, away
+    // from the room, turns toward the camera) and keeps its back walls up.
+    // Walls that bound no room stay up.
+    if (rooms.known) {
+        struct Middle {
+            double x = 0, y = 0, weight = 0;
+        };
+        std::unordered_map<int32_t, Middle> middles;
+        for (size_t i = 0; i < graph.lines.size(); ++i) {
+            const Segment& s = segments[i];
+            if (s.level < 0) continue;
+            const float len = std::hypot(s.bx - s.ax, s.by - s.ay);
+            for (int32_t room : {rooms.sides[i].first, rooms.sides[i].second}) {
+                if (room == 0) continue;
+                Middle& m = middles[room];
+                m.x += (s.ax + s.bx) / 2 * len, m.y += (s.ay + s.by) / 2 * len, m.weight += len;
+            }
+        }
+        for (size_t i = 0; i < graph.lines.size(); ++i) {
+            const Segment& s = segments[i];
+            if (s.level < 0) continue;
+            const float mx = (s.ax + s.bx) / 2, my = (s.ay + s.by) / 2;
+            for (int32_t room : {rooms.sides[i].first, rooms.sides[i].second}) {
+                if (room == 0) continue;
+                const Middle& m = middles[room];
+                if (m.weight <= 0) continue;
+                // From the room's middle out to the wall: toward the camera?
+                float ox = mx - static_cast<float>(m.x / m.weight), oy = my - static_cast<float>(m.y / m.weight);
+                // Measured square to the wall, so a long wall's far end counts as its middle does.
+                float nx = s.by - s.ay, ny = -(s.bx - s.ax);
+                const float nl = std::hypot(nx, ny);
+                nx /= nl, ny /= nl;
+                if (nx * ox + ny * oy < 0) nx = -nx, ny = -ny;
+                if (nx * toward_x + ny * toward_y > kCutawayRoomFacing) out[i] = true;
+            }
+        }
+        return out;
+    }
+
+    // Rooms not known (a lot without room numbers): by floors and facing.
     for (size_t i = 0; i < graph.lines.size(); ++i) {
         const Segment& s = segments[i];
         if (s.level < 0) continue;
@@ -1050,7 +1233,7 @@ std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, flo
         const float len = std::sqrt(dx * dx + dy * dy);
         dx /= len, dy /= len;
         // Every inside wall (rooms on both sides, walled in on both sides) is
-        // lowered, whichever way it runs, as in the game.
+        // lowered, whichever way it runs.
         if (indoors[i] == 3 && wall_along(i, dy, -dx) && wall_along(i, -dy, dx)) {
             out[i] = true;
             continue;
@@ -1072,7 +1255,7 @@ std::vector<WallHeights> walls_down_heights(const LotArchitecture& arch)
 {
     std::vector<WallHeights> out(arch.wall_graph.lines.size());
     for (size_t i = 0; i < out.size(); ++i) {
-        if (is_lowerable_wall(arch, i)) out[i] = {kWallStubHeight, kWallStubHeight};
+        if (is_lowerable_wall(arch, i) || is_half_wall(arch, i)) out[i] = {kWallStubHeight, kWallStubHeight};
     }
     return out;
 }

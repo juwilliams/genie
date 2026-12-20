@@ -38,6 +38,10 @@ struct ObjectState {
 // save format isn't one this reads; `error` says why.
 std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& lot, std::string& error);
 
+// The GUID of each object the lot's object manager lists, by object id
+// (objects saved without a state of their own, such as chimney pieces, too).
+std::unordered_map<uint16_t, uint32_t> object_guids(const DbpfPackage& lot);
+
 // Sims' person data (age, gender, skills, personality, job, ...) from the
 // neighbourhood's Sim descriptions, by the Sim's GUID.
 std::unordered_map<uint32_t, std::vector<int16_t>> load_person_data(const DbpfPackage& neighborhood);
@@ -51,6 +55,10 @@ struct Relationship {
     // The game's state bits: 0x1 crush, 0x2 love, 0x4 engaged, 0x8 married,
     // 0x10 friends, 0x20 best friends, 0x80 enemies, 0x8000 known.
     uint32_t flags = 0;
+    // How they're related, if at all: 0 not family, 1 parent, 2 child,
+    // 3 sibling, 4 grandparent, 5 grandchild, 6 aunt or uncle, 7 niece or
+    // nephew, 8 cousin, 9 spouse.
+    int family = 0;
 };
 // Every Sim's relationships with others, by neighbor ids: from -> [(to, relationship)].
 std::unordered_map<uint16_t, std::vector<std::pair<uint16_t, Relationship>>> load_relationships(const DbpfPackage& neighborhood);
@@ -67,6 +75,9 @@ bool update_person_data_from_lot(const DbpfPackage& lot, uint16_t id, std::vecto
 // The money of the family living on the lot with this instance number, from
 // the neighbourhood's family records; nothing when no family lives there.
 std::optional<int64_t> family_funds(const DbpfPackage& neighborhood, uint32_t lot_instance);
+// The GUIDs of the Sims of the household living on a lot (its family
+// record's members); empty when no family lives there.
+std::vector<uint32_t> family_members(const DbpfPackage& neighborhood, uint32_t lot_instance);
 
 // The game's object definitions, found by GUID.
 struct ObjectDefinition {
@@ -75,6 +86,10 @@ struct ObjectDefinition {
     uint32_t instance = 0; // its own id in that group
     std::array<uint16_t, 108> fields{};
 };
+
+// The models an object draws (its "Model - Names" text list), lowercase;
+// empty when it has none.
+std::vector<std::string> object_model_names(const ResourceIndex& resources, const ObjectDefinition& def);
 
 // Where an object holds what sits in its container slot `slot` (the slot
 // number an object in it saves): the name of the bone in the object's model

@@ -88,6 +88,11 @@ bool NeighborhoodView::open(const Neighborhood& hood, std::string& error)
     load_decorations(*pkg);
     load_lots(*pkg, hood);
     add_roads(m_road_tiles, terrain->terrain_type);
+    // Where new lots can go, and those placed earlier this session.
+    m_hood_folder = hood.folder();
+    index_lot_sites(*terrain, m_road_tiles);
+    restore_created_lots();
+    restore_decoration_edits();
     m_road_tiles.clear();
     m_name = hood.info.prefix;
 
@@ -158,10 +163,20 @@ int NeighborhoodView::model_id(const std::string& cres_name)
     if (auto it = m_model_ids.find(cres_name); it != m_model_ids.end()) return it->second;
     std::string error;
     int id = -1;
-    if (auto model = m_models.load(cres_name, error)) {
-        id = m_model_renderer.add(*model);
+    // "#marker": an effect decoration's marker meshes, which its placed copies
+    // leave out (they show the effect instead).
+    const bool marker = cres_name.ends_with("#marker");
+    if (auto model = m_models.load(marker ? cres_name.substr(0, cres_name.size() - 7) : cres_name, error)) {
+        if (!marker && !model->effects.empty()) {
+            Model shown = *model;
+            shown.meshes.clear();
+            id = m_model_renderer.add(shown);
+        } else {
+            id = m_model_renderer.add(*model);
+        }
         note_glows(id, *model);
         note_bounds(id, *model);
+        note_mirror(id, *model);
     } else {
         log::debug("Model unavailable: {}", error);
     }
@@ -243,6 +258,7 @@ int NeighborhoodView::model_variant(const std::string& cres_name, const std::vec
         id = m_model_renderer.add(trimmed);
         note_glows(id, trimmed);
         note_bounds(id, trimmed);
+        note_mirror(id, trimmed);
     }
     m_model_ids[key] = id;
     return id;
@@ -269,6 +285,67 @@ void NeighborhoodView::note_glows(int id, const Model& model)
         if (!near) points.push_back(c);
     }
     if (id >= 0 && !points.empty()) m_glow_points[id] = std::move(points);
+}
+
+void NeighborhoodView::start_live_mode(const LotRecord& lot)
+{
+    // Each object's "Start Live Mode" (its function table's entry 33), as
+    // the game runs it when a lot is played: a dining chair at a table
+    // pushes itself in (its model's rest pose is pulled out, and its get-in
+    // and get-out animations start and end pushed in). Its animations are
+    // shown at their end.
+    constexpr size_t kStartLiveMode = 33;
+    const auto& pickables = m_lot_pickables[lot.id];
+    std::vector<int16_t> ids;
+    for (const auto& [id, o] : m_vm_objects) {
+        if (!o.person && o.private_group) ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    // An object whose definition is newer than the one it was saved with
+    // (its definition's "object version" above its saved object data 58) is
+    // set up again by its Init (entry 0): a lot from an older game keeps the
+    // old object categories, so a dining table saved as 19 is 35 once set up
+    // again, and the chairs beside it know it as a table.
+    // (Objects the lot saved no state for are made older than any: they're
+    // set up for the first time so.)
+    constexpr size_t kInit = 0, kObjectVersion = 58, kDefinitionVersion = 49;
+    size_t upgraded = 0;
+    for (const int16_t id : ids) {
+        const VmObject& o = m_vm_objects[id];
+        if (o.data.size() <= kObjectVersion || o.definition[kDefinitionVersion] <= o.data[kObjectVersion]) continue;
+        m_vm.run_entry(id, kInit, [](const SimAntics::PlanStep&) {});
+        VmObject& after = m_vm_objects[id]; // the script may have made objects
+        after.data[kObjectVersion] = static_cast<int16_t>(after.definition[kDefinitionVersion]);
+        ++upgraded;
+    }
+    if (upgraded) log::info("{} objects newer than their save were set up again", upgraded);
+    // A chair's pose isn't saved, so it's drawn as its model rests: pulled
+    // out. Its scripts' record (semi-attribute 11: 0 out, 2 in) is made to
+    // match, so one saved pushed in at a table pushes itself in again, with
+    // its animation, rather than staying out while its scripts think it in.
+    static const uint32_t kChairs = group_hash("ChairGlobals");
+    constexpr size_t kChairState = 11;
+    for (const int16_t id : ids) {
+        VmObject& o = m_vm_objects[id];
+        if (o.semi_group == kChairs && o.semi_attributes.size() > kChairState) o.semi_attributes[kChairState] = 0;
+    }
+    size_t posed = 0;
+    for (const int16_t id : ids) {
+        m_vm.run_entry(id, kStartLiveMode, [&](const SimAntics::PlanStep& st) {
+            if (st.object_animation.empty()) return;
+            const Pickable* p = nullptr;
+            for (const Pickable& q : pickables) {
+                if (q.object_id == static_cast<uint16_t>(st.object ? st.object : id)) p = &q;
+            }
+            if (!p || !play_object_animation(p->offset, p->resource, st.object_animation, false, st.mirrored)) return;
+            const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(lot.id)) << 32 | p->offset;
+            if (auto a = m_animated_objects.find(key); a != m_animated_objects.end() && a->second.animation) {
+                a->second.time = a->second.animation->seconds(); // at its end
+                ++posed;
+            }
+        });
+    }
+    if (posed) log::info("Start Live Mode: {} objects took their pose (chairs pushed in)", posed);
 }
 
 void NeighborhoodView::load_vm_objects(const LotRecord& lot)
@@ -300,6 +377,9 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         m_relationships = load_relationships(*hood_package);
     }
     m_hood_characters = characters_by_guid(hood / "Characters");
+    // Who is whose parent, child, brother or sister and spouse, for the family tree.
+    m_family_graph = hood_package ? build_family_graph(load_family_ties(*hood_package), m_neighbor_ids, people->second, m_hood_characters)
+                                  : FamilyGraph{};
     // The family's money, for the control panel.
     m_lot_funds = hood_package ? family_funds(*hood_package, static_cast<uint32_t>(lot.id)) : std::nullopt;
     std::unordered_map<int16_t, std::array<float, 16>> motives;
@@ -337,7 +417,117 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         m_vm.object_ids.push_back(o.id);
         m_vm_objects.emplace(o.id, std::move(o));
     }
+    // Some of the shipped lots list a household's Sim in their object
+    // manager, with its running state (PERS), but saved no object state for
+    // it (Mortimer Goth, Darren Dreamer, Vidcund Curious, Ripp and Buck
+    // Grunt, and four Capps and Monties). The game still has them on the lot,
+    // so they're made from their Sim descriptions like the others.
+    size_t stateless = 0;
+    for (const auto& [id, guid] : object_guids(*lot.package)) {
+        if (states.contains(id) || m_vm_objects.contains(static_cast<int16_t>(id))) continue;
+        const auto p = people->second.find(guid);
+        if (p == people->second.end()) continue;
+        VmObject o;
+        o.id = static_cast<int16_t>(id);
+        o.guid = guid;
+        o.person = true;
+        o.person_data = p->second;
+        std::array<float, 16> m{};
+        if (update_person_data_from_lot(*lot.package, id, o.person_data, &m)) {
+            motives[o.id] = m;
+            o.motives = m;
+            o.motives_known = true;
+        }
+        if (const ObjectDefinition* def = m_definitions.find(guid)) {
+            o.definition = def->fields;
+            o.private_group = def->group;
+            o.semi_group = m_behaviors.semi_global_group(def->group);
+            o.definition_instance = def->instance;
+            ++defined;
+        }
+        if (o.definition[9] == 0) o.definition[9] = 2;
+        // The same number of object data fields as the lot's other objects.
+        for (const auto& [other, s] : states) {
+            o.data.assign(s.data.size(), 0);
+            break;
+        }
+        m_vm.object_ids.push_back(o.id);
+        m_vm_objects.emplace(o.id, std::move(o));
+        ++sims;
+        ++stateless;
+    }
+    if (stateless) log::info("Lot {}: {} Sims without a saved object state made from their descriptions", lot.id, stateless);
+    // Objects on show that the lot saved no state for (the double bed in
+    // the Goths' house, all its parts): the game has them, so they're made
+    // here with their parts, and set up by their own Init before the lot is
+    // played (start_live_mode). Without one, no interaction with them ran.
+    {
+        const auto guids = object_guids(*lot.package);
+        std::vector<std::pair<uint16_t, uint32_t>> unsaved;
+        for (const Pickable& p : m_lot_pickables[lot.id]) {
+            const auto g = guids.find(p.object_id);
+            if (g == guids.end() || states.contains(p.object_id) || m_vm_objects.contains(static_cast<int16_t>(p.object_id))) continue;
+            const ObjectDefinition* def = m_definitions.find(g->second);
+            if (!def) continue;
+            // A part of an object whose other parts were saved (a single
+            // bed's foot) is left to the parts made up for scripts below.
+            bool part_saved = false;
+            for (const auto& [id, o] : m_vm_objects) {
+                part_saved = part_saved || (def->fields[10] != 0 && !o.person && o.private_group == def->group &&
+                                               o.definition[10] == def->fields[10] && std::abs(id - p.object_id) <= 16);
+            }
+            if (part_saved) continue;
+            unsaved.push_back(*g);
+            // Its other parts: the same group and part set, close by in id.
+            if (def->fields[10] == 0) continue;
+            for (const auto& [id, guid] : guids) {
+                const ObjectDefinition* part = id == p.object_id || states.contains(id) ? nullptr : m_definitions.find(guid);
+                if (part && part->group == def->group && part->fields[10] == def->fields[10] && std::abs(id - p.object_id) <= 16) unsaved.push_back({id, guid});
+            }
+        }
+        constexpr size_t kObjectVersion = 58, kObjectId = 11, kSlotCount = 0x43;
+        size_t made_up = 0;
+        for (const auto& [id, guid] : unsaved) {
+            if (m_vm_objects.contains(static_cast<int16_t>(id))) continue;
+            const ObjectDefinition* def = m_definitions.find(guid);
+            VmObject o;
+            o.id = static_cast<int16_t>(id);
+            o.guid = guid;
+            o.definition = def->fields;
+            o.private_group = def->group;
+            o.semi_group = m_behaviors.semi_global_group(def->group);
+            o.definition_instance = def->instance;
+            o.data.assign(states.empty() ? 0x72 : states.begin()->second.data.size(), 0);
+            o.data[kObjectId] = o.id;
+            o.data[kSlotCount] = static_cast<int16_t>(m_behaviors.slots(def->group, def->fields[20], 0).size());
+            o.data[kObjectVersion] = -1; // older than any definition: set up by its Init
+            // A part's section (attributes 1 and 2), where its definition puts
+            // it, as for the parts made up below: scripts go round the parts
+            // looking for one by it.
+            constexpr size_t kAttributeCount = 58, kSection = 11;
+            o.attributes.assign(std::max<size_t>(3, def->fields[kAttributeCount]), 0);
+            if (def->fields[10] != 0 && def->fields[kSection] != 0xFFFF) {
+                o.attributes[1] = static_cast<int16_t>(def->fields[kSection] & 0xFF);
+                o.attributes[2] = static_cast<int16_t>(def->fields[kSection] >> 8);
+            }
+            m_vm.object_ids.push_back(o.id);
+            m_vm_objects.emplace(o.id, std::move(o));
+            ++made_up;
+        }
+        if (made_up) log::info("Lot {}: {} objects on show without a saved state made for scripts", lot.id, made_up);
+    }
     std::sort(m_vm.object_ids.begin(), m_vm.object_ids.end());
+    // What's in whose slots, from each thing's saved container (2) and slot (3).
+    for (auto& [id, o] : m_vm_objects) {
+        if (o.data.size() < 4 || o.data[2] <= 0 || o.data[3] < 0 || o.data[3] > 64) continue;
+        auto c = m_vm_objects.find(o.data[2]);
+        if (c == m_vm_objects.end()) continue;
+        auto& in = c->second.slot_contents;
+        if (in.size() <= static_cast<size_t>(o.data[3])) in.resize(static_cast<size_t>(o.data[3]) + 1, 0);
+        in[static_cast<size_t>(o.data[3])] = id;
+        o.container = o.data[2];
+        o.container_slot = o.data[3];
+    }
     // A multi-tile object saved with only one of its parts (single beds keep
     // just their head): its other parts are made up for the scripts, which
     // go round the parts looking for one by its section. Each part's section
@@ -388,12 +578,18 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     m_script_objects.clear();
     m_vm.relationships.clear();
     set_up_script_hooks();
-    // Visitors (any person type but the household's own) can't be picked.
+    // Only the household's own Sims can be picked: the members of the family
+    // living on the lot (its family record), whatever else was saved about
+    // them. A lot without one goes by person type (0 the household's own).
     for (Walker& w : m_walkers) {
         auto o = m_vm_objects.find(static_cast<int16_t>(w.object_id));
-        // No saved state, or a person type other than the household's: a visitor.
-        w.household = o != m_vm_objects.end() &&
-            (!o->second.person || o->second.person_data.size() <= 32 || o->second.person_data[32] == 0);
+        if (!lot.household.empty()) {
+            w.household = o != m_vm_objects.end() &&
+                std::find(lot.household.begin(), lot.household.end(), o->second.guid) != lot.household.end();
+        } else {
+            w.household = o != m_vm_objects.end() &&
+                (!o->second.person || o->second.person_data.size() <= 32 || o->second.person_data[32] == 0);
+        }
         if (auto m = motives.find(static_cast<int16_t>(w.object_id)); m != motives.end()) {
             w.motives = m->second;
             w.motives_known = true;
@@ -409,17 +605,26 @@ NeighborhoodView::HudInfo NeighborhoodView::hud_info() const
     h.speed = m_clock.speed();
     h.funds = m_lot_funds;
     h.roofs = m_roofs_shown;
+    h.wall_mode = static_cast<int>(m_lot_intro ? m_intro_wall_mode : m_wall_mode);
     for (size_t i = 0; i < m_walkers.size(); ++i) {
         const Walker& w = m_walkers[i];
-        if (!w.household || w.character.empty()) continue;
-        h.family.push_back({w.character, w.motives_known ? w.motives[3] : 0.0f, static_cast<int>(i) == m_selected_sim, static_cast<int>(i)});
+        if (!w.household) continue;
+        const MovingSim* moved = w.character.empty() ? resident_sim(w) : nullptr;
+        if (w.character.empty() && !(moved && moved->portrait)) continue;
+        h.family.push_back({moved ? resident_key(w) : w.character, w.motives_known ? w.motives[3] : 0.0f,
+            static_cast<int>(i) == m_selected_sim, static_cast<int>(i), moved ? moved->portrait : nullptr});
     }
     if (m_selected_sim >= 0 && static_cast<size_t>(m_selected_sim) < m_walkers.size()) {
         const Walker& w = m_walkers[static_cast<size_t>(m_selected_sim)];
         h.sim = true;
         h.character = w.character;
+        if (const MovingSim* moved = w.character.empty() ? resident_sim(w) : nullptr; moved && moved->portrait) {
+            h.character = resident_key(w);
+            h.portrait = moved->portrait;
+        }
         h.motives = w.motives;
         h.motives_known = w.motives_known;
+        h.queue = action_queue(w);
         if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end()) h.age = sim->second.rig.age;
         const auto o = m_vm_objects.find(static_cast<int16_t>(w.object_id));
         if (o != m_vm_objects.end() && o->second.person_data.size() > 46) h.aspiration = o->second.person_data[46];
@@ -455,12 +660,13 @@ NeighborhoodView::HudInfo NeighborhoodView::hud_info() const
                     if (g == guids.end() || g->second == o->second.guid) continue;
                     const auto file = m_hood_characters.find(g->second);
                     if (file == m_hood_characters.end()) continue;
-                    h.relations.push_back({file->second, r.daily, r.lifetime, r.flags, household.contains(g->second)});
+                    h.relations.push_back({file->second, r.daily, r.lifetime, r.flags, household.contains(g->second), r.family});
                 }
                 std::stable_sort(h.relations.begin(), h.relations.end(), [](const HudInfo::Relation& a, const HudInfo::Relation& b) {
                     return a.lifetime + a.daily > b.lifetime + b.daily;
                 });
             }
+            fill_hud_wants(h, o->second);
         }
     }
     return h;
@@ -508,6 +714,10 @@ std::optional<NeighborhoodView::HudInfo::Job> NeighborhoodView::job(uint32_t car
 
 void NeighborhoodView::hud_command(HudCommand command, int sim)
 {
+    if (command == HudCommand::CancelAction) {
+        if (sim >= 0) cancel_action(static_cast<size_t>(sim));
+        return;
+    }
     if (command == HudCommand::SelectSim) {
         if (sim >= 0 && static_cast<size_t>(sim) < m_walkers.size() && m_walkers[static_cast<size_t>(sim)].household) {
             // As in the game, clicking the picked Sim's portrait again brings the camera to them.
@@ -518,6 +728,10 @@ void NeighborhoodView::hud_command(HudCommand command, int sim)
     }
     switch (command) {
     case HudCommand::Pause: m_clock.set_speed(m_clock.speed() == 0 ? 1 : 0); break;
+    // The Terrain panel's brush sizes, for terrain paints.
+    case HudCommand::BrushSmall: m_brush_radius = lot_edit::kPaintRadius / 2; break;
+    case HudCommand::BrushMedium: m_brush_radius = lot_edit::kPaintRadius; break;
+    case HudCommand::BrushLarge: m_brush_radius = lot_edit::kPaintRadius * 2; break;
     case HudCommand::Speed1: m_clock.set_speed(1); break;
     case HudCommand::Speed2: m_clock.set_speed(2); break;
     case HudCommand::Speed3: m_clock.set_speed(3); break;
@@ -532,6 +746,7 @@ void NeighborhoodView::hud_command(HudCommand command, int sim)
     case HudCommand::FloorUp: set_view_level(m_view_level + 1); break;
     case HudCommand::FloorDown: set_view_level(m_view_level - 1); break;
     case HudCommand::SelectSim: break;
+    case HudCommand::CancelAction: break;
     }
 }
 
@@ -592,8 +807,12 @@ std::vector<gfx::PointLight> NeighborhoodView::scene_lamps() const
 {
     std::vector<gfx::PointLight> out;
     if (m_lighting.night <= 0.01f) return out;
-    for (const gfx::ModelInstance& inst : m_instances) {
-        if (!inst.visible) continue;
+    for (size_t i = 0; i < m_instances.size(); ++i) {
+        const gfx::ModelInstance& inst = m_instances[i];
+        // A wall lamp hidden with its cut wall still lights the room.
+        const bool cut = m_lot_contents_start != 0 && i >= m_lot_contents_start && i - m_lot_contents_start < m_cut_hidden.size() &&
+                         m_cut_hidden[i - m_lot_contents_start];
+        if (!inst.visible && !cut) continue;
         auto it = m_glow_points.find(inst.model);
         if (it == m_glow_points.end()) continue;
         for (const gfx::Vec3& p : it->second) out.push_back({inst.world.project(p), 4.5f});
@@ -693,15 +912,65 @@ void NeighborhoodView::animate_sims(double dt)
         AnimatedSim& sim = it->second;
         const Walker* walker = nullptr;
         const Activity* doing = nullptr;
-        for (const Walker& w : m_walkers) {
+        Walker* carrier = nullptr;
+        for (Walker& w : m_walkers) {
             if (w.instance == i && w.walking() && sim.walk) walker = &w;
             if (w.instance == i && w.activity && w.activity->animation) doing = &*w.activity;
+            if (w.instance == i && w.carry) carrier = &w;
         }
-        const Animation& anim = doing ? *doing->animation : walker ? *sim.walk : *sim.animation;
+        const std::shared_ptr<const Animation>& base = doing ? doing->animation : walker ? sim.walk : sim.animation;
+        const Animation* shown = base.get();
+        if (carrier) {
+            const bool holding = std::any_of(m_script_held.begin(), m_script_held.end(),
+                [&](const auto& held) { return held.second == static_cast<int16_t>(carrier->object_id); });
+            if (!holding) {
+                carrier->carry = nullptr;
+            } else {
+                // On a walk or a stance the arm holds it out; a script's own
+                // animation moves the arm itself where it moves it at all.
+                if (sim.carried_base != base || sim.carried_pose != carrier->carry) {
+                    sim.carried_base = base;
+                    sim.carried_pose = carrier->carry;
+                    sim.carried = std::make_shared<const Animation>(base->with(*carrier->carry, !doing));
+                }
+                shown = sim.carried.get();
+            }
+        }
+        const Animation& anim = *shown;
         const double length = std::max(anim.seconds(), 1e-3f);
         const double t = doing ? std::min(doing->time, length) : std::fmod(walker ? walker->walk_time : m_animation_time + sim.phase, length);
         const float tick = static_cast<float>(t / Animation::kSecondsPerTick);
-        const auto pose = pose_skeleton(sim.rig.skeleton, anim, tick);
+        // Hand targets keyed from a node of the animation's IK object.
+        IkObjectFrame ik_object;
+        if (doing && doing->ik_object) {
+            const int16_t object = doing->ik_object;
+            const gfx::Mat4 anchor = m_instances[i].world;
+            const bool mirrored = doing->mirrored;
+            ik_object = [this, object, anchor, mirrored](uint32_t hash) { return object_node(object, hash, anchor, mirrored); };
+        }
+        sim.ik_trace.clear();
+        sim.ik_space = m_instances[i].world;
+        sim.ik_mirrored = doing && doing->mirrored;
+        auto pose = pose_skeleton(sim.rig.skeleton, anim, tick, Animation::Skeletons::Sim, &ik_object, &sim.ik_trace);
+        if (doing && !doing->layer_bones.empty() && doing->layer_mirrored != doing->mirrored) {
+            // An animation played over another's pose, one of them left for
+            // right and the other not: the bones it moves (and those under
+            // them) as it plays, hung from the rest as the other plays.
+            std::vector<SimTransform> under = pose, over = pose;
+            if (doing->mirrored) mirror_pose(sim.rig.skeleton, under);
+            if (doing->layer_mirrored) mirror_pose(sim.rig.skeleton, over);
+            const size_t n = std::min(pose.size(), sim.rig.skeleton.bones.size());
+            std::vector<char> from_over(n, 0);
+            for (size_t b = 0; b < n; ++b) {
+                const auto& bone = sim.rig.skeleton.bones[b];
+                const int parent = bone.parent >= 0 && static_cast<size_t>(bone.parent) < b ? bone.parent : -1;
+                from_over[b] = doing->layer_bones.contains(bone.name) || (parent >= 0 && from_over[static_cast<size_t>(parent)]);
+                const std::vector<SimTransform>& from = from_over[b] ? over : under;
+                pose[b] = parent < 0 ? from[b] : pose[static_cast<size_t>(parent)] * (from[static_cast<size_t>(parent)].inverse() * from[b]);
+            }
+        } else if (doing && doing->mirrored) {
+            mirror_pose(sim.rig.skeleton, pose);
+        }
         const auto by_bone = joint_transforms(sim.rig.skeleton, pose);
         for (const Walker& w : m_walkers) {
             if (w.instance == i) place_held_objects(w, sim.rig.skeleton, pose);
@@ -729,11 +998,13 @@ void NeighborhoodView::load_decorations(const DbpfPackage& package)
     m_animated_objects.clear();
     m_lot_contents.clear();
     m_lot_residents.clear();
+    m_resident_sims.clear();
     m_previews.clear();
     m_lot_walk_inputs.clear();
     m_lot_levels.clear();
     m_thumb_models.clear();
     m_model_renderer.clear();
+    m_hood_decos.clear();
 
     std::optional<NeighborhoodDecorations> deco;
     std::string error = "no decorations resource";
@@ -758,6 +1029,8 @@ void NeighborhoodView::load_decorations(const DbpfPackage& package)
     auto place = [&](const ObjectDecoration& o) {
         const auto it = m_objects.find(o.guid);
         const int id = it == m_objects.end() ? -1 : model_id(it->second);
+        // Each one kept for the Decorations panel's hand and eyedropper.
+        m_hood_decos.push_back({o.guid, o.position.x, o.position.y, o.position.z, o.rotation_deg, id < 0 ? SIZE_MAX : m_instances.size(), false});
         if (id < 0) {
             ++missing;
             return;
@@ -866,6 +1139,7 @@ void NeighborhoodView::load_lots(const DbpfPackage& package, const Neighborhood&
         rec.instance = m_instances.size() - 1;
         rec.world = world;
         rec.package = it->second.get();
+        rec.household = family_members(package, static_cast<uint32_t>(lot->lot_id));
         m_lots.push_back(std::move(rec));
     }
     log::info("Lots: {} in neighborhood, {} placed, {} without a package, {} without an imposter, {} unreadable",
@@ -1091,24 +1365,34 @@ void NeighborhoodView::end_lot_intro()
     set_wall_mode(m_intro_wall_mode);
 }
 
-void NeighborhoodView::load_lot_ground(const LotRecord& lot)
+void NeighborhoodView::load_lot_ground(const LotRecord& lot, const GroundPaint* paint)
 {
     m_lot_terrain.clear();
     std::string error;
     auto arch = lot_architecture(lot, error);
     auto ground = arch ? LotGround::load(*lot.package, error) : std::nullopt;
+    if (ground) fit_new_lot_ground(lot.id, *ground);
     if (!ground) {
         log::debug("Lot {} keeps its imposter ground: {}", lot.id, error);
         return;
     }
+    // Painted in Build mode: those paints instead of the lot's own.
+    if (!paint && arch->painted) paint = &*arch->painted;
+    if (paint) {
+        ground->textures.paints = paint->textures;
+        ground->mask_width = paint->mask_width;
+        ground->mask_height = paint->mask_height;
+        ground->masks = paint->masks;
+    }
     auto image = [this](const std::string& name) {
+        if (auto it = m_ground_images.find(name); it != m_ground_images.end()) return it->second;
         gfx::LotTerrainRenderer::Image img;
         std::string e;
         if (!m_models.load_texture(name + "_txtr", img.rgba, img.width, img.height, e, nullptr)) {
             log::debug("Ground texture {} unavailable: {}", name, e);
             img = {};
         }
-        return img;
+        return m_ground_images[name] = img;
     };
     std::vector<gfx::LotTerrainRenderer::Image> paints;
     for (const std::string& p : ground->textures.paints) paints.push_back(image(p));
@@ -1307,6 +1591,24 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
         }
         all.push_back({std::move(*obj), e.key.instance, std::move(character)});
     }
+    // The game sends visitors home when a family's lot opens: a Sim saved on
+    // the lot who isn't one of the household (Don Lothario on the Goths' lot,
+    // the Capps and Monties at the Summerdreams') isn't there. Only the
+    // household's own Sims stay.
+    size_t visitors_home = 0;
+    if (!lot.household.empty()) {
+        std::map<std::filesystem::path, uint32_t> guid_of;
+        for (const auto& [guid, file] : characters_by_guid(characters)) guid_of.emplace(file, guid);
+        std::erase_if(all, [&](const Item& item) {
+            if (item.character.empty()) return false;
+            const auto g = guid_of.find(item.character);
+            const bool visitor = g != guid_of.end() &&
+                std::find(lot.household.begin(), lot.household.end(), g->second) == lot.household.end();
+            visitors_home += visitor ? 1 : 0;
+            return visitor;
+        });
+    }
+    if (visitors_home) log::info("Lot {}: {} visiting Sims sent home", lot.id, visitors_home);
 
     // Only objects the lot's object manager lists exist; the rest are records
     // of deleted or moved objects. Modular stairs are listed by only some of
@@ -1326,6 +1628,33 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
                 if (!keep[j] || styles[j] != styles[i]) continue;
                 const float* q = all[j].object.position;
                 if (std::hypot(p[0] - q[0], p[1] - q[1]) <= 0.6f && std::abs(p[2] - q[2]) <= 0.5f) keep[i] = changed = true;
+            }
+        }
+    }
+    // A record whose id now belongs to another kind of object is a ghost: the
+    // game gives a deleted object's id to a new object, and the old record can
+    // stay behind under it (a piano or counter where stairs now are, a second
+    // chimney cap over the chimney). An object draws only its own models
+    // (its "Model - Names" list). Modular stair pieces aren't objects of their
+    // own (their ids mean nothing): they're left to the stairs check above.
+    size_t ghost_records = 0;
+    {
+        const auto guids = object_guids(*lot.package);
+        std::unordered_map<uint32_t, std::vector<std::string>> names_of; // models by GUID
+        for (size_t i = 0; i < all.size(); ++i) {
+            const LotObject& o = all[i].object;
+            if (!keep[i] || styles[i] || o.kind == "cPerson" || o.resource.empty()) continue;
+            const auto guid = guids.find(static_cast<uint16_t>(all[i].instance));
+            if (guid == guids.end()) continue;
+            auto names = names_of.find(guid->second);
+            if (names == names_of.end()) {
+                const ObjectDefinition* def = m_definitions.find(guid->second);
+                names = names_of.emplace(guid->second, def ? object_model_names(m_resources, *def) : std::vector<std::string>{}).first;
+            }
+            if (names->second.empty()) continue; // not installed, or no list: can't tell
+            if (std::find(names->second.begin(), names->second.end(), lowercase(o.resource)) == names->second.end()) {
+                keep[i] = false;
+                ++ghost_records;
             }
         }
     }
@@ -1385,6 +1714,19 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
             if (keep[i] && !o.resource.empty() && o.kind != "cPerson" && at_corner(o)) place(i, 0);
         }
         in_slots = static_cast<size_t>(std::count(result.begin(), result.end(), Placed));
+    }
+    // A counter can be saved twice at one spot, both copies live: the copy
+    // without the sink would cover the hole cut in the one holding it.
+    for (const auto& [c, mask] : cutouts) {
+        const LotObject& counter = all[c].object;
+        for (size_t j = 0; j < all.size(); ++j) {
+            const LotObject& o = all[j].object;
+            if (j == c || !keep[j] || lowercase(o.resource) != lowercase(counter.resource)) continue;
+            bool same = true;
+            for (int k = 0; k < 3; ++k) same = same && std::abs(o.position[k] - counter.position[k]) < 0.01f;
+            for (int k = 0; k < 4; ++k) same = same && std::abs(o.rotation[k] - counter.rotation[k]) < 0.01f;
+            if (same) keep[j] = false;
+        }
     }
 
     // Two different doors or windows at one spot: the newer replaced the older.
@@ -1573,7 +1915,15 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
     };
     std::unordered_map<size_t, Hanging> hanging;
     std::unordered_map<size_t, Hanging> opening_place; // doors and windows, by instance
+    // Tables by tile, newest instance on each, for chairs left on a table's tile.
+    std::unordered_map<TileKey, uint32_t, TileKeyHash> newest_table;
+    for (size_t j = 0; j < all.size(); ++j) {
+        if (!keep[j] || !starts_with_ci(all[j].object.resource, "table")) continue;
+        auto [it, added] = newest_table.emplace(tile_of(all[j].object.position), all[j].instance);
+        if (!added) it->second = std::max(it->second, static_cast<uint32_t>(all[j].instance));
+    }
     for (size_t i = 0; i < all.size(); ++i) {
+        keep_responsive();
         if (!keep[i]) continue;
         const LotObject& o = all[i].object;
         if (o.kind == "cPerson" && all[i].character.empty()) {
@@ -1610,11 +1960,8 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
         const TileKey tile = tile_of(o.position);
         // A chair on a table's tile, placed before the table, was left there when the table went in.
         if (starts_with_ci(o.resource, "chair")) {
-            bool under = false;
-            for (size_t j = 0; j < all.size() && !under; ++j) {
-                under = keep[j] && starts_with_ci(all[j].object.resource, "table") && tile_of(all[j].object.position) == tile &&
-                    all[j].instance > all[i].instance;
-            }
+            const auto table = newest_table.find(tile);
+            const bool under = table != newest_table.end() && table->second > static_cast<uint32_t>(all[i].instance);
             if (under) {
                 ++ghosts;
                 continue;
@@ -1643,12 +1990,7 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
         // Wall shadows show only against a wall.
         std::string error;
         float low = 1e9f, high = -1e9f;
-        // Wall lamps stay shown on a cut wall: known by a glow, or by name.
-        const std::string name = lowercase(o.resource);
-        bool lamp = name.find("lamp") != std::string::npos || name.find("light") != std::string::npos ||
-                    name.find("sconce") != std::string::npos;
         if (auto model = m_models.load(o.resource + "_cres", error)) {
-            lamp = lamp || std::any_of(model->meshes.begin(), model->meshes.end(), [](const ModelMesh& m) { return m.material.night_only; });
             for (const ModelMesh& m : model->meshes) {
                 if (lowercase(m.part).find("shadow") != std::string::npos) continue;
                 for (size_t v = 2; v < m.vertices.size(); v += 8) low = std::min(low, m.vertices[v]), high = std::max(high, m.vertices[v]);
@@ -1672,7 +2014,10 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
         if (opening) {
             opening_content[i] = out.size() - 1;
             opening_place[out.size() - 1] = {o.position[0], o.position[1], o.position[2], object_yaw(o), low, high};
-        } else if (!lamp && low > 0.4f && low < high) hanging[out.size() - 1] = {o.position[0], o.position[1], o.position[2], object_yaw(o), low, high};
+        } else if (low > 0.4f && low < high) {
+            // Hung on a wall (paintings, mirrors, wall lamps, shelves): hides when its wall is cut.
+            hanging[out.size() - 1] = {o.position[0], o.position[1], o.position[2], object_yaw(o), low, high};
+        }
         if (!opening) pickables.push_back({out.size() - 1, o.resource, local, static_cast<uint16_t>(all[i].instance)});
         if (!m_lot_mailbox.contains(lot.id) && lowercase(o.resource).find("mailbox") != std::string::npos) m_lot_mailbox[lot.id] = out.size() - 1;
         // What Sims walk around. Stairs are walked over, from their foot to their head.
@@ -1691,7 +2036,7 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
             // its wall (two-tile doors reach one tile along their +x).
             const float yaw = object_yaw(o), s = std::sin(yaw), c = std::cos(yaw);
             const int reach = lowercase(o.resource).find("twotile") != std::string::npos ? 1 : 0;
-            if (starts_with_ci(o.resource, "door"))
+            if (swings_open(o.resource))
                 doors.push_back({out.size() - 1, o.resource, o.position[0], o.position[1], o.position[2], yaw, reach == 1, 0});
             for (int k = 0; k <= reach; ++k) {
                 const float here[3] = {o.position[0] + k * c, o.position[1] + k * s, o.position[2]};
@@ -1773,9 +2118,9 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
     m_lot_sim_ids[lot.id] = std::move(sim_ids);
     m_lot_sim_files[lot.id] = std::move(sim_files);
     const size_t cut_count = static_cast<size_t>(std::count(cut.begin(), cut.end(), true));
-    log::info("Lot {}: {} object records, {} not live, {} replaced, {} left-behind dropped; {} placed ({} in another object's slot), {} without a model, {} unreadable; "
+    log::info("Lot {}: {} object records, {} not live ({} ghosts under another object's id), {} replaced, {} left-behind dropped; {} placed ({} in another object's slot), {} without a model, {} unreadable; "
               "{}/{} wall holes cut; {} Sims ({} unavailable, {} without a character file); {} fence pieces ({} without a model); {}/{} wall shadows against walls",
-        lot.id, all.size(), dead, replaced, ghosts + lone_gates, placed, in_slots, missing, unreadable, cut_count, openings.size(), sims, sims_missing,
+        lot.id, all.size(), dead, ghost_records, replaced, ghosts + lone_gates, placed, in_slots, missing, unreadable, cut_count, openings.size(), sims, sims_missing,
         sims_unknown, fence_pieces, fence_missing, wall_shadows_kept, wall_shadows);
     return out;
 }
@@ -1862,6 +2207,7 @@ bool NeighborhoodView::architecture_pieces(const LotRecord& lot, const std::vect
     levels.center_y = static_cast<float>(elev.height - 1) / 2;
     levels.floor_height.clear();
     for (int level = 0; level < elev.depth; ++level) {
+        keep_responsive();
         levels.floor_height.push_back(elev.width > 0 && elev.height > 0 ? elev.f32(level, elev.width / 2, elev.height / 2) : 0.0f);
     }
     levels.line_level.resize(lines);
@@ -1878,6 +2224,7 @@ bool NeighborhoodView::architecture_pieces(const LotRecord& lot, const std::vect
     }
 
     for (int level = 0; level < elev.depth; ++level) {
+        keep_responsive();
         // The street and sidewalk the lot comes with are left to the
         // neighborhood's roads, which run on past the lot.
         const bool ground = level == levels.ground;
@@ -1934,6 +2281,7 @@ bool NeighborhoodView::architecture_pieces(const LotRecord& lot, const std::vect
         if (lowerable) view(levels.down, LotLevels::Piece::WallsDown, 0, std::format("walls{}_down", level));
         else view(std::vector<WallHeights>(lines), LotLevels::Piece::WallsDown, 0, "");
         for (int d = 0; d < LotLevels::kDirections; ++d) {
+            keep_responsive();
             view(levels.cutaway[static_cast<size_t>(d)], LotLevels::Piece::WallsCut, d, std::format("walls{}_cut{}", level, d));
         }
     }
@@ -2056,7 +2404,8 @@ void NeighborhoodView::show_lot_view()
     if (it == m_lot_levels.end() || contents == m_lot_contents.end()) return;
     const size_t count = std::min(contents->second.size(), m_instances.size() - m_lot_contents_start);
     m_view_quadrant = camera_quadrant();
-    it->second.apply(std::span(m_instances).subspan(m_lot_contents_start, count), m_view_level, m_wall_mode, m_view_quadrant);
+    it->second.apply(std::span(m_instances).subspan(m_lot_contents_start, count), m_view_level, m_wall_mode, m_view_quadrant,
+                     &m_cut_hidden);
     m_lot_solid_triangles[id] = it->second.solid(m_view_level, m_wall_mode, m_view_quadrant);
     show_walkers();
 }
@@ -2128,6 +2477,7 @@ std::string NeighborhoodView::status_text() const
 void NeighborhoodView::handle_event(const SDL_Event& ev)
 {
     if (pie_event(ev)) return;
+    if (decoration_event(ev)) return;
     if (buy_event(ev)) return;
     if (build_event(ev)) return;
     // Any key or click skips the lot's fly-in.
@@ -2137,6 +2487,8 @@ void NeighborhoodView::handle_event(const SDL_Event& ev)
     }
     switch (ev.type) {
     case SDL_EVENT_KEY_DOWN:
+        // The animation lab's keys (F9-F12; F11 steps again while held).
+        if ((!ev.key.repeat || ev.key.key == SDLK_F11) && lab_key(ev.key.key)) break;
         // R shows or hides the open lot's roofs, to see the Sims inside.
         if (ev.key.key == SDLK_R && !ev.key.repeat && m_selected >= 0) show_roofs(!m_roofs_shown);
         // Game speed, as in the game: P (or 0) pauses, 1-3 run; H skips an hour.
@@ -2188,6 +2540,11 @@ void NeighborhoodView::handle_event(const SDL_Event& ev)
                     if (ww > 0 && wh > 0) handled = click_in_lot(ev.button.x / ww, ev.button.y / wh);
                 }
             }
+            // Carrying a new lot from the bin: a click puts it down.
+            if (!handled && m_drag < 5 && m_selected < 0 && m_placing) {
+                place_lot_click();
+                handled = true;
+            }
             if (!handled && m_drag < 5 && m_hovered >= 0 && m_hovered != m_selected) {
                 if (m_lot_click && m_selected < 0) m_lot_click(m_lots[static_cast<size_t>(m_hovered)].id);
                 else select_lot(m_hovered);
@@ -2209,6 +2566,7 @@ void NeighborhoodView::handle_event(const SDL_Event& ev)
                     set_highlights();
                 }
                 hover_sim(m_selected >= 0 && !m_walkers.empty() ? walker_at(ev.motion.x / ww, ev.motion.y / wh) : -1);
+                if (m_placing) update_lot_site(ev.motion.x / ww, ev.motion.y / wh);
             }
         }
         if (m_rotating) m_drag += std::fabs(ev.motion.xrel) + std::fabs(ev.motion.yrel);
@@ -2228,17 +2586,22 @@ void NeighborhoodView::handle_event(const SDL_Event& ev)
 void NeighborhoodView::update(double dt)
 {
     // Time runs in live mode only (a lot is open).
-    const double sim_dt = m_selected >= 0 ? m_clock.advance(dt) : 0.0;
+    // (The animation lab can hold time still, step it or slow it.)
+    lab_update();
+    const double sim_dt = lab_time_step(m_selected >= 0 ? m_clock.advance(dt) : 0.0);
     // A lot has the game's day and night; the neighbourhood has its own light.
     m_lighting = m_selected >= 0 ? gfx::lighting_at(m_clock.hour()) : gfx::neighborhood_lighting();
     move_walkers(sim_dt);
     advance_activities(sim_dt, m_selected >= 0 ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0);
+    update_wants(m_selected >= 0 ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0);
+    run_action_queues();
     update_doors();
     animate_objects(sim_dt);
     animate_sims(sim_dt);
     if (m_selected_sim >= 0) m_plumbob_spin += static_cast<float>(dt) * 1.6f;
     place_plumbob();
     update_lot_plumbobs(dt);
+    update_hood_effects(dt);
     // The camera: held keys, the screen's edge, and gliding to where it's headed.
     const bool* keys = SDL_GetKeyboardState(nullptr);
     CameraRig::Drive drive;
@@ -2273,6 +2636,8 @@ void NeighborhoodView::update(double dt)
     m_camera = m_rig.camera();
     if (m_buy_held) update_purchase(); // the floor under the mouse moves with the camera
     update_lot_previews();
+    // A new lot being carried stays under the mouse as the camera moves.
+    if (m_placing && !m_site_held && m_selected < 0) update_lot_site(m_site_mouse.first, m_site_mouse.second);
     // Cutaway follows the camera round the lot.
     if (m_selected >= 0) {
         if (m_wall_mode == WallMode::Cutaway && camera_quadrant() != m_view_quadrant) show_lot_view();
@@ -2289,6 +2654,7 @@ void NeighborhoodView::draw(int width, int height)
     gfx::Mat4 flip;
     flip.m[10] = -1;
     const gfx::Mat4 vp = m_camera.projection(aspect) * m_camera.view() * flip;
+    m_lab_vp = vp;
     m_inverse_vp = vp.inverse();
     const gfx::Lighting& light = m_lighting;
     // At night lamps light what is near them: each draw gets the lamps
@@ -2302,11 +2668,16 @@ void NeighborhoodView::draw(int width, int height)
     draw_lot_previews(vp, all_lamps, false);
     m_model_renderer.draw(vp, m_instances, light, lamps);
     if (m_selected < 0 && !m_lot_plumbobs.empty()) m_model_renderer.draw(vp, m_lot_plumbobs, light, lamps);
+    if (m_selected < 0 && !m_lot_ghost.empty()) m_model_renderer.draw(vp, m_lot_ghost, light, lamps);
+    if (m_selected < 0 && !m_deco_ghost.empty()) m_model_renderer.draw(vp, m_deco_ghost, light, lamps);
+    draw_hood_effects(vp, false);
     draw_purchase(vp, light, lamps);
     draw_build_preview(vp, light, lamps);
     draw_lot_previews(vp, all_lamps, true);
+    draw_lot_mirrors(vp, width, height, all_lamps);
     if (m_selected >= 0) m_lot_terrain.draw_water(vp, m_lot_world, mirror(m_camera.eye()), light, static_cast<float>(m_animation_time));
     m_terrain.draw_water(vp, mirror(m_camera.eye()), light);
+    draw_hood_effects(vp, true);
     // Build mode's marks that show through what stands over them.
     gl::Clear(gl::DEPTH_BUFFER_BIT);
     draw_build_overlay(vp, light, lamps);
@@ -2337,8 +2708,11 @@ std::optional<std::array<float, 4>> NeighborhoodView::footprint_of(const std::st
                 }
             }
         }
-        // Rugs and other flat things are walked over.
-        if (any && top > 0.1f) out = std::array<float, 4>{lo[0], lo[1], hi[0], hi[1]};
+        // Rugs and other flat things are walked over, and so is what has no
+        // width or no depth near the floor (a wall lamp's backplate: it took
+        // the tile in front of a toilet, so the Sim couldn't get to it).
+        constexpr float kThin = 0.05f;
+        if (any && top > 0.1f && hi[0] - lo[0] > kThin && hi[1] - lo[1] > kThin) out = std::array<float, 4>{lo[0], lo[1], hi[0], hi[1]};
     }
     m_footprints[cres_name] = out;
     return out;
@@ -2384,11 +2758,67 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
         }
     }
     load_vm_objects(lot);
+    start_live_mode(lot);
     // A family moved in from the bin has no saved state on the lot yet, but
     // it is the household: its Sims can be picked.
     if (auto residents = m_lot_residents.find(lot.id); residents != m_lot_residents.end()) {
         for (Walker& w : m_walkers) {
-            if (std::find(residents->second.begin(), residents->second.end(), w.character) != residents->second.end()) w.household = true;
+            const size_t k = w.instance - m_lot_contents_start;
+            if (std::find(residents->second.begin(), residents->second.end(), k) == residents->second.end()) continue;
+            w.household = true;
+            if (w.motives_known) continue;
+            // New to the lot, with no saved needs: they arrive as a new family
+            // does in the game, rested and fed but wanting company and fun
+            // (the game's motive numbers, -100 to 100).
+            w.motives = {};
+            w.motives[5] = 80;  // energy
+            w.motives[6] = 70;  // comfort
+            w.motives[7] = 60;  // hunger
+            w.motives[8] = 80;  // hygiene
+            w.motives[9] = 70;  // bladder
+            w.motives[13] = 50; // environment
+            w.motives[14] = 40; // social
+            w.motives[15] = 50; // fun
+            float mood = 0;
+            for (int m : {5, 6, 7, 8, 9, 13, 14, 15}) mood += w.motives[static_cast<size_t>(m)];
+            w.motives[3] = mood / 8; // overall mood
+            w.motives_known = true;
+        }
+        // With no saved object on the lot, each is made a person object
+        // for the scripts, from its Sim description (or, for a Sim just
+        // made, what Create a Sim chose): its wants, fears and needs run on it.
+        for (Walker& w : m_walkers) {
+            const MovingSim* moved = resident_sim(w);
+            if (!moved || !moved->guid || m_vm_objects.contains(static_cast<int16_t>(w.object_id))) continue;
+            int16_t id = 1;
+            for (const auto& [other, o] : m_vm_objects) id = std::max<int16_t>(id, static_cast<int16_t>(other + 1));
+            VmObject o;
+            o.id = id;
+            o.guid = moved->guid;
+            o.person = true;
+            o.person_data = moved->person_data;
+            for (const auto& [hood, people] : m_person_data) {
+                if (auto p = people.find(moved->guid); p != people.end()) o.person_data = p->second;
+            }
+            if (o.person_data.size() < 256) o.person_data.resize(256, 0);
+            if (const ObjectDefinition* def = m_definitions.find(moved->guid)) {
+                o.definition = def->fields;
+                o.private_group = def->group;
+                o.semi_group = m_behaviors.semi_global_group(def->group);
+                o.definition_instance = def->instance;
+            }
+            if (o.definition[9] == 0) o.definition[9] = 2; // a person
+            for (const auto& [other, s] : m_vm_objects) {
+                o.data.assign(s.data.size(), 0);
+                break;
+            }
+            o.motives = w.motives;
+            o.motives_known = w.motives_known;
+            w.object_id = static_cast<uint16_t>(id);
+            m_vm.object_ids.insert(std::upper_bound(m_vm.object_ids.begin(), m_vm.object_ids.end(), id), id);
+            m_vm_objects.emplace(id, std::move(o));
+            log::info("Lot {}: {} joins the lot's scripts as object {}", lot.id,
+                !moved->first_name.empty() ? moved->first_name : moved->character.stem().string(), id);
         }
     }
     // The plumbob shown over the picked Sim.
@@ -2405,6 +2835,21 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
     log::info("Lot {}: {} Sims can walk; {} walkable tiles, {} objects in the way, {} doors, {} flights of stairs", lot.id,
         m_walkers.size(), walkable, inputs == m_lot_walk_inputs.end() ? 0 : inputs->second.objects.size(),
         inputs == m_lot_walk_inputs.end() ? 0 : inputs->second.passages.size(), m_walk_map.flights().size());
+}
+
+const MovingSim* NeighborhoodView::resident_sim(const Walker& w) const
+{
+    if (m_selected < 0 || w.instance < m_lot_contents_start) return nullptr;
+    auto lot = m_resident_sims.find(m_lots[static_cast<size_t>(m_selected)].id);
+    if (lot == m_resident_sims.end()) return nullptr;
+    auto it = lot->second.find(w.instance - m_lot_contents_start);
+    return it == lot->second.end() ? nullptr : &it->second;
+}
+
+std::filesystem::path NeighborhoodView::resident_key(const Walker& w) const
+{
+    const MovingSim* moved = resident_sim(w);
+    return std::format("new sim {:08X}", moved ? moved->guid : 0u);
 }
 
 void NeighborhoodView::place_walker(const Walker& w)
@@ -2451,6 +2896,14 @@ void NeighborhoodView::set_camera_limits()
     m_rig.set_limits(limits);
 }
 
+bool NeighborhoodView::pick_first_sim_if_none()
+{
+    if (m_selected_sim >= 0) return true;
+    if (m_walkers.empty()) return false;
+    select_sim(0);
+    return true;
+}
+
 void NeighborhoodView::select_sim(int index)
 {
     m_selected_sim = index;
@@ -2472,8 +2925,9 @@ void NeighborhoodView::place_plumbob()
     float x = w.x, y = w.y;
     if (w.activity && w.activity->animation && sim != m_animated_sims.end()) {
         // Over where the animation has put the Sim (on the chair, in the bed).
-        const RootPlacement root = root_placement(sim->second.rig.skeleton, *w.activity->animation,
+        RootPlacement root = root_placement(sim->second.rig.skeleton, *w.activity->animation,
             static_cast<float>(std::min(w.activity->time, static_cast<double>(w.activity->animation->seconds())) / Animation::kSecondsPerTick));
+        if (w.activity->mirrored) root = mirrored(root);
         const gfx::Vec3 at = (m_lot_world.inverse() * m_instances[w.instance].world).project({root.x, root.y, 0});
         x = at.x;
         y = at.y;
@@ -2534,6 +2988,8 @@ bool NeighborhoodView::click_in_lot(float nx, float ny)
     const gfx::Vec3 b = to_lot.project(m_inverse_vp.project({cx, cy, 1}));
     const int hit = walker_at(nx, ny);
     if (hit >= 0) {
+        // Another Sim, with one picked: its socials.
+        if (m_selected_sim >= 0 && hit != m_selected_sim && open_social_menu(hit, nx, ny)) return true;
         // Only the household's own Sims can be picked, as in the game.
         if (!m_walkers[static_cast<size_t>(hit)].household) {
             log::info("That Sim is a visitor and can't be picked");
@@ -2643,9 +3099,10 @@ bool NeighborhoodView::click_in_lot(float nx, float ny)
     next.level = goal_level;
     next.x = goal[0];
     next.y = goal[1];
-    if (w.activity && interrupt_activity(w, next)) return true;
-    if (w.activity) end_activity(w);
-    walk_to(w, goal_level, goal[0], goal[1]);
+    // Go Here joins the Sim's action queue, as anything else it's told to
+    // do, with the click a pie menu pick makes.
+    if (m_sound_player) m_sound_player("ui_piemenu_primary", 1.0f, 0.0f);
+    queue_action(w, std::move(next));
     return true;
 }
 
@@ -2677,6 +3134,7 @@ void NeighborhoodView::move_walkers(double dt)
                 place_walker(w);
             }
             if (!w.face && w.pending_tree) start_activity(w);
+            if (!w.face && w.social_with) start_social(w);
             continue;
         }
         const auto sim = m_animated_sims.find(w.model);
@@ -2912,8 +3370,16 @@ void NeighborhoodView::choose_pie_item(int item)
     if (!m_pie) return;
     if (item >= 0 && static_cast<size_t>(item) < m_pie->items.size()) {
         const size_t k = static_cast<size_t>(item);
-        go_to_object(m_pie->object, m_pie->items[k], k < m_pie->actions.size() ? m_pie->actions[k] : 0, -1,
-            k < m_pie->args.size() ? m_pie->args[k] : std::vector<int16_t>{});
+        // The picked Sim adds it to its action queue.
+        if (m_selected_sim >= 0 && static_cast<size_t>(m_selected_sim) < m_walkers.size()) {
+            Walker::Queued q;
+            q.object = m_pie->object;
+            q.sim = m_pie->sim;
+            q.action = m_pie->items[k];
+            q.tree = k < m_pie->actions.size() ? m_pie->actions[k] : 0;
+            if (k < m_pie->args.size()) q.args = m_pie->args[k];
+            queue_action(m_walkers[static_cast<size_t>(m_selected_sim)], std::move(q));
+        }
     }
     m_pie.reset();
     m_rotating = false;
@@ -2971,6 +3437,7 @@ void NeighborhoodView::start_activity(Walker& w)
     a.instance = m_lot_contents_start + p.offset;
     a.name = w.action;
     a.tree = tree;
+    lab_interaction_started(w, p, w.action);
     if (w.motives_known) {
         me->second.motives = w.motives;
         me->second.motives_known = true;
@@ -2978,9 +3445,27 @@ void NeighborhoodView::start_activity(Walker& w)
     // Live: the game's own action script, run until it waits. What it
     // changes (the object's state, the Sim's needs) is kept.
     const VmObject owner_copy = owner->second; // the map may grow while it runs
+    // The interaction's priority, kept in the Sim's person data while it
+    // runs: scripts that loop (sleeping) stop once it is 0. What the player
+    // asks for runs at the top one.
+    constexpr size_t kPriority = 0x21;
+    if (me->second.person_data.size() > kPriority) me->second.person_data[kPriority] = 100;
     const std::vector<int16_t> args = std::move(w.pending_args);
     w.pending_args.clear();
     SimAntics::Thread thread = m_vm.start(tree, me->second, owner_copy, owner_copy.id, args);
+    // (A few hand-overs in a row at most: scripts that hand back and forth stop.)
+    static int handing_over = 0;
+    if (thread.done && thread.animations == 0 && thread.error.empty() && w.queued && handing_over < 4) {
+        // Done at once by handing over to what it queued (eating a serving:
+        // take a plate from its platter first): that goes next.
+        log::info("{} on {}: the script handed over to {}", a.name, p.resource, w.queued->action);
+        const Walker::Queued next = std::move(*w.queued);
+        w.queued.reset();
+        ++handing_over;
+        start_queued(w, next);
+        --handing_over;
+        return;
+    }
     if (thread.done && thread.animations == 0) {
         log::info("{} on {}: the script ended at once ({}); working it out ahead instead", a.name, p.resource,
             thread.error.empty() ? "nothing to play" : thread.error);
@@ -3030,7 +3515,7 @@ bool NeighborhoodView::start_planned_activity(Walker& w, const Pickable& p, uint
         }
         return false;
     }
-    prefer_front_get_in(w, a.plan);
+    match_get_in(w, a.plan, static_cast<int16_t>(p.object_id));
     a.step = 0;
     a.time = 0;
     a.animation = nullptr;
@@ -3038,6 +3523,25 @@ bool NeighborhoodView::start_planned_activity(Walker& w, const Pickable& p, uint
     begin_step(w);
     return true;
 }
+
+namespace {
+// A get-in's way back, as the objects' animation tables pair them: "getIn"
+// becomes "getOut", and a get-in that leaves the chair out from the table
+// ("leaveOut") is undone by the get-out from there ("fromOut"):
+// a2o-chairDining-getIn-rightHand-leaveOut-SE ->
+// a2o-chairDining-getOut-rightHand-fromOut-SE. False if it isn't a get-in.
+bool get_out_name(std::string& name)
+{
+    const std::string lower = lowercase(name);
+    const size_t at = lower.find("getin");
+    if (at == std::string::npos) return false;
+    name.replace(at, 5, name[at + 3] == 'I' ? "getOut" : "getout");
+    if (const size_t out = lowercase(name).find("leaveout"); out != std::string::npos) {
+        name.replace(out, 8, name[out + 5] == 'O' ? "fromOut" : "fromout");
+    }
+    return true;
+}
+} // namespace
 
 bool NeighborhoodView::interrupt_activity(Walker& w, Walker::Queued next)
 {
@@ -3066,13 +3570,9 @@ bool NeighborhoodView::get_up(Walker& w)
 {
     Activity& a = *w.activity;
     if (a.plan.steps.empty()) return false;
-    SimAntics::PlanStep out = a.plan.steps.back();
-    auto swap = [](std::string& name) {
-        const size_t at = lowercase(name).find("getin");
-        if (at == std::string::npos) return false;
-        name.replace(at, 5, name[at + 3] == 'I' ? "getOut" : "getout");
-        return true;
-    };
+    // The get-in that seated it, undone (its last step when that was it).
+    SimAntics::PlanStep out = a.seated ? *a.seated : a.plan.steps.back();
+    auto swap = get_out_name;
     if (!swap(out.sim_animation)) return false;
     if (!out.object_animation.empty() && !swap(out.object_animation)) out.object_animation.clear();
     const bool placed = a.placed;
@@ -3120,15 +3620,23 @@ std::string NeighborhoodView::script_object_model(const VmObject& o)
     if (!data) return {};
     auto list = StringTable::parse(*data, error);
     if (!list) return {};
-    std::string name;
-    for (size_t i = 0; i < list->count(1) && name.empty(); ++i) name = list->get(i, 1).value_or("");
-    // Helpers that mark spots for the game's own use aren't drawn.
-    const std::string lower = lowercase(name);
-    for (const char* hidden : {"null", "placeholder", "marker", "reservetile", "groupconversation", "footprint", "debug", "dummy"}) {
-        if (lower.find(hidden) != std::string::npos) return {};
+    // Food lists a null model first and its real looks after it, so food
+    // takes the first entry that is a real model.
+    bool food = false;
+    if (const ObjectDefinition* def = m_definitions.find(o.guid)) food = lowercase(def->name).starts_with("food");
+    for (size_t i = 0; i < list->count(1); ++i) {
+        const std::string name = list->get(i, 1).value_or("");
+        if (name.empty()) continue;
+        // Helpers that mark spots for the game's own use aren't drawn.
+        const std::string lower = lowercase(name);
+        bool hidden = false;
+        for (const char* mark : {"null", "placeholder", "marker", "reservetile", "groupconversation", "footprint", "debug", "dummy"}) {
+            if (lower.find(mark) != std::string::npos) hidden = true;
+        }
+        if (!hidden && model_id(name + "_cres") >= 0) return name;
+        if (!food) return {};
     }
-    if (name.empty() || model_id(name + "_cres") < 0) return {};
-    return name;
+    return {};
 }
 
 void NeighborhoodView::hide_script_object(int16_t id)
@@ -3154,6 +3662,7 @@ void NeighborhoodView::forget_script_objects()
     m_script_pickables.clear();
     m_script_held.clear();
     m_script_held_bone.clear();
+    m_script_held_posed.clear();
 }
 
 bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot)
@@ -3162,6 +3671,13 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     if (m_selected < 0) return false;
     m_script_held.erase(id);
     m_script_held_bone.erase(id);
+    // Out of the hand: as it stands, not as the hand held it.
+    if (m_script_held_posed.erase(id)) {
+        if (auto it = m_script_pickables.find(id); it != m_script_pickables.end()) {
+            const auto& pickables = m_lot_pickables[m_script_lot];
+            if (it->second < pickables.size()) reset_object_pose(pickables[it->second].offset);
+        }
+    }
     if (how == Put::Away) {
         hide_script_object(id);
         return true;
@@ -3171,8 +3687,36 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
         if (!place_script_object(id, Put::At, ref)) hide_script_object(id);
         m_script_held[id] = ref;
         std::string bone = m_event_bone;
+        // The hand an animation's event names is the animation's own: played
+        // mirrored, that's the Sim's other hand. Which hand holds it is
+        // settled then, and it stays in that hand whatever plays next (a
+        // dining chair's get-in played mirrored, with the hand that holds the
+        // cup left out, kept the cup; the hand was swapped with every
+        // mirrored animation instead, so the cup jumped to the other hand
+        // and the scripts, which know it in the first, never put it down).
+        bool mirrored = false;
+        if (!bone.empty()) {
+            for (const Walker& w : m_walkers) {
+                if (static_cast<int16_t>(w.object_id) == ref) mirrored = w.activity && w.activity->animation && w.activity->mirrored;
+            }
+            if (mirrored) bone = mirrored_bone(bone);
+        }
         if (bone.empty()) bone = slot == 1 ? "l_hand_grip" : "r_hand_grip";
         m_script_held_bone[id] = bone;
+        // Held as the event says ("snapObjectPose": an espresso cup turned
+        // upright in the hand, not on its side as its model lies).
+        if (!m_event_pose.empty()) {
+            if (auto it = m_script_pickables.find(id); it != m_script_pickables.end()) {
+                const auto& pickables = m_lot_pickables[m_script_lot];
+                if (it->second < pickables.size()) {
+                    const Pickable& p = pickables[it->second];
+                    // (Mirrored with the hand: the other hand's grip is the
+                    // first one's mirror image, and a cup upright in one hand
+                    // would otherwise be upside down in the other.)
+                    if (play_object_animation(p.offset, p.resource, m_event_pose, false, mirrored)) m_script_held_posed.insert(id);
+                }
+            }
+        }
         return true;
     }
     // Where the object it goes by is, and which way that faces (its front is its +Y).
@@ -3227,12 +3771,15 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
             hide_script_object(id);
             return true;
         }
-        const auto& slots = m_behaviors.slots(o->private_group, o->definition[20], 0);
-        gfx::Vec3 at{0, 0, 0};
-        const size_t k = slot >= 0 && static_cast<size_t>(slot) < slots.size() ? static_cast<size_t>(slot) : 0;
-        if (!slots.empty()) at = {slots[k].x, slots[k].y, slots[k].z};
-        else if (auto b = m_model_bounds.find(m_instances[m_lot_contents_start + by->offset].model); b != m_model_bounds.end()) at.z = b->second[5];
-        local = by->local * gfx::Mat4::translation(at.x, at.y, at.z);
+        // (The slots' own offsets are older units, a table's 4 up: its
+        // model's bone is where the game puts things.)
+        if (auto on = container_slot(*o, by->resource, slot >= 0 ? static_cast<size_t>(slot) : 0)) {
+            local = by->local * *on;
+        } else {
+            float top = 0;
+            if (auto b = m_model_bounds.find(m_instances[m_lot_contents_start + by->offset].model); b != m_model_bounds.end()) top = b->second[5];
+            local = by->local * gfx::Mat4::translation(0, 0, top);
+        }
         break;
     }
     case Put::Near:
@@ -3303,6 +3850,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * local;
     if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) m_instances[instance].world = m_lot_world * local;
     if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = level;
+    place_contents(id, local, level);
     show_lot_view();
     return true;
 }
@@ -3318,6 +3866,27 @@ void NeighborhoodView::set_up_script_hooks()
         if (const Pickable* p = pickable_of(id)) {
             const float x = p->local.m[12], y = p->local.m[13], z = p->local.m[14];
             return SimAntics::Place{x, y, m_walk_map.level_at(x, y, z)};
+        }
+        // A part of a multi-tile object that isn't drawn itself (the far end
+        // of a dining table): its tile is the drawn part's, moved by the
+        // difference in their sections along the object's own axes (the
+        // section's high byte along its x, the low byte along its y), so the
+        // chairs beside either end find the table.
+        const auto o = m_vm_objects.find(id);
+        if (o == m_vm_objects.end() || o->second.person || !o->second.private_group || o->second.definition[10] == 0) return std::nullopt;
+        constexpr size_t kMasterId = 10, kSection = 11;
+        for (const auto& [other, q] : m_vm_objects) {
+            if (other == id || q.private_group != o->second.private_group || q.definition[kMasterId] != o->second.definition[kMasterId] ||
+                std::abs(other - id) > 16) {
+                continue;
+            }
+            const Pickable* p = pickable_of(other);
+            if (!p) continue;
+            const int dx = (o->second.definition[kSection] >> 8) - (q.definition[kSection] >> 8);
+            const int dy = (o->second.definition[kSection] & 0xFF) - (q.definition[kSection] & 0xFF);
+            const float x = p->local.m[12] + static_cast<float>(dx) * p->local.m[0] + static_cast<float>(dy) * p->local.m[4];
+            const float y = p->local.m[13] + static_cast<float>(dx) * p->local.m[1] + static_cast<float>(dy) * p->local.m[5];
+            return SimAntics::Place{x, y, m_walk_map.level_at(p->local.m[12], p->local.m[13], p->local.m[14])};
         }
         return std::nullopt;
     };
@@ -3337,6 +3906,9 @@ void NeighborhoodView::set_up_script_hooks()
         o.definition_instance = def->instance;
         o.data.assign(0x72, 0);
         o.data[11] = o.id;
+        // How many things it can hold (scripts go round its slots by this),
+        // as the lot saves it for objects already there.
+        o.data[0x43] = static_cast<int16_t>(m_behaviors.slots(def->group, def->fields[20], 0).size());
         const int16_t id = o.id;
         m_vm_objects.emplace(id, std::move(o));
         m_script_objects.insert(id);
@@ -3355,6 +3927,14 @@ void NeighborhoodView::set_up_script_hooks()
         m_vm_objects.erase(id);
     };
     m_vm.place_object = [this](int16_t id, SimAntics::Put how, int16_t ref) { return place_script_object(id, how, ref); };
+    m_vm.overlay = [this](int16_t sim, const std::string& name) {
+        for (Walker& w : m_walkers) {
+            if (w.object_id != static_cast<uint16_t>(sim)) continue;
+            const auto anim = name.empty() ? nullptr : animation(name + "_anim");
+            w.carry = anim && !anim->moves_sim_root() ? anim : nullptr;
+            if (w.carry) log::debug("{}: held that way while carrying", name);
+        }
+    };
     // An interaction a script queues for a Sim (eating what it just got):
     // done once what it's doing ends, unless the player queued something.
     m_vm.push_interaction = [this](int16_t sim, int16_t object, int row) {
@@ -3382,8 +3962,50 @@ void NeighborhoodView::set_up_script_hooks()
         q.object = pick;
         q.action = entry->name;
         q.tree = entry->action;
+        q.autonomous = true; // not the player's: shown in the queue as the Sim's own
         who->queued = std::move(q);
         return true;
+    };
+    // Snap: the Sim to one of an object's routing slots (exactly on the
+    // spot, turned to its facing when the slot says so), into its seat, or
+    // in front of it. Its next animations are played from there.
+    m_vm.snap_sim = [this](int16_t sim, int16_t object, SimAntics::SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot) {
+        Walker* w = walker_by_id(static_cast<uint16_t>(sim));
+        const Pickable* p = pickable_of(object);
+        if (!w || !p) return true; // not on show: stays as it is
+        settle_heading(*w);
+        using To = SimAntics::SnapTo;
+        std::vector<SlotSpot> spots;
+        if (how == To::InFront) {
+            const float yaw = std::atan2(p->local.m[1], p->local.m[0]);
+            const float x = p->local.m[12] - std::sin(yaw), y = p->local.m[13] + std::cos(yaw);
+            spots.push_back({x, y, std::nullopt});
+        } else if (slot) {
+            spots = slot_spots(*p, *slot);
+        }
+        // The spot nearest where the Sim is (it routed to one of them).
+        const SlotSpot* best = nullptr;
+        for (const SlotSpot& s : spots) {
+            if (!best || std::hypot(s.x - w->x, s.y - w->y) < std::hypot(best->x - w->x, best->y - w->y)) best = &s;
+        }
+        const bool turn = slot && slot->snap_to_direction() && best && best->yaw;
+        if (how == To::Contained || (slot && slot->snap_target >= 0)) {
+            if (turn) w->yaw = *best->yaw;
+            return snap_into(*w, object, how == To::Contained ? 0 : slot->snap_target);
+        }
+        if (!best) return false;
+        log::debug("Snapped to ({:.2f}, {:.2f}) by {}{}, {:.2f} from where it was", best->x, best->y, p->resource, turn ? ", turned to the slot" : "",
+            std::hypot(best->x - w->x, best->y - w->y));
+        w->x = best->x;
+        w->y = best->y;
+        if (turn) w->yaw = *best->yaw;
+        w->seated_in = 0;
+        w->got_in_from.reset();
+        return true;
+    };
+    m_vm.snap_sim_into = [this](int16_t sim, int16_t object, int slot) {
+        Walker* w = walker_by_id(static_cast<uint16_t>(sim));
+        return w ? snap_into(*w, object, slot) : true;
     };
     // Snapped into a slot: a Sim's (into a hand), or an object's (onto it).
     m_vm.snap_object = [this](int16_t id, int16_t container, int slot) {
@@ -3396,6 +4018,18 @@ void NeighborhoodView::set_up_script_hooks()
         log::debug("A script snapped object {} into {} {} (slot {}{}{})", id, sim ? "Sim" : "object", container, slot,
             m_event_bone.empty() ? "" : ", bone ", m_event_bone);
         place_script_object(id, sim ? SimAntics::Put::Held : SimAntics::Put::OnSlot, container, slot);
+        // Whatever it took the place of (a platter swapped for the food on
+        // it) is no longer held: out of sight until a script puts it somewhere.
+        for (auto it = m_script_held.begin(); it != m_script_held.end();) {
+            auto o = m_vm_objects.find(it->first);
+            if (it->first != id && (o == m_vm_objects.end() || o->second.container != it->second)) {
+                hide_script_object(it->first);
+                m_script_held_bone.erase(it->first);
+                it = m_script_held.erase(it);
+            } else {
+                ++it;
+            }
+        }
     };
 }
 
@@ -3412,8 +4046,10 @@ void NeighborhoodView::follow_script(Walker& w)
             // A script that ends with the Sim got into something (sitting,
             // lying down) leaves it there, as in the game, until it's asked
             // to do something else.
+            // (Seated by a get-in earlier on counts too: eating at a table
+            // ends with the Sim still in its chair.)
             const bool seated = a.placed && !a.plan.steps.empty() &&
-                lowercase(a.plan.steps.back().sim_animation).find("getin") != std::string::npos;
+                (a.seated || lowercase(a.plan.steps.back().sim_animation).find("getin") != std::string::npos);
             if (seated && a.animation) {
                 a.holding = true;
                 a.animation_wait = false;
@@ -3445,6 +4081,82 @@ void NeighborhoodView::follow_script(Walker& w)
     }
 }
 
+std::vector<NeighborhoodView::SlotSpot> NeighborhoodView::slot_spots(const Pickable& p, const BehaviorLibrary::RoutingSlot& slot, bool* marked)
+{
+    std::vector<SlotSpot> out;
+    if (marked) *marked = false;
+    const float ox = p.local.m[12], oy = p.local.m[13];
+    const float yaw = std::atan2(p.local.m[1], p.local.m[0]); // the object's front is its +Y
+    // Which way to face there.
+    auto facing_at = [&](float x, float y) -> std::optional<float> {
+        switch (slot.facing) {
+        case -3: return std::nullopt;
+        case -2: return std::atan2(-(ox - x), oy - y);
+        case -1: return std::atan2(ox - x, -(oy - y));
+        default: return yaw - static_cast<float>(slot.facing & 7) * 0.785398f;
+        }
+    };
+    // The bones the object's model marks for the slot: exactly where to
+    // stand, facing the way the bone does (its +Y).
+    if (!slot.bones.empty()) {
+        std::string error;
+        if (const auto model = m_models.load(p.resource + "_cres", error)) {
+            for (const std::string& bone : slot.bones) {
+                const auto node = model->nodes.find(bone);
+                if (node == model->nodes.end()) continue;
+                const float* t = node->second.t;
+                const float* q = node->second.q;
+                const gfx::Vec3 at = p.local.project({t[0], t[1], 0});
+                const gfx::Vec3 ahead = p.local.project({t[0] + 2 * (q[0] * q[1] - q[3] * q[2]), t[1] + 1 - 2 * (q[0] * q[0] + q[2] * q[2]), 0});
+                out.push_back({at.x, at.y, std::atan2(-(ahead.x - at.x), ahead.y - at.y), static_cast<int>(&bone - slot.bones.data())});
+            }
+        }
+        if (!out.empty()) {
+            if (marked) *marked = true;
+            return out;
+        }
+    }
+    // Its offset from the object.
+    if (std::abs(slot.x) > 1e-3f || std::abs(slot.y) > 1e-3f) {
+        const gfx::Vec3 spot = p.local.project({slot.x, slot.y, 0});
+        out.push_back({spot.x, spot.y, facing_at(spot.x, spot.y)});
+        return out;
+    }
+    // Round the object at the slot's distance, on the sides it allows
+    // (front first, then the sides, then behind).
+    float reach = 0.5f;
+    if (auto bounds = m_model_bounds.find(m_instances[m_lot_contents_start + p.offset].model); bounds != m_model_bounds.end()) {
+        const auto& bb = bounds->second;
+        reach = std::clamp(std::max({-bb[0], bb[3], -bb[1], bb[4]}), 0.5f, 3.0f);
+    }
+    const uint32_t sides = slot.flags & 0xFF; // none: any side
+    static constexpr int kOrder[8] = {0, 1, 7, 2, 6, 3, 5, 4};
+    const float dist = std::max(slot.optimal_proximity, std::min(reach + 0.5f, std::max(slot.max_proximity, 1.0f)));
+    for (int k : kOrder) {
+        if (sides && !((sides >> k) & 1)) continue;
+        const float angle = yaw - static_cast<float>(k) * 0.785398f;
+        const float gx = ox - std::sin(angle) * dist, gy = oy + std::cos(angle) * dist;
+        out.push_back({gx, gy, facing_at(gx, gy)});
+    }
+    return out;
+}
+
+void NeighborhoodView::note_route_slot(const Walker& w, int slot, int index)
+{
+    // The Sim's person data the scripts read: the routing slot it went to
+    // (37) and which of the slot's spots (38, "route multi slot index").
+    // A chair's get-in picks its animation and its side by the spot: the
+    // one for standing at the chair's front right, played mirrored for the
+    // front left. (Never set, every chair took the same side.)
+    auto o = m_vm_objects.find(static_cast<int16_t>(w.object_id));
+    if (o == m_vm_objects.end()) return;
+    auto& data = o->second.person_data;
+    if (data.size() <= 38) data.resize(39, 0);
+    data[37] = static_cast<int16_t>(slot);
+    data[38] = static_cast<int16_t>(std::max(index, 0));
+    log::debug("Route slot {}, spot {}", slot, index);
+}
+
 bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
 {
     const Pickable* p = pickable_of(wait.object);
@@ -3461,6 +4173,21 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     const BehaviorLibrary::RoutingSlot slot = wait.spot.value_or(BehaviorLibrary::RoutingSlot{});
     const uint32_t sides = slot.flags & 0xFF; // none: any side
     const bool offset = std::abs(slot.x) > 1e-3f || std::abs(slot.y) > 1e-3f;
+    // The spots the slot puts a Sim, exactly where the object's
+    // animations are made for a Sim to stand, and whether they are the
+    // spots its model marks.
+    using Spot = SlotSpot;
+    bool is_marked = false;
+    const std::vector<Spot> slot_places = slot_spots(*p, slot, &is_marked);
+    const std::vector<Spot> marked = is_marked ? slot_places : std::vector<Spot>{};
+    // Something to sit or lie on: a Sim in it gets up before it walks.
+    bool seat = false;
+    if (auto o = m_vm_objects.find(wait.object); o != m_vm_objects.end()) {
+        for (uint32_t g : {o->second.private_group, o->second.semi_group}) {
+            if (!g) continue;
+            for (const std::string& n : text_list(g, 0x81)) seat = seat || lowercase(n).find("getin") != std::string::npos;
+        }
+    }
     // Where the Sim's root is now (a pose it's in counts).
     float sx = w.x, sy = w.y, syaw = w.yaw;
     if (a.animation) {
@@ -3483,7 +4210,21 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     const float near = (wait.spot ? slot.max_proximity : std::max(slot.max_proximity, reach + 0.5f)) + 0.6f;
     const float d = std::hypot(sx - ox, sy - oy);
     bool there = w.level == level;
-    if (there && offset) {
+    const Spot* on = nullptr; // the marked spot the Sim is on
+    // (In a pose, seated say, the Sim is on the object, not on a spot by it:
+    // judged by distance as below.)
+    if (there && !marked.empty() && !a.animation) {
+        for (const Spot& m : marked) {
+            if (std::hypot(sx - m.x, sy - m.y) < 0.35f) on = &m;
+        }
+        there = on != nullptr;
+    } else if (there && a.animation && (a.seated || seat)) {
+        // Seated (or lying down), or just up from it: a Sim can't route from
+        // there, so it gets up and walks to the spot, as the game has it
+        // (the chair's scripts then seat it again; left where it is, they
+        // would ask again and again).
+        there = false;
+    } else if (there && offset) {
         const gfx::Vec3 spot = p->local.project({slot.x, slot.y, 0});
         there = std::hypot(sx - spot.x, sy - spot.y) < 0.35f;
     } else if (there) {
@@ -3499,7 +4240,15 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         log::debug("{}: already at its slot {} ({:.2f} from the object; reach {:.2f}, slot {:.2f}-{:.2f}, sides {:X})", a.name, wait.slot, d,
             reach, slot.min_proximity, slot.max_proximity, sides);
         if (a.animation) return false; // in a pose: stay in it
-        if (auto f = facing_at(sx, sy); f && std::abs(std::remainder(*f - syaw, 6.28318531f)) > 0.2f) {
+        a.on_spot = on != nullptr;
+        note_route_slot(w, wait.slot, on ? on->index : -1);
+        if (on) {
+            // Right on it, as the game puts a Sim that has got there.
+            w.x = sx = on->x;
+            w.y = sy = on->y;
+            place_walker(w);
+        }
+        if (auto f = on ? on->yaw : facing_at(sx, sy); f && std::abs(std::remainder(*f - syaw, 6.28318531f)) > 0.02f) {
             w.face = true;
             w.face_yaw = *f;
             return true;
@@ -3508,22 +4257,14 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     }
     // Where to stand: the slot's spot, or a spot at its distance on a side
     // it allows (front first, then the sides, then behind).
-    std::vector<std::pair<float, float>> spots;
-    if (offset) {
-        const gfx::Vec3 spot = p->local.project({slot.x, slot.y, 0});
-        spots.emplace_back(spot.x, spot.y);
-    } else {
-        static constexpr int kOrder[8] = {0, 1, 7, 2, 6, 3, 5, 4};
-        const float dist = std::max(slot.optimal_proximity, std::min(reach + 0.5f, std::max(slot.max_proximity, 1.0f)));
-        for (int k : kOrder) {
-            if (sides && !((sides >> k) & 1)) continue;
-            const float angle = yaw - static_cast<float>(k) * 0.785398f;
-            spots.emplace_back(ox - std::sin(angle) * dist, oy + std::cos(angle) * dist);
-        }
-    }
+    std::vector<Spot> spots = slot_places;
+    a.on_spot = is_marked;
     std::vector<LotWalkMap::Waypoint> best;
+    std::optional<float> best_yaw;
+    int best_index = -1;
     float best_length = 1e9f;
-    for (const auto& [gx, gy] : spots) {
+    for (const Spot& spot : spots) {
+        const float gx = spot.x, gy = spot.y;
         if (gx < 0 || gy < 0 || gx >= static_cast<float>(m_walk_map.width()) || gy >= static_cast<float>(m_walk_map.height())) continue;
         if (!m_walk_map.walkable(level, static_cast<int>(gx), static_cast<int>(gy))) continue;
         auto path = m_walk_map.find_path(w.level, {sx, sy}, level, {gx, gy});
@@ -3536,6 +4277,8 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         }
         if (length < best_length) {
             best = std::move(path);
+            best_yaw = spot.yaw;
+            best_index = spot.index;
             best_length = length;
         }
     }
@@ -3543,15 +4286,11 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         log::info("{}: no way to its slot {}; carrying on from here", a.name, wait.slot);
         return false;
     }
+    note_route_slot(w, wait.slot, best_index);
     // Seated (or lying down): get up first, then walk.
     if (a.seated && !a.standing_to_route) {
         SimAntics::PlanStep out = *a.seated;
-        auto swap = [](std::string& name) {
-            const size_t at = lowercase(name).find("getin");
-            if (at == std::string::npos) return false;
-            name.replace(at, 5, name[at + 3] == 'I' ? "getOut" : "getout");
-            return true;
-        };
+        auto swap = get_out_name;
         if (swap(out.sim_animation)) {
             if (!out.object_animation.empty() && !swap(out.object_animation)) out.object_animation.clear();
             a.placed = true;
@@ -3569,20 +4308,24 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         w.x = sx;
         w.y = sy;
         w.yaw = syaw;
+        w.pending_turn = 0;
+        w.seated_in = 0;
+        w.got_in_from.reset();
         a.animation = nullptr;
         a.time = 0;
         place_walker(w);
     }
     log::info("{}: walking to its slot {} ({:.1f} tiles)", a.name, wait.slot, best_length);
+    log::debug("{}: to ({:.2f}, {:.2f}){} by {} at ({:.2f}, {:.2f}) facing {:.0f}{}", a.name, best.back().x, best.back().y,
+        best_yaw ? std::format(", to face {:.0f}", *best_yaw * 57.2958f) : std::string{}, p->resource, p->local.m[12], p->local.m[13],
+        std::atan2(p->local.m[1], p->local.m[0]) * 57.2958f, is_marked ? " (a spot its model marks)" : "");
     if (!w.walking()) w.walk_time = 0;
     w.pending_tree = 0;
     w.path = std::move(best);
     w.from = {w.x, w.y, w.z, w.level, false};
     w.next = 0;
-    const LotWalkMap::Waypoint end = w.path.back();
-    const auto f = facing_at(end.x, end.y);
-    w.face = f.has_value();
-    w.face_yaw = f.value_or(0);
+    w.face = best_yaw.has_value();
+    w.face_yaw = best_yaw.value_or(0);
     return true;
 }
 
@@ -3601,22 +4344,24 @@ bool NeighborhoodView::play_script_animation(Walker& w, const SimAntics::PlanSte
     };
     SimAntics::Plan one;
     one.steps.push_back(asked);
-    prefer_front_get_in(w, one);
+    // (A live script picked the get-in for the slot the Sim reached itself.)
     const SimAntics::PlanStep& st = one.steps.front();
     // The object's part, on whichever object the script named.
     double object_seconds = 0;
     if (!st.object_animation.empty()) {
-        if (const Pickable* p = pickable_of(st.object)) {
-            const bool paired = starts_with_ci(st.object_animation, "o2a-");
-            const std::string name = paired ? for_age(st.object_animation, 2) : st.object_animation;
-            if (play_object_animation(p->offset, p->resource, name)) {
+        const bool paired = starts_with_ci(st.object_animation, "o2a-");
+        const std::string name = paired ? for_age(st.object_animation, 2) : st.object_animation;
+        if (const Pickable* p = animated_object(pickable_of(st.object), name, w)) {
+            if (play_object_animation(p->offset, p->resource, name, false, st.mirrored)) {
                 if (auto anim = animation(name + "_anim")) object_seconds = anim->seconds();
             }
         }
     }
     if (st.sim_animation.empty()) {
-        // Only the object moves: the Sim holds its pose meanwhile.
-        if (object_seconds <= 0) return false;
+        // Only the object moves: the Sim holds its pose meanwhile. An
+        // object's half of a pair (o2a-fridge-get-start) doesn't hold the
+        // script up: the Sim's half follows at once and the two play together.
+        if (object_seconds <= 0 || starts_with_ci(st.object_animation, "o2a-") || starts_with_ci(st.object_animation, "o2c-")) return false;
         a.wait_left = object_seconds;
         return true;
     }
@@ -3631,8 +4376,8 @@ bool NeighborhoodView::play_script_animation(Walker& w, const SimAntics::PlanSte
         return false;
     }
     const std::string lower = lowercase(st.sim_animation);
-    a.anchor = place_animation(w, *anim, lower); // before the animation changes
-    a.animation = anim;
+    a.animating = st.object;
+    start_sim_animation(w, anim, lower, st.mirrored, st.ik_object);
     a.time = 0;
     a.looping = false;
     a.holding = false;
@@ -3665,14 +4410,14 @@ void NeighborhoodView::begin_step(Walker& w)
         const bool loop = last && !a.plan.complete;
         if (!st.object_animation.empty() && p) {
             const bool paired = starts_with_ci(st.object_animation, "o2a-");
-            play_object_animation(p->offset, p->resource, paired ? for_age(st.object_animation, 2) : st.object_animation, loop);
+            const std::string name = paired ? for_age(st.object_animation, 2) : st.object_animation;
+            if (const Pickable* on = animated_object(p, name, w)) play_object_animation(on->offset, on->resource, name, loop, st.mirrored);
         }
         if (!st.sim_animation.empty()) {
             const bool sim_own = starts_with_ci(st.sim_animation, "a2") || starts_with_ci(st.sim_animation, "a-");
             if (auto anim = animation((sim_own ? for_age(st.sim_animation, 0) : st.sim_animation) + "_anim")) {
                 const std::string lower = lowercase(st.sim_animation);
-                a.anchor = place_animation(w, *anim, lower); // before the animation changes
-                a.animation = anim;
+                start_sim_animation(w, anim, lower, st.mirrored, st.ik_object);
                 // A plan cut off while repeating loops its last animation;
                 // one cut off after getting into place holds its last pose.
                 a.looping = loop && lower.find("loop") != std::string::npos;
@@ -3701,62 +4446,280 @@ gfx::Mat4 NeighborhoodView::sim_root_world(const Walker& w) const
     if (sim == m_animated_sims.end()) return world;
     const Animation& anim = *w.activity->animation;
     const double t = std::min(w.activity->time, static_cast<double>(anim.seconds()));
-    const RootPlacement r = root_placement(sim->second.rig.skeleton, anim, static_cast<float>(t / Animation::kSecondsPerTick));
+    RootPlacement r = root_placement(sim->second.rig.skeleton, anim, static_cast<float>(t / Animation::kSecondsPerTick));
+    if (w.activity->mirrored) r = mirrored(r);
     return r.found ? world * root_matrix(r) : world;
 }
 
-gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, const std::string& name)
+void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Animation> next, const std::string& name, bool mirrored,
+    int16_t ik_object)
 {
     Activity& a = *w.activity;
-    // A Sim's animations are made relative to where the game has put the
-    // Sim (its routing slot, or a spot it snapped to), and each picks up
-    // where the last left off: clean-start begins at that spot, a chair's
-    // get-out begins on the seat, half a metre in front of it. So each
-    // animation is placed to start where the Sim's root is now.
-    //
-    // The one exception is getting into something from standing: the game
-    // snaps the Sim to the seat (or bed) first, and the get-in ends there,
-    // so it is placed by the object, which puts the Sim exactly on it.
-    const bool with_object = name.size() > 3 && name[1] == '2' && name[2] == 'o';
-    if (!a.placed && with_object && name.find("getin") != std::string::npos) {
-        a.placed = true;
-        // Animations with an object are made facing the other way from the
-        // object's model (its front is its +Y).
-        return m_instances[a.instance].world * gfx::Mat4::rotation_z(3.14159265f) * animation_anchor(w, next, name);
+    // A carry pose ("a2o-plateDinner-carry": the arm holding a plate out)
+    // stays on while the Sim holds something.
+    if (name.ends_with("-carry") && !next->moves_sim_root()) {
+        w.carry = next;
+        log::debug("{}: held that way while carrying", name);
     }
-    if (with_object) a.placed = true;
-    auto sim = m_animated_sims.find(w.model);
-    if (sim == m_animated_sims.end()) return m_instances[w.instance].world;
-    const RootPlacement start = root_placement(sim->second.rig.skeleton, next, 0);
-    const gfx::Mat4 now = sim_root_world(w);
-    if (!start.found) return now;
-    log::debug("{}: starts where the Sim is, ({:.2f}, {:.2f}) facing {:.0f} in its own space", name, start.x, start.y, start.yaw * 57.2958f);
-    return now * root_matrix(start).inverse();
+    // An animation that leaves the Sim's body alone (eating, chewing: arms
+    // and head only) plays over the pose the last one left, from the same
+    // place: a seated Sim stays seated.
+    if (!next->moves_sim_root() && a.animation) {
+        const float length = std::max(a.animation->seconds(), 1e-3f);
+        const float tick = static_cast<float>(std::min(a.time, static_cast<double>(length)) / Animation::kSecondsPerTick);
+        Animation layered = next->over(*a.animation, tick);
+        // (Its spine keyed for an upright Sim: a seated one's root, tipped
+        // back, is stood up so it doesn't lean back through the chair.)
+        // One made for a seated Sim (a dining chair's "DN", a lounge
+        // chair's "LN", "sit") keys its spine from the seated root, as the
+        // game plays it: left on it (stood up, it hunched over).
+        const bool seated = name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos;
+        if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end() && !seated) stand_root_up(sim->second.rig.skeleton, *next, layered);
+        a.animation = std::make_shared<const Animation>(std::move(layered));
+        a.animation_name = name;
+        // It plays left for right as its own script says, whatever the pose
+        // under it does: sipping from a cup held in the right hand while
+        // sat in a chair got into mirrored (animate_sims).
+        a.layer_bones.clear();
+        for (const AnimationChannel& c : next->channels) {
+            if (next->sim_target(c.target)) a.layer_bones.insert(c.name);
+        }
+        a.layer_mirrored = mirrored;
+        lab_animation_started(w, name, sim_root_world(w), true);
+        return;
+    }
+    // (One played over another keeps the other's side, above: a seated
+    // Sim's place is the get-in's.)
+    // Where the last animation has left the Sim's body, before this one's side is taken.
+    const gfx::Mat4 root_before = sim_root_world(w);
+    const bool follows = a.animation != nullptr;
+    a.mirrored = mirrored;
+    a.layer_bones.clear();
+    a.ik_object = ik_object;
+    a.anchor = place_animation(w, *next, name, follows ? &root_before : nullptr); // before the animation changes
+    a.animation = std::move(next);
+    a.animation_name = name;
+    lab_animation_started(w, name, root_before, false);
 }
 
-gfx::Mat4 NeighborhoodView::animation_anchor(const Walker& w, const Animation& animation, const std::string& name)
+std::optional<SimTransform> NeighborhoodView::object_node(int16_t object, uint32_t node_hash, const gfx::Mat4& anchor, bool mirrored)
 {
-    // A Sim's animations with an object are made in their own space, the
-    // object's turned half round: there the object's front is -Y and the Sim
-    // starts at the routing slot in front, facing the object (a Sim's front
-    // is its +Y).
-    auto sim = m_animated_sims.find(w.model);
-    if (sim == m_animated_sims.end()) return {};
-    const SimSkeleton& skeleton = sim->second.rig.skeleton;
-    const RootPlacement start = root_placement(skeleton, animation, 0);
-    const RootPlacement end = root_placement(skeleton, animation, static_cast<float>(animation.duration_ticks));
-    if (!start.found || !end.found) return {};
-    log::debug("{}: root from ({:.2f}, {:.2f}) facing {:.0f} to ({:.2f}, {:.2f}) facing {:.0f}", name, start.x, start.y,
-        start.yaw * 57.2958f, end.x, end.y, end.yaw * 57.2958f);
-    // Some get-ins start where the Sim stands instead (at a slot beside the
-    // object): turn and move them so they end on the object, facing out of it.
-    if (std::hypot(start.x, start.y) < 0.15f && std::hypot(end.x, end.y) > 0.3f && name.find("getin") != std::string::npos) {
-        const float turn = 3.14159265f - end.yaw;
-        const float c = std::cos(turn), s = std::sin(turn);
-        const float ex = c * end.x - s * end.y, ey = s * end.x + c * end.y;
-        return gfx::Mat4::translation(-ex, -ey, 0) * gfx::Mat4::rotation_z(turn);
+    const Pickable* p = pickable_of(object);
+    if (!p) return std::nullopt;
+    std::string error;
+    const auto model = m_models.load(p->resource + "_cres", error);
+    if (!model) return std::nullopt;
+    const auto name = model->node_hashes.find(node_hash);
+    if (name == model->node_hashes.end()) return std::nullopt;
+    const auto node = model->nodes.find(name->second);
+    if (node == model->nodes.end()) return std::nullopt;
+    // Model space -> lot -> the animation's space.
+    const SimTransform n = SimTransform::from(node->second);
+    gfx::Mat4 in_model;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) in_model.m[c * 4 + r] = n.m[r][c];
     }
-    return {};
+    const gfx::Mat4 at = anchor.inverse() * m_lot_world * p->local * in_model;
+    SimTransform out;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) out.m[r][c] = at.m[c * 4 + r];
+    }
+    // A mirrored animation's pose is mirrored after it's posed: the node
+    // as mirrored, so the hand ends up on it.
+    if (mirrored) {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                if ((r == 0) != (c == 0)) out.m[r][c] = -out.m[r][c];
+            }
+        }
+    }
+    return out;
+}
+
+gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, const std::string& name, const gfx::Mat4* root_before)
+{
+    Activity& a = *w.activity;
+    // A social's pair of animations: both from the same place.
+    if (a.shared_anchor) {
+        a.placed = true;
+        return *a.shared_anchor;
+    }
+    // A Sim's animations are played from where the game has the Sim: its
+    // logical place and heading. Each is made to start from there: a
+    // dining chair's get-in from the seat (the script snaps the Sim into
+    // it first), its root half a metre out at the routing slot the Sim
+    // stands on; the get-out from that routing slot (the script snaps the
+    // Sim back to it), its root on the seat.
+    settle_heading(w);
+    const bool with_object = name.size() > 3 && name[1] == '2' && name[2] == 'o';
+    // Steps worked out ahead, and getting up once a script has ended, run
+    // no Snap: snap as the scripts do. (A live script snaps the Sim itself,
+    // when its animations need it: a dining chair's get-in from beside a
+    // chair left out from the table is played from where the Sim stands,
+    // and only then is the Sim snapped into the seat.)
+    const bool scripted = a.thread && !a.thread->done;
+    if (scripted) {
+        // as the script has it
+    } else if (with_object && name.find("getin") != std::string::npos && !w.seated_in) {
+        int16_t into = a.animating;
+        if (!into && m_selected >= 0) {
+            const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+            if (a.object < pickables.size()) into = static_cast<int16_t>(pickables[a.object].object_id);
+        }
+        if (into) snap_into(w, into, 0);
+    } else if (name.find("getout") != std::string::npos && w.seated_in && w.got_in_from) {
+        w.x = (*w.got_in_from)[0];
+        w.y = (*w.got_in_from)[1];
+        w.yaw = (*w.got_in_from)[2];
+        w.seated_in = 0;
+        w.got_in_from.reset();
+    }
+    a.placed = true;
+    // One that follows another with no walk between starts where the last
+    // left the Sim's body: its first frame's root on the last one's last.
+    // (The game's animations of an object are made to run on from each
+    // other so: a bed's get-in ends where its sleep loop starts, each
+    // repeat of the loop where the next starts, and its get-out starts
+    // there too, on the side the Sim got in. Played from the Sim's
+    // logical place and heading instead, the sleep loop's heading offset
+    // turned the Sim another quarter turn each time it repeated, and the
+    // get-out started from whichever side the snap found first.)
+    if (auto sim = m_animated_sims.find(w.model); root_before && next.moves_sim_root() && sim != m_animated_sims.end()) {
+        RootPlacement start = root_placement(sim->second.rig.skeleton, next, 0);
+        if (a.mirrored) start = mirrored(start);
+        if (start.found) {
+            const gfx::Mat4 root = m_lot_world.inverse() * *root_before;
+            const float yaw = std::atan2(-root.m[4], root.m[5]);
+            const gfx::Mat4 anchor = gfx::Mat4::translation(root.m[12], root.m[13], 0) * gfx::Mat4::rotation_z(yaw) * root_matrix(start).inverse();
+            log::debug("{}: runs on from the last animation: played from ({:.2f}, {:.2f}) facing {:.0f}, not ({:.2f}, {:.2f}) facing {:.0f}", name,
+                anchor.m[12], anchor.m[13], std::atan2(-anchor.m[4], anchor.m[5]) * 57.2958f, w.x, w.y, w.yaw * 57.2958f);
+            w.x = anchor.m[12];
+            w.y = anchor.m[13];
+            w.yaw = std::atan2(-anchor.m[4], anchor.m[5]);
+        }
+    } else if (w.seated_in && next.moves_sim_root()) {
+        // The first animation played once the Sim is snapped into a seat
+        // (a toilet's, a dining chair's get-in from where the Sim stands)
+        // is played from the seat turned by its heading offset, so that it
+        // ends facing the way the seat does: "getIn-N" starts behind the
+        // seat and turns the Sim round to sit. (Played from the seat as it
+        // faces, the Sim sat on a toilet backwards.) Afterwards the Sim
+        // faces as the seat does again.
+        const float offset = a.mirrored ? -next.heading_offset : next.heading_offset;
+        if (offset != 0) {
+            log::debug("{}: played from the seat turned {:.0f}, by its heading offset", name, offset * 57.2958f);
+            w.yaw = std::remainder(w.yaw + offset, 6.28318531f);
+        }
+    }
+    // (Mirrored, it turns the other way.)
+    w.pending_turn = a.mirrored ? -next.heading_offset : next.heading_offset;
+    const gfx::Mat4 from = m_lot_world * gfx::Mat4::translation(w.x, w.y, w.z) * gfx::Mat4::rotation_z(w.yaw);
+    // An animation that starts somewhere else than the Sim is now jumps
+    // it there: worth knowing (a Snap the game would have done that we
+    // don't, a global slot), so it shows in the log.
+    if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end()) {
+        RootPlacement start = root_placement(sim->second.rig.skeleton, next, 0);
+        if (a.mirrored) start = mirrored(start);
+        if (start.found) {
+            const gfx::Vec3 at = (m_lot_world.inverse() * from).project({start.x, start.y, 0});
+            const gfx::Mat4 now = m_lot_world.inverse() * sim_root_world(w);
+            const float jump = std::hypot(at.x - now.m[12], at.y - now.m[13]);
+            log::debug("{}{}: played from ({:.2f}, {:.2f}) facing {:.0f}{}; starts {:.2f} from where the Sim is", name,
+                a.mirrored ? " (mirrored)" : "", w.x, w.y, w.yaw * 57.2958f, w.seated_in ? ", in its seat" : "", jump);
+            if (jump > 0.3f && a.animation) log::info("{}: starts {:.2f} away from where the Sim is", name, jump);
+        }
+    }
+    return from;
+}
+
+std::optional<gfx::Mat4> NeighborhoodView::container_slot(const VmObject& holder, const std::string& resource, size_t k)
+{
+    const ObjectDefinition* def = m_definitions.find(holder.guid);
+    const auto bone = def ? container_slot_bone(m_resources, *def, static_cast<int>(k)) : std::nullopt;
+    if (!bone) return std::nullopt;
+    if (bone->empty()) return gfx::Mat4{};
+    std::string error;
+    const auto model = m_models.load(resource + "_cres", error);
+    if (!model) return std::nullopt;
+    const auto node = model->nodes.find(*bone);
+    if (node == model->nodes.end()) return std::nullopt;
+    const sg::Transform& t = node->second;
+    return gfx::Mat4::translation(t.t[0], t.t[1], t.t[2]) * gfx::Mat4::rotation(t.q[0], t.q[1], t.q[2], t.q[3]);
+}
+
+std::optional<std::array<float, 2>> NeighborhoodView::slot_place(int16_t object, int slot)
+{
+    const Pickable* p = pickable_of(object);
+    const auto o = m_vm_objects.find(object);
+    if (!p || o == m_vm_objects.end()) return std::nullopt;
+    const auto on = container_slot(o->second, p->resource, static_cast<size_t>(std::max(slot, 0)));
+    const gfx::Mat4 at = on ? p->local * *on : p->local;
+    return std::array<float, 2>{at.m[12], at.m[13]};
+}
+
+std::optional<std::array<float, 3>> NeighborhoodView::slot_seat(int16_t object, int slot)
+{
+    const Pickable* p = pickable_of(object);
+    const auto o = m_vm_objects.find(object);
+    if (!p || o == m_vm_objects.end()) return std::nullopt;
+    gfx::Mat4 at = p->local;
+    // The slot where the object's model has it now: a chair a get-in left
+    // pulled out from the table carries its seat with it (the game keeps a
+    // Sim in a slot on the slot's joint as the object is posed).
+    bool posed = false;
+    const ObjectDefinition* def = m_definitions.find(o->second.guid);
+    const auto bone = def ? container_slot_bone(m_resources, *def, std::max(slot, 0)) : std::nullopt;
+    if (bone && !bone->empty() && m_selected >= 0) {
+        const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id)) << 32 | p->offset;
+        if (const auto a = m_animated_objects.find(key); a != m_animated_objects.end() && a->second.animation) {
+            const AnimatedObject& ao = a->second;
+            if (const int b = ao.skeleton.find(*bone); b >= 0) {
+                const double length = std::max(ao.animation->seconds(), 1e-3f);
+                const double t = ao.loop ? std::fmod(ao.time, length) : std::min(ao.time, length);
+                auto world = pose_skeleton(ao.skeleton, *ao.animation, static_cast<float>(t / Animation::kSecondsPerTick), Animation::Skeletons::Object);
+                if (ao.mirrored) mirror_pose(ao.skeleton, world);
+                if (static_cast<size_t>(b) < world.size()) {
+                    gfx::Mat4 in_model;
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 4; ++c) in_model.m[c * 4 + r] = world[static_cast<size_t>(b)].m[r][c];
+                    }
+                    at = p->local * in_model;
+                    posed = true;
+                }
+            }
+        }
+    }
+    if (!posed) {
+        const auto on = container_slot(o->second, p->resource, static_cast<size_t>(std::max(slot, 0)));
+        if (on) at = p->local * *on;
+    }
+    return std::array<float, 3>{at.m[12], at.m[13], std::atan2(at.m[1], at.m[0])};
+}
+
+bool NeighborhoodView::snap_into(Walker& w, int16_t object, int slot)
+{
+    settle_heading(w);
+    const auto seat = slot_seat(object, slot);
+    if (!seat) return false;
+    if (!w.seated_in) w.got_in_from = std::array<float, 3>{w.x, w.y, w.yaw};
+    const float from_x = w.x, from_y = w.y, from_yaw = w.yaw;
+    w.seated_in = object;
+    // Into the slot, facing as it does: a Sim sits square in its chair
+    // whichever side it came in from.
+    log::debug("Snapped into {} (slot {}) at ({:.2f}, {:.2f}), facing {:.0f} (was {:.0f})", object, slot, (*seat)[0], (*seat)[1], (*seat)[2] * 57.2958f, w.yaw * 57.2958f);
+    w.x = (*seat)[0];
+    w.y = (*seat)[1];
+    w.yaw = (*seat)[2];
+    lab_snapped(w, object, slot, from_x, from_y, from_yaw);
+    return true;
+}
+
+void NeighborhoodView::settle_heading(Walker& w)
+{
+    if (w.pending_turn == 0) return;
+    // (The animations' heading offsets turn the other way from our yaw.)
+    w.yaw = std::remainder(w.yaw - w.pending_turn, 6.28318531f);
+    w.pending_turn = 0;
 }
 
 void NeighborhoodView::end_activity(Walker& w)
@@ -3766,8 +4729,16 @@ void NeighborhoodView::end_activity(Walker& w)
     w.activity.reset();
     w.action.clear();
     if (m_selected >= 0) {
-        const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
-        if (a.object < pickables.size()) reset_object_pose(pickables[a.object].offset);
+        // The object stays as its last animation left it (a chair pushed
+        // back in by its get-out), unless it was stopped halfway.
+        const int32_t lot = m_lots[static_cast<size_t>(m_selected)].id;
+        const auto& pickables = m_lot_pickables[lot];
+        if (a.object < pickables.size()) {
+            const auto it = m_animated_objects.find(static_cast<uint64_t>(static_cast<uint32_t>(lot)) << 32 | pickables[a.object].offset);
+            const bool finished = it != m_animated_objects.end() && it->second.animation && !it->second.loop &&
+                it->second.time >= it->second.animation->seconds();
+            if (!finished) reset_object_pose(pickables[a.object].offset);
+        }
     }
     // Stay where the last animation left the Sim (standing up from a chair
     // ends in front of it) if that's near where it stood; else go back there.
@@ -3782,6 +4753,11 @@ void NeighborhoodView::end_activity(Walker& w)
         // (Standing up from a chair can end just inside the chair's own
         // tile, which isn't walkable; paths start from there all the same.)
         const float moved = std::hypot(x - w.x, y - w.y);
+        // Out of any seat it was snapped into, as far as the scripts know too.
+        if (w.seated_in) m_vm.contain(static_cast<int16_t>(w.object_id), 0, -1);
+        w.seated_in = 0;
+        w.got_in_from.reset();
+        w.pending_turn = 0;
         if (inside && (moved < 1.5f || (moved < 6.0f && m_walk_map.walkable(w.level, static_cast<int>(x), static_cast<int>(y))))) {
             w.x = x;
             w.y = y;
@@ -3793,13 +4769,18 @@ void NeighborhoodView::end_activity(Walker& w)
     if (w.queued) {
         const Walker::Queued next = std::move(*w.queued);
         w.queued.reset();
-        if (next.walk) walk_to(w, next.level, next.x, next.y);
-        else go_to_object(next.object, next.action, next.tree, static_cast<int>(&w - m_walkers.data()), next.args);
+        start_queued(w, next);
     }
 }
 
 void NeighborhoodView::advance_activities(double dt, double game_hours)
 {
+    // Lockouts wear off as the game ticks (30 a second).
+    m_lockout_ticks += dt * 30.0;
+    if (const int ticks = static_cast<int>(m_lockout_ticks); ticks > 0) {
+        m_lockout_ticks -= ticks;
+        SimAntics::count_down_lockouts(m_vm_objects, ticks);
+    }
     for (Walker& w : m_walkers) {
         // Needs move as interactions set them changing.
         if (auto o = m_vm_objects.find(static_cast<int16_t>(w.object_id)); o != m_vm_objects.end() && o->second.motives_known) {
@@ -3924,7 +4905,41 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
     }
 }
 
-bool NeighborhoodView::play_object_animation(size_t offset, const std::string& resource, const std::string& name, bool loop)
+const std::string& NeighborhoodView::skeleton_name(const std::string& resource)
+{
+    auto it = m_skeleton_names.find(resource);
+    if (it != m_skeleton_names.end()) return it->second;
+    std::string name, error;
+    if (auto d = m_resources.read(key_from_name(resource + "_cres", group_ids::Scenegraph, type_ids::ScenegraphCres), error)) {
+        if (auto c = sg::Collection::parse(*d, error)) {
+            const SimSkeleton skeleton = SimSkeleton::from(*c);
+            if (!skeleton.bones.empty()) name = skeleton.bones.front().name;
+        }
+    }
+    return m_skeleton_names.emplace(resource, std::move(name)).first->second;
+}
+
+const NeighborhoodView::Pickable* NeighborhoodView::animated_object(const Pickable* named, const std::string& name, const Walker& w)
+{
+    const auto anim = animation(name + "_anim");
+    if (!anim || anim->targets.empty()) return named;
+    auto moves = [&](const Pickable* p) { return p && anim->target_named(skeleton_name(p->resource)) >= 0; };
+    if (moves(named)) return named;
+    for (const auto& [id, holder] : m_script_held) {
+        if (holder != static_cast<int16_t>(w.object_id)) continue;
+        if (const Pickable* held = pickable_of(id); moves(held)) return held;
+    }
+    return named;
+}
+
+bool NeighborhoodView::play_object_animation(size_t offset, const std::string& resource, const std::string& name, bool loop, bool mirrored)
+{
+    const bool played = start_object_animation(offset, resource, name, loop, mirrored);
+    lab_object_animation(offset, resource, name, played, loop, mirrored);
+    return played;
+}
+
+bool NeighborhoodView::start_object_animation(size_t offset, const std::string& resource, const std::string& name, bool loop, bool mirrored)
 {
     if (m_selected < 0) return false;
     const size_t instance = m_lot_contents_start + offset;
@@ -3962,6 +4977,8 @@ bool NeighborhoodView::play_object_animation(size_t offset, const std::string& r
     a.animation = anim;
     a.time = 0;
     a.loop = loop;
+    a.mirrored = mirrored;
+    a.name = name;
     a.settled = false;
     return true;
 }
@@ -4003,7 +5020,7 @@ void NeighborhoodView::animate_objects(double dt)
             t = length;
             a.settled = true; // hold the last pose (an open door stays open)
         }
-        const auto deltas = object_joint_deltas(a.skeleton, *a.animation, static_cast<float>(t / Animation::kSecondsPerTick));
+        const auto deltas = object_joint_deltas(a.skeleton, *a.animation, static_cast<float>(t / Animation::kSecondsPerTick), a.mirrored);
         for (size_t m = 0; m < a.rest.meshes.size() && m < a.posed.meshes.size(); ++m) {
             if (a.rest.meshes[m].joints.empty()) continue;
             pose_object_mesh(a.rest.meshes[m], deltas, a.posed.meshes[m]);
@@ -4012,12 +5029,23 @@ void NeighborhoodView::animate_objects(double dt)
     }
 }
 
+bool NeighborhoodView::is_archway(const std::string& resource)
+{
+    if (!m_archway_models) {
+        m_archway_models = load_archway_models(m_resources);
+        log::info("Catalog: {} archway models", m_archway_models->size());
+    }
+    const std::string lower = lowercase(resource);
+    return m_archway_models->contains(lower) || lower.find("archway") != std::string::npos;
+}
+
 void NeighborhoodView::update_doors()
 {
     if (m_selected < 0) return;
     auto doors = m_lot_doors.find(m_lots[static_cast<size_t>(m_selected)].id);
     if (doors == m_lot_doors.end()) return;
     for (Door& d : doors->second) {
+        if (is_archway(d.resource)) continue; // nothing to open, nothing to hear
         // The doorway's middle: two-tile doors reach a tile along their +x.
         const float c = std::cos(d.yaw), s = std::sin(d.yaw);
         const float mx = d.x + (d.two_tile ? 0.5f * c : 0.0f), my = d.y + (d.two_tile ? 0.5f * s : 0.0f);
@@ -4062,6 +5090,7 @@ void NeighborhoodView::run_script_events(Walker& w, const Animation& animation, 
         if (std::from_chars(number.data(), number.data() + number.size(), event).ec != std::errc{}) continue;
         // The bone it names for what it snaps: "auSkel:__R_Hand_grip__" is the Sim's right hand.
         m_event_bone.clear();
+        m_event_pose = e.value("snapObjectPose");
         const std::string target = e.value("snapTargetSlot");
         if (const size_t colon = target.find(':'); colon != std::string::npos && lowercase(target.substr(0, colon)) == "auskel") {
             std::string bone = target.substr(colon + 1);
@@ -4071,10 +5100,34 @@ void NeighborhoodView::run_script_events(Walker& w, const Animation& animation, 
         }
         const auto parts = m_vm.run_event(t, static_cast<int16_t>(event));
         m_event_bone.clear();
+        m_event_pose.clear();
         for (const SimAntics::PlanStep& st : parts) {
-            const Pickable* p = pickable_of(st.object);
-            if (p && !st.object_animation.empty()) play_object_animation(p->offset, p->resource, st.object_animation);
+            const Pickable* p = st.object_animation.empty() ? nullptr : animated_object(pickable_of(st.object), st.object_animation, w);
+            if (p) play_object_animation(p->offset, p->resource, st.object_animation, false, st.mirrored);
         }
+    }
+}
+
+void NeighborhoodView::place_contents(int16_t id, const gfx::Mat4& local, int level, int depth)
+{
+    auto o = m_vm_objects.find(id);
+    if (o == m_vm_objects.end() || o->second.slot_contents.empty() || depth > 4 || m_script_lot == 0) return;
+    const Pickable* holder = pickable_of(id);
+    auto& pickables = m_lot_pickables[m_script_lot];
+    auto& contents = m_lot_contents[m_script_lot];
+    auto& levels = m_lot_levels[m_script_lot];
+    for (size_t k = 0; k < o->second.slot_contents.size(); ++k) {
+        const int16_t child = o->second.slot_contents[k];
+        auto shown = m_script_pickables.find(child);
+        if (!child || shown == m_script_pickables.end() || shown->second >= pickables.size()) continue;
+        const auto on = holder ? container_slot(o->second, holder->resource, k) : std::nullopt;
+        const gfx::Mat4 placed = on ? local * *on : local;
+        Pickable& p = pickables[shown->second];
+        p.local = placed;
+        if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * placed;
+        if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) m_instances[instance].world = m_lot_world * placed;
+        if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = level;
+        place_contents(child, placed, level, depth + 1);
     }
 }
 
@@ -4087,6 +5140,7 @@ void NeighborhoodView::place_held_objects(const Walker& w, const SimSkeleton& sk
         if (holder != static_cast<int16_t>(w.object_id)) continue;
         auto shown = m_script_pickables.find(id);
         if (shown == m_script_pickables.end() || shown->second >= pickables.size()) continue;
+        // In the hand it was put in (place_script_object).
         const auto bone_name = m_script_held_bone.find(id);
         int bone = bone_name != m_script_held_bone.end() ? skeleton.find(bone_name->second) : -1;
         if (bone < 0) bone = skeleton.find("r_hand");
@@ -4096,11 +5150,14 @@ void NeighborhoodView::place_held_objects(const Walker& w, const SimSkeleton& sk
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 4; ++c) at.m[c * 4 + r] = t.m[r][c];
         }
+        // (Held as the grip is turned: the object's own animation, its
+        // carry pose, turns it in the hand.)
         const gfx::Mat4 world = m_instances[w.instance].world * at;
         Pickable& p = pickables[shown->second];
         p.local = m_lot_world.inverse() * world;
         if (p.offset < contents.size()) contents[p.offset].world = world;
         if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) m_instances[instance].world = world;
+        place_contents(id, p.local, w.level);
     }
 }
 
@@ -4143,12 +5200,12 @@ const std::vector<std::pair<uint32_t, std::vector<std::string>>>& NeighborhoodVi
     return m_animation_lists;
 }
 
-void NeighborhoodView::prefer_front_get_in(const Walker& w, SimAntics::Plan& plan)
+void NeighborhoodView::match_get_in(const Walker& w, SimAntics::Plan& plan, int16_t object)
 {
-    // The game picks a get-in by the routing slot the Sim reached and what is
-    // around the object (a dining chair at a table is pulled out and scooted
-    // in; one in the way is left out). Sims here walk up to the front, so use
-    // the object's get-in that starts there.
+    // The game picks a get-in by the routing slot the Sim reached: a dining
+    // chair has one from in front, one from each side and one from behind.
+    // Each is played from the seat, turned the way the Sim faces, and
+    // starts at its slot: take the one that starts nearest the Sim.
     auto sim = m_animated_sims.find(w.model);
     if (sim == m_animated_sims.end()) return;
     const SimSkeleton& skeleton = sim->second.rig.skeleton;
@@ -4156,11 +5213,23 @@ void NeighborhoodView::prefer_front_get_in(const Walker& w, SimAntics::Plan& pla
         const std::string lower = lowercase(st.sim_animation);
         const size_t at = lower.find("-getin");
         if (!lower.starts_with("a2o-") || at == std::string::npos) continue;
+        // Where it stands and faces, and the seat (where a script's Snap
+        // Into put the Sim already, or the object's first container slot).
+        float sx = w.x, sy = w.y, syaw = w.yaw;
+        std::optional<std::array<float, 2>> seat;
+        if (w.seated_in && w.got_in_from) {
+            seat = std::array<float, 2>{w.x, w.y};
+            sx = (*w.got_in_from)[0], sy = (*w.got_in_from)[1];
+        } else {
+            seat = slot_place(st.object ? st.object : object, 0);
+        }
+        if (!seat) continue;
+        const float c = std::cos(syaw), s = std::sin(syaw);
         const std::string prefix = lower.substr(0, at + 6);
         for (const auto& [group, names] : animation_lists()) {
             if (std::find(names.begin(), names.end(), lower) == names.end()) continue;
             int best = -1;
-            float best_score = 0.5f; // no worse than this
+            float best_score = 1e9f;
             for (size_t i = 0; i < names.size(); ++i) {
                 const std::string& n = names[i];
                 if (!n.starts_with(prefix)) continue;
@@ -4172,8 +5241,8 @@ void NeighborhoodView::prefer_front_get_in(const Walker& w, SimAntics::Plan& pla
                 if (!anim) continue;
                 const RootPlacement start = root_placement(skeleton, *anim, 0);
                 if (!start.found) continue;
-                // In front of the object (its -Y in the animation's space), facing it.
-                const float score = std::abs(start.x) + std::abs(start.y + 0.6f) + std::abs(std::remainder(start.yaw, 6.28318531f));
+                const float wx = (*seat)[0] + c * start.x - s * start.y, wy = (*seat)[1] + s * start.x + c * start.y;
+                const float score = std::hypot(wx - sx, wy - sy) + 0.3f * std::abs(std::remainder(start.yaw, 6.28318531f));
                 if (score < best_score) {
                     best = static_cast<int>(i);
                     best_score = score;
@@ -4181,7 +5250,7 @@ void NeighborhoodView::prefer_front_get_in(const Walker& w, SimAntics::Plan& pla
             }
             if (best >= 0 && names[static_cast<size_t>(best)] != lower) {
                 const std::string name = text_entry(group, 0x81, static_cast<uint16_t>(best));
-                log::debug("Getting in from the front: {} instead of {}", name, st.sim_animation);
+                log::debug("Getting in from where the Sim stands: {} instead of {} ({:.2f} off)", name, st.sim_animation, best_score);
                 st.sim_animation = name;
                 const std::string o = text_entry(group, 0x86, static_cast<uint16_t>(best));
                 st.object_animation = o.empty() || o == "-" || o == "." ? std::string{} : o;

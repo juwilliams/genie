@@ -1,6 +1,7 @@
 #include "content/sim_animation.h"
 
 #include "content/binary_reader.h"
+#include "content/hash.h"
 
 #include <algorithm>
 #include <cctype>
@@ -129,10 +130,77 @@ float Animation::walk_speed() const
     return feet > 0 ? total / feet : 0.0f;
 }
 
-const AnimationChannel* Animation::find(std::string_view node, int attribute, size_t component_count) const
+bool Animation::sim_target(int target) const
+{
+    if (target < 0 || static_cast<size_t>(target) >= targets.size()) return false;
+    std::string t = targets[static_cast<size_t>(target)];
+    for (char& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return t == "auskel" || t == "*" || t.ends_with("blends");
+}
+
+bool Animation::moves_sim_root() const
+{
+    return find("root_rot", AnimationChannel::Rotation, 3, Skeletons::Sim) || find("root_trans", AnimationChannel::Position, 3, Skeletons::Sim);
+}
+
+Animation Animation::over(const Animation& base, float base_tick) const
+{
+    Animation out = *this;
+    // The Sim's body target in this animation, for the channels it gains.
+    int body = 0;
+    for (size_t t = 0; t < targets.size(); ++t) {
+        if (same_name(targets[t], "auskel")) body = static_cast<int>(t);
+    }
+    for (const AnimationChannel& c : base.channels) {
+        if (!base.sim_target(c.target) || !same_name(base.targets[static_cast<size_t>(c.target)], "auskel")) continue;
+        const bool moved = std::any_of(channels.begin(), channels.end(), [&](const AnimationChannel& mine) {
+            return mine.attribute == c.attribute && same_name(mine.name, c.name) && sim_target(mine.target);
+        });
+        if (moved) continue;
+        AnimationChannel held = c;
+        held.target = body;
+        for (size_t k = 0; k < held.components.size(); ++k) held.components[k] = {{0.0f, c.sample(k, base_tick)}};
+        out.channels.push_back(std::move(held));
+    }
+    return out;
+}
+
+Animation Animation::with(const Animation& overlay, bool replace) const
+{
+    Animation out = *this;
+    int body = 0;
+    for (size_t t = 0; t < targets.size(); ++t) {
+        if (same_name(targets[t], "auskel")) body = static_cast<int>(t);
+    }
+    for (const AnimationChannel& c : overlay.channels) {
+        if (!overlay.sim_target(c.target) || !same_name(overlay.targets[static_cast<size_t>(c.target)], "auskel")) continue;
+        auto mine = std::find_if(out.channels.begin(), out.channels.end(), [&](const AnimationChannel& m) {
+            return m.attribute == c.attribute && same_name(m.name, c.name) && out.sim_target(m.target);
+        });
+        if (mine != out.channels.end() && !replace) continue;
+        AnimationChannel added = c;
+        added.target = body;
+        if (mine != out.channels.end()) *mine = std::move(added);
+        else out.channels.push_back(std::move(added));
+    }
+    return out;
+}
+
+int Animation::target_named(std::string_view skeleton) const
+{
+    for (size_t t = 0; t < targets.size(); ++t) {
+        if (same_name(targets[t], skeleton)) return static_cast<int>(t);
+    }
+    return -1;
+}
+
+const AnimationChannel* Animation::find(std::string_view node, int attribute, size_t component_count, Skeletons which, int target) const
 {
     for (const AnimationChannel& c : channels) {
-        if (c.attribute == attribute && c.components.size() >= component_count && same_name(c.name, node)) return &c;
+        if (c.attribute != attribute || c.components.size() < component_count || !same_name(c.name, node)) continue;
+        if (target >= 0 && c.target != target) continue;
+        if (which != Skeletons::Any && sim_target(c.target) != (which == Skeletons::Sim)) continue;
+        return &c;
     }
     return nullptr;
 }
@@ -176,30 +244,43 @@ std::optional<Animation> Animation::parse(std::span<const uint8_t> data, std::st
     a.duration_ticks = r.u16();
     const int targets = r.u16();
     r.u16(); // events
-    r.skip(2 + 4 + 16 + 9 * 4); // string length and version; flags, priority, locomotion, tag length; reserved; locomotion values
+    r.skip(2); // data string length, version
+    a.flags = r.u8();
+    a.priority = r.u8();
+    a.locomotion_type = r.u8();
+    r.skip(1 + 16); // skeleton tag length; reserved
+    a.heading_offset = r.f32();
+    a.locomotion_distance = r.f32();
+    r.skip(3 * 4); // cycle portion done, stride length, stride velocity
+    a.velocity = r.f32();
+    a.turn_rotation = r.f32();
+    r.skip(2 * 4); // pre-stretch factor, root stretch displacement
     size_t start = r.pos();
     r.c_string(); // skeleton tag
     r.c_string(); // data string
     skip_padding(r, start);
 
-    std::vector<int> channel_counts(static_cast<size_t>(targets));
+    std::vector<int> channel_counts(static_cast<size_t>(targets)), chain_counts(static_cast<size_t>(targets));
     for (int i = 0; i < targets && r.ok(); ++i) {
         r.skip(8);
         r.u16(); // animation type
         channel_counts[static_cast<size_t>(i)] = r.u16();
-        r.skip(1 + 1 + 2 + 12); // IK chains, channel type, tag length, reserved
+        chain_counts[static_cast<size_t>(i)] = r.u8();
+        r.skip(1 + 2 + 12); // channel type, tag length, reserved
     }
     start = r.pos();
-    for (int i = 0; i < targets && r.ok(); ++i) r.c_string();
+    for (int i = 0; i < targets && r.ok(); ++i) a.targets.push_back(r.c_string());
     skip_padding(r, start);
 
     std::vector<uint32_t> flags;
+    std::vector<int> owners;
     for (int i = 0; i < targets && r.ok(); ++i) {
         for (int j = 0; j < channel_counts[static_cast<size_t>(i)] && r.ok(); ++j) {
             r.skip(8);
             r.u32(); // name hash
             r.u32();
             flags.push_back(r.u32());
+            owners.push_back(i);
             r.u32();
         }
     }
@@ -208,6 +289,7 @@ std::optional<Animation> Animation::parse(std::span<const uint8_t> data, std::st
         return std::nullopt;
     }
     a.channels.resize(flags.size());
+    for (size_t c = 0; c < a.channels.size(); ++c) a.channels[c].target = owners[c];
     start = r.pos();
     for (auto& c : a.channels) c.name = r.c_string();
     skip_padding(r, start);
@@ -243,7 +325,91 @@ std::optional<Animation> Animation::parse(std::span<const uint8_t> data, std::st
         return std::nullopt;
     }
     a.events = parse_animation_events(data);
+    // The IK chains follow the keys (as OpenTS2 reads them): each target's
+    // chains, then each chain's targets. Every name hash is followed by a
+    // zero byte.
+    {
+        BinaryReader ik = r;
+        auto hash = [&] {
+            const uint32_t h = ik.u32();
+            ik.u8();
+            return h;
+        };
+        for (int t = 0; t < targets && ik.ok(); ++t) {
+            for (int c = 0; c < chain_counts[static_cast<size_t>(t)] && ik.ok(); ++c) {
+                Animation::IkChain chain;
+                ik.skip(8);
+                chain.target = ik.u16();
+                chain.targets.resize(std::min<size_t>(ik.u16(), 16));
+                chain.name = hash();
+                chain.name_mirror = hash();
+                chain.strategy = ik.u32();
+                chain.begin = hash();
+                chain.begin_mirror = hash();
+                chain.end = hash();
+                chain.end_mirror = hash();
+                chain.twist = hash();
+                chain.twist_bone = hash();
+                chain.twist_bone_mirror = hash();
+                chain.weight = hash();
+                ik.u32();
+                chain.target = t;
+                a.ik_chains.push_back(std::move(chain));
+            }
+        }
+        for (Animation::IkChain& chain : a.ik_chains) {
+            for (Animation::IkTarget& g : chain.targets) {
+                ik.skip(8 + 2 + 2);
+                g.type = ik.u8();
+                g.bone = hash();
+                g.bone_mirror = hash();
+                g.rotation = hash();
+                g.rotation2 = hash();
+                g.translation = hash();
+                g.contact = hash();
+            }
+        }
+        if (!ik.ok()) a.ik_chains.clear();
+    }
+    // The IK chains follow the keys. Each hand target in them reads: a
+    // byte (1 when it is keyed from a joint), that joint's hash twice (the
+    // second for the mirrored animation), then the target, its turn, the
+    // target again and its weight, each hash followed by a zero.
+    {
+        std::vector<std::pair<uint32_t, const std::string*>> hands;
+        for (const AnimationChannel& c : a.channels) {
+            if (c.name.find("control") == std::string::npos || c.name.ends_with("rot") || c.name.ends_with("_a")) continue;
+            const uint32_t h = crc32_mpeg2(c.name);
+            if (std::none_of(hands.begin(), hands.end(), [&](const auto& x) { return x.first == h; })) hands.push_back({h, &c.name});
+        }
+        auto u32 = [&](size_t at) {
+            return static_cast<uint32_t>(data[at]) | static_cast<uint32_t>(data[at + 1]) << 8 | static_cast<uint32_t>(data[at + 2]) << 16 |
+                   static_cast<uint32_t>(data[at + 3]) << 24;
+        };
+        for (size_t p = r.pos(); !hands.empty() && p + 30 <= data.size(); ++p) {
+            if (data[p] > 1 || data[p + 5] || data[p + 10] || data[p + 15] || data[p + 20] || data[p + 25]) continue;
+            const uint32_t goal = u32(p + 11);
+            if (goal != u32(p + 21)) continue;
+            auto it = std::find_if(hands.begin(), hands.end(), [&](const auto& x) { return x.first == goal; });
+            if (it == hands.end()) continue;
+            const uint32_t joint = data[p] ? u32(p + 1) : 0;
+            if (joint) a.target_frames.push_back({*it->second, joint});
+            hands.erase(it);
+            p += 29;
+        }
+    }
     return a;
+}
+
+uint32_t Animation::target_frame(std::string_view target) const
+{
+    for (const auto& [name, joint] : target_frames) {
+        if (name.size() == target.size() && std::equal(name.begin(), name.end(), target.begin(), [](char x, char y) {
+                return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+            }))
+            return joint;
+    }
+    return 0;
 }
 
 std::string AnimationEvent::value(std::string_view key) const

@@ -34,7 +34,12 @@ constexpr uint32_t kBuyPanel = 0x49060004;
 constexpr uint32_t kBuildPanel = 0x49060003;
 // The group of Build mode's tool pictures (userToolProxies.txt, walls.txt).
 constexpr uint32_t kToolThumbnailGroup = 0x499DB772;
+// The Smooth Terrain Tool has no picture in ui.package: one is drawn for it.
+constexpr uint32_t kSmoothToolThumbnail = 0xe92613FF;
 // The puck's buttons.
+// The Wall Display button: four buttons in one place (walls down, cutaway,
+// up, roof), and the flyout of the four that a click on it opens.
+constexpr uint32_t kWallsButton = 0x00001100, kWallsFlyout = 0x00004000;
 constexpr uint32_t kLiveButton = 0x37d97b25, kBuyButton = 0x67d97b2a, kBuildButton = 0x77d97b28, kOptionsButton = 0x67d97b2f,
                    kStoryButton = 0x27d97b2d, kSnapshotButton = 0x00006000, kVideoButton = 0x00005000;
 
@@ -181,7 +186,11 @@ bool build_shows(const BuyItem& it, uint32_t category, uint32_t sub)
         if (sub == 0xb930) return it.kind == K::Roof;
         if (sub == 0) return (it.kind == K::Tool && it.tool.starts_with("roof:")) || it.kind == K::Roof;
         return false;
-    case 0xa700: return (sub == 0 || sub == 0xb720) && it.kind == K::Tool && (it.tool == "raise" || it.tool == "lower" || it.tool == "level");
+    case 0xa200: return it.kind == K::Tool && (it.tool == "foundation" || it.tool == "deck" || it.tool == "pool");
+    case 0xa700:
+        if (it.kind == K::TerrainPaint) return sub == 0 || sub == 0xb730;
+        if (it.kind == K::Tool && it.tool == "water") return sub == 0 || sub == 0xb740;
+        return (sub == 0 || sub == 0xb720) && it.kind == K::Tool && (it.tool == "raise" || it.tool == "lower" || it.tool == "level" || it.tool == "smooth");
     case 0xa800: {
         const uint16_t bits = sub == 0xb820 ? 0x01 : sub == 0xb830 ? 0x02 : sub == 0xb840 ? 0x04 : 0x07;
         return object(build_type::Garden, bits);
@@ -377,13 +386,15 @@ bool LiveHud::load(std::string& error)
     }
     if (m_relations) {
         show(m_relations->find(0x00002000), false);
-        // The collapsed panel's background with its cap ends.
+        // The collapsed panel's background as the layout has it: the left end
+        // with its tab (0x10A1), the middle and the rounded right end (0x1003).
         show(m_relations->find(0x00001001), false);
-        show(m_relations->find(0x00001003), false);
+        show(m_relations->find(0x000010a3), false);
+        show(m_relations->find(0x00001003), true);
     }
 
     // The puck: the walls flyout opens on demand only.
-    if (ui::Element* flyout = m_puck->find(0x00004000)) show(flyout, false);
+    show_wall_display();
 
     // The Sim panel: the collapsed state, without the Wants and Fears panel.
     for (const char* hidden : {"Front Cap - Expanded", "End Cap - Expanded - No SubPanel", "End Cap - Expanded - SubPanel",
@@ -399,6 +410,47 @@ bool LiveHud::load(std::string& error)
     }
     m_panel->set_custom_draw([this](const ui::Element& e, float x, float y, float w, float h) { draw_meter(e, x, y, w, h); });
     m_needs->set_custom_draw([this](const ui::Element& e, float x, float y, float w, float h) { draw_meter(e, x, y, w, h); });
+    // The wants and fears in their panel.
+    m_wants_panel = std::make_unique<WantsPanel>(m_renderer, m_resources, m_font, m_styles, m_language);
+    m_wants_panel->set_sound_handler(m_sound);
+    m_wants_panel->set_loop_handlers(m_loop_start, m_loop_stop);
+    m_wants_panel->set_sim_lookup([this](const std::filesystem::path& character) { return sim_name(character); },
+        [this](const std::filesystem::path& character, int& w, int& h, std::vector<uint8_t>& rgba) {
+            const Portrait* p = portrait(character);
+            if (!p || p->rgba.empty()) return false;
+            w = p->width;
+            h = p->height;
+            rgba = p->rgba;
+            return true;
+        });
+    // Wants about an object with no icon of their own show the object.
+    m_wants_panel->set_model_picture([this](const std::string& model, int size, std::vector<uint8_t>& rgba) {
+        if (!m_thumbnailer) return false;
+        BuyItem item;
+        item.kind = BuyItem::Kind::Object;
+        item.model = model;
+        return m_thumbnailer(item, size, rgba);
+    });
+    if (std::string wants_error; !m_wants_panel->load(wants_error)) {
+        log::warn("Wants and Fears panel unavailable: {}", wants_error);
+        m_wants_panel.reset();
+    }
+    // The family tree popup; without it the Family Tree button does nothing.
+    m_family_tree = std::make_unique<FamilyTreePopup>(m_renderer, m_resources, m_font, m_styles, m_language);
+    m_family_tree->set_sound_handler(m_sound);
+    m_family_tree->set_lookups([this](const std::filesystem::path& character) { return sim_name(character); },
+        [this](const std::filesystem::path& character, int& w, int& h, std::vector<uint8_t>& rgba) {
+            const Portrait* p = portrait(character);
+            if (!p || p->rgba.empty()) return false;
+            w = p->width;
+            h = p->height;
+            rgba = p->rgba;
+            return true;
+        });
+    if (std::string tree_error; !m_family_tree->load(tree_error)) {
+        log::warn("Family tree unavailable: {}", tree_error);
+        m_family_tree.reset();
+    }
     m_loaded = true;
     log::info("Live mode panels: puck {}, Sim panel {}, Needs {} elements", m_puck->stats().elements, m_panel->stats().elements,
         m_needs->stats().elements);
@@ -466,6 +518,15 @@ void LiveHud::update(const NeighborhoodView::HudInfo& info)
 {
     if (!m_loaded) return;
     m_info = info;
+    if (m_wants_panel) m_wants_panel->update(info.wants, info.wants_owner, info.female);
+    // A new Sim has no character file to read a portrait from: its head
+    // shot comes with it, under the name that stands for it.
+    auto seed = [&](const std::filesystem::path& key, const std::shared_ptr<const std::vector<uint8_t>>& image) {
+        if (!image || image->size() != 64 * 64 * 4 || m_portraits.contains(key)) return;
+        m_portraits[key] = std::make_shared<Portrait>(Portrait{64, 64, *image});
+    };
+    seed(info.character, info.portrait);
+    for (const auto& f : info.family) seed(f.character, f.portrait);
 
     // Buy mode: the catalog page's pictures (a few a frame, drawn before
     // the panel), and the description of the object under the mouse.
@@ -477,8 +538,10 @@ void LiveHud::update(const NeighborhoodView::HudInfo& info)
     } else {
         show_product(std::nullopt);
     }
+    update_queue();
 
     if (ui::Element* funds = m_puck->find(0x00003000)) m_puck->set_text(funds, info.funds ? money(*info.funds) : "");
+    show_wall_display();
     // The mode's button stays down, and Options' while it's open.
     m_puck->set_latched(m_puck->find(kLiveButton), m_mode == Mode::Live && !m_options_open);
     m_puck->set_latched(m_puck->find(kBuyButton), m_mode == Mode::Buy && !m_options_open);
@@ -777,7 +840,10 @@ void LiveHud::fill_relations()
         const bool friends = (r.flags & 0x30) != 0;
         if ((r.flags & 0x8000) == 0 && r.lifetime == 0 && r.daily == 0) continue; // never met
         if (m_relation_filter == Filter::Friends && !friends) continue;
-        if ((m_relation_filter == Filter::Household || m_relation_filter == Filter::Family) && !r.household) continue;
+        if (m_relation_filter == Filter::Household && !r.household) continue;
+        // Family: anyone related to them (parents, children, brothers and
+        // sisters, spouse, ...), living with them or not.
+        if (m_relation_filter == Filter::Family && r.family == 0 && !r.household) continue;
         shown.push_back(i);
     }
     const int pages = std::max<int>(1, static_cast<int>((shown.size() + kRelationColumns - 1) / kRelationColumns));
@@ -843,6 +909,23 @@ void LiveHud::fill_relations()
         if (ui::Element* t = cell.find(0x000000a9)) cell.set_text(t, std::to_string(r.daily));
         if (ui::Element* t = cell.find(0x000000aa)) cell.set_text(t, std::to_string(r.lifetime));
     }
+}
+
+bool LiveHud::open_family_tree()
+{
+    if (!m_family_tree || !m_info.sim) return false;
+    // The picked Sim in the neighbourhood's family trees; a Sim the trees
+    // don't know (just moved in) stands alone.
+    const FamilyGraph* graph = m_family_source ? m_family_source() : nullptr;
+    std::optional<uint16_t> focus = graph ? graph->find(m_info.character) : std::nullopt;
+    if (focus) {
+        m_family_tree->open(*graph, *focus);
+        return true;
+    }
+    FamilyGraph alone;
+    alone.sims[0].character = m_info.character;
+    m_family_tree->open(std::move(alone), 0);
+    return true;
 }
 
 ui::View* LiveHud::side_panel() const
@@ -942,6 +1025,13 @@ void LiveHud::open_option_page(uint32_t button)
     show(m_options->find(0x0000a250), true);
 }
 
+void LiveHud::latch_brush(ui::View& view)
+{
+    for (uint32_t id = 0xb751; id <= 0xb753; ++id) {
+        if (ui::Element* e = view.find(id)) view.set_latched(e, id == m_brush);
+    }
+}
+
 bool LiveHud::handle_side_click(ui::View& view, const ui::Element& b)
 {
     const std::string_view tip = b.get("tiptext").value_or("");
@@ -990,11 +1080,20 @@ bool LiveHud::handle_side_click(ui::View& view, const ui::Element& b)
     }
     if (&view == m_build.get()) {
         const uint32_t id = b.id;
+        // The Terrain panel's brush sizes (small, medium, large).
+        if (id >= 0xb751 && id <= 0xb753) {
+            m_brush = id;
+            latch_brush(view);
+            using C = NeighborhoodView::HudCommand;
+            m_side_command = id == 0xb751 ? C::BrushSmall : id == 0xb752 ? C::BrushMedium : C::BrushLarge;
+            return true;
+        }
         // A category: its sub-categories, and all of it in the catalog.
         if ((id & 0xF0FF) == 0xa000 && id != 0xa000 && id <= 0xaa00) {
             m_build_category = id;
             m_build_subsort = 0;
             open_sort(view, id);
+            if (id == 0xa700) latch_brush(view);
             filter_catalog();
             return true;
         }
@@ -1137,7 +1236,18 @@ void LiveHud::lay_out()
     // The Wants and Fears panel fills the band after the front cap; the mood
     // meter, the tabs and the end cap follow it.
     constexpr float kWantsLeft = 343;
-    const float shift = kWantsLeft + m_wants->width() - 433;
+    // Its frame (the layout's widest picture) ends short of the layout's own
+    // box; the mood section's frame (0x4906480B, 27 in from its holder at 433)
+    // starts right where it ends, closing the Wants and Fears section off.
+    float wants_right = m_wants->width();
+    if (ui::Element* root = m_wants->root()) {
+        float right = 0;
+        for (auto& c : root->children) {
+            if (c->get_image("image") && c->get_bool("winflag_visible", true)) right = std::max(right, c->area.x + c->area.w);
+        }
+        if (right > 0) wants_right = right;
+    }
+    const float shift = kWantsLeft + wants_right - (433 + 27);
     for (auto& [e, x] : m_after_wants) e->area.x = x + shift;
     const float mood_right = 520 + shift; // end of the mood meter and tabs
     // The Needs panel sits on the Sim panel's own band, which grows for it;
@@ -1148,8 +1258,17 @@ void LiveHud::lay_out()
     // Under another tab's panel the band runs on a little, so the panel's
     // rounded, notched left edge sits on it with no gap to the scene behind.
     const float under = other ? 24.0f : 0.0f;
-    if (ui::Element* tile = m_panel->find_caption("Background - Tile")) tile->area = {kWantsLeft, kBandTop, mood_right - kWantsLeft + needs_w + under, kBandHeight};
-    show(m_panel->find_caption("End Cap - Collapsed - No SubPanel"), !needs_open && !other);
+    // With nothing open after it, the band stops where the end cap starts: the
+    // cap is the mood section's background and the panel's rounded right end
+    // (the tile is drawn after it, so running on would cover it).
+    ui::Element* end = m_panel->find_caption("End Cap - Collapsed - No SubPanel");
+    const bool ends = !needs_open && !other;
+    // Another tab's panel takes the mood meter's place, as in the game: the
+    // panel follows the tab buttons straight after the Wants and Fears.
+    show(m_panel->find_caption("Mood SubPanel - collapsed"), !other);
+    show(end, ends);
+    const float band_right = ends && end ? end->area.x + 2 : mood_right + needs_w + under;
+    if (ui::Element* tile = m_panel->find_caption("Background - Tile")) tile->area = {kWantsLeft, kBandTop, band_right - kWantsLeft, kBandHeight};
     ui::Element* cap = m_panel->find_caption("End Cap - Collapsed - SubPanel");
     // With another tab open the cap closes the band and its panel follows.
     show(cap, needs_open);
@@ -1181,12 +1300,7 @@ void LiveHud::lay_out()
         if (side == m_build.get()) fit_build_end();
         if (side == m_buy.get() || side == m_build.get()) fit_catalog();
         if (side == m_buy.get()) fit_buy_end();
-        if (m_option_page) {
-            // An options page rises above the options panel.
-            m_page_x = m_side_x;
-            m_page_y = m_side_y - m_option_page->height() + 12;
-            m_option_page->set_offset(m_page_x, m_page_y);
-        }
+        if (side == m_options.get()) options_pages::attach(*side, m_side_x, m_side_y, m_option_page.get(), m_page_x, m_page_y);
     }
 
     // The other tabs' panels: the part showing starts where the mood meter
@@ -1200,10 +1314,16 @@ void LiveHud::lay_out()
         case Tab::Rewards: box = {3, 0, 496, 140}; break;
         default: break;
         }
-        // Flush against the Sim panel's end, as the game attaches them.
-        m_tab_x = m_panel_x + mood_right - 26 - box.x;
-        m_tab_y = m_panel_y + kBottom - 3 - box.h - box.y;
+        // With the mood meter hidden, the panel follows the tab buttons, its
+        // tab reaching back to them as in the game.
+        m_tab_x = m_panel_x + mood_right - 35 - box.x;
+        m_tab_y = m_panel_y + kBottom - box.h - box.y;
         other->set_offset(m_tab_x, m_tab_y);
+        // Its frame is 140 tall where the Sim panel's band is 147: stretched to
+        // the band's height (from its bottom), the two frames run as one.
+        const float bottom = m_panel_y + kBottom;
+        m_tab_sy = kBandHeight / 140.0f;
+        m_tab_ty = bottom * (1 - m_tab_sy);
         if (m_tab == Tab::Relationships) {
             // The Sims' cells across the collapsed panel's grid.
             for (size_t i = 0; i < m_relation_cells.size(); ++i) {
@@ -1221,25 +1341,35 @@ void LiveHud::draw(int width, int height)
     lay_out();
     m_renderer->begin(width, height);
     if (ui::View* side = side_panel()) {
-        side->draw_at(m_side_x, m_side_y);
+        // An options page under its panel: the panel's buttons on the page's block.
         if (m_option_page && side == m_options.get()) m_option_page->draw_at(m_page_x, m_page_y);
+        side->draw_at(m_side_x, m_side_y);
     } else {
         m_panel->draw_at(m_panel_x, m_panel_y);
         m_wants->draw_at(m_wants_x, m_wants_y);
+        if (m_wants_panel) m_wants_panel->draw(*m_wants, m_wants_x, m_wants_y);
     }
+    if (m_wants_panel && side_panel()) m_wants_panel->hide();
     if (side_panel()) {
     } else if (m_tab == Tab::Needs) m_needs->draw_at(m_needs_x, m_needs_y);
     if (ui::View* other = !side_panel() && m_tab != Tab::Needs ? tab_view(m_tab) : nullptr) {
+        m_renderer->set_transform(1, m_tab_sy, 0, m_tab_ty);
         other->draw_at(m_tab_x, m_tab_y);
         if (m_tab == Tab::Relationships) {
             for (size_t i = 0; i < m_relation_cells.size(); ++i) {
                 m_relation_cells[i]->draw_at(m_tab_x + 96 + static_cast<float>(i) * 62, m_tab_y + 109 + 25);
             }
         }
+        m_renderer->set_transform(1, 1, 0, 0);
     }
     m_puck->draw_at(m_puck_x, m_puck_y);
     for (Member& m : m_family) m.view->draw_at(m.x, m.y);
     draw_product();
+    draw_queue();
+    // The card of the want or fear under the mouse, over everything.
+    if (m_wants_panel && !side_panel() && m_info.sim) m_wants_panel->draw_card(width, height);
+    // The family tree popup, over the rest.
+    if (family_tree_open()) m_family_tree->draw(width, height);
     // The tooltip of the button under the mouse.
     const std::string tip = tooltip();
     if (!tip.empty() && m_font) {
@@ -1376,15 +1506,34 @@ std::vector<ui::View*> LiveHud::active_views() const
     return out;
 }
 
+float LiveHud::view_y(const ui::View* v, float y) const
+{
+    // The open tab's panel (and its cells) is drawn stretched: the mouse
+    // goes back through the stretch to find what's under it.
+    bool stretched = !side_panel() && m_tab != Tab::Needs && v == tab_view(m_tab);
+    for (const auto& c : m_relation_cells) stretched = stretched || (m_tab == Tab::Relationships && v == c.get());
+    return stretched && m_tab_sy != 0 ? (y - m_tab_ty) / m_tab_sy : y;
+}
+
 bool LiveHud::mouse_move(float x, float y)
 {
     if (!m_loaded) return false;
     m_mouse_x = x;
     m_mouse_y = y;
+    if (family_tree_open()) {
+        m_family_tree->mouse_move(x, y);
+        return true;
+    }
     bool over = false;
     for (ui::View* v : active_views()) {
-        v->on_mouse_move(x, y);
-        over = over || v->covers(x, y);
+        v->on_mouse_move(x, view_y(v, y));
+        over = over || v->covers(x, view_y(v, y));
+    }
+    m_queue_hover = queue_at(x, y);
+    over = over || m_queue_hover >= 0;
+    if (m_wants_panel) {
+        const bool live = !side_panel();
+        m_wants_panel->mouse_move(live ? x : -1, live ? y : -1);
     }
     m_catalog_hover.reset();
     if (m_mode != Mode::Live && !m_options_open) {
@@ -1395,23 +1544,67 @@ bool LiveHud::mouse_move(float x, float y)
     return over;
 }
 
+std::optional<std::pair<bool, size_t>> LiveHud::want_slot_at(float x, float y) const
+{
+    if (!m_loaded || !m_wants_panel || side_panel() || !m_info.sim) return std::nullopt;
+    return m_wants_panel->slot_at(x, y);
+}
+
 bool LiveHud::mouse_down(float x, float y)
 {
     if (!m_loaded) return false;
+    if (family_tree_open()) {
+        m_family_tree->mouse_down(x, y);
+        return true;
+    }
+    m_queue_pressed = queue_at(x, y);
+    if (m_queue_pressed >= 0) return true;
     bool over = false;
     for (ui::View* v : active_views()) {
-        v->on_mouse_down(x, y);
-        over = over || v->covers(x, y);
+        v->on_mouse_down(x, view_y(v, y));
+        over = over || v->covers(x, view_y(v, y));
     }
     return over;
+}
+
+void LiveHud::show_wall_display()
+{
+    if (!m_puck) return;
+    // The four buttons share one place on the puck; the current mode's shows.
+    const int mode = std::clamp(m_info.wall_mode, 0, 3);
+    for (int k = 0; k < 4; ++k) show(m_puck->find(kWallsButton + static_cast<uint32_t>(k)), k == mode);
+    if (ui::Element* flyout = m_puck->find(kWallsFlyout)) {
+        show(flyout, m_walls_open);
+        // The flyout's buttons, 1 to 4: down, cutaway, up, roof; the current one held down.
+        for (auto& c : flyout->children) {
+            if (c->id >= 1 && c->id <= 4) m_puck->set_latched(c.get(), static_cast<int>(c->id) - 1 == mode);
+        }
+    }
 }
 
 bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudCommand>& command, int& sim)
 {
     using C = NeighborhoodView::HudCommand;
     if (!m_loaded) return false;
+    if (family_tree_open()) {
+        m_family_tree->mouse_up(x, y);
+        return true;
+    }
+    // Any click closes the walls flyout, unless it opens it.
+    const bool walls_were_open = m_walls_open;
+    m_walls_open = false;
     bool over = false;
-    for (ui::View* v : active_views()) over = over || v->covers(x, y);
+    for (ui::View* v : active_views()) over = over || v->covers(x, view_y(v, y));
+    // An action in the queue: cancelled.
+    if (m_queue_pressed >= 0) {
+        const int pressed = std::exchange(m_queue_pressed, -1);
+        if (queue_at(x, y) == pressed) {
+            command = C::CancelAction;
+            sim = pressed;
+            if (m_sound) m_sound(ui::View::kDefaultClickSound);
+        }
+        return true;
+    }
     for (Member& m : m_family) {
         if (m.view->on_mouse_up(x, y)) {
             command = C::SelectSim;
@@ -1427,6 +1620,10 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
         }
         if (!done && side->on_mouse_up(x, y)) {
             if (const ui::Element* b = side->clicked()) handle_side_click(*side, *b);
+        }
+        if (m_side_command) {
+            command = m_side_command;
+            m_side_command.reset();
         }
         // A catalog object: picked up to be placed.
         if ((side == m_buy.get() || side == m_build.get()) && m_catalog_hover) {
@@ -1445,15 +1642,20 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
     }
     if (m_puck->on_mouse_up(x, y)) {
         if (const ui::Element* b = m_puck->clicked()) {
-            switch (b->id) {
+            // The walls flyout's choices: down, cutaway, up, roof.
+            const bool flyout_choice = b->parent && b->parent->id == kWallsFlyout && b->id >= 1 && b->id <= 4;
+            if (flyout_choice) {
+                constexpr C choices[] = {C::WallsDown, C::WallsCutaway, C::WallsUp, C::Roof};
+                command = choices[b->id - 1];
+            } else switch (b->id) {
             case 0x00001000: command = C::RotateRight; break;
             case 0x00001001: command = C::RotateLeft; break;
             case 0x00001002: command = C::ZoomIn; break;
             case 0x00001003: command = C::ZoomOut; break;
-            case 0x00001100: command = C::WallsDown; break;
-            case 0x00001101: command = C::WallsCutaway; break;
-            case 0x00001102: command = C::WallsUp; break;
-            case 0x00001103: command = C::Roof; break;
+            // The Wall Display button (whichever mode's picture shows) opens its flyout.
+            case kWallsButton: case kWallsButton + 1: case kWallsButton + 2: case kWallsButton + 3:
+                m_walls_open = !walls_were_open;
+                break;
             case kLiveButton: press(Key::F1); break;
             case kBuyButton: press(Key::F2); break;
             case kBuildButton: press(Key::F3); break;
@@ -1500,7 +1702,7 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
             }
         }
     }
-    if (ui::View* v = !side_panel() && m_tab != Tab::Needs ? tab_view(m_tab) : nullptr; v && v->on_mouse_up(x, y)) {
+    if (ui::View* v = !side_panel() && m_tab != Tab::Needs ? tab_view(m_tab) : nullptr; v && v->on_mouse_up(x, view_y(v, y))) {
         if (const ui::Element* b = v->clicked()) {
             if (m_tab == Tab::Relationships) {
                 switch (b->id) {
@@ -1510,6 +1712,7 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
                 case 0x0ba16778: m_relation_filter = Filter::Friends; m_relation_page = 0; break;
                 case 0x0ba16776: m_relation_filter = Filter::Household; m_relation_page = 0; break;
                 case 0x0ba16777: m_relation_filter = Filter::All; m_relation_page = 0; break;
+                case 0x0ba1677f: open_family_tree(); break;
                 default: log::info("{} isn't available yet", b->get("tiptext").value_or("That button")); break;
                 }
                 fill_relations();
@@ -1532,6 +1735,9 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
 
 std::string LiveHud::tooltip() const
 {
+    if (family_tree_open()) return m_family_tree->tooltip();
+    // An action in the queue: its name.
+    if (m_queue_hover >= 0 && static_cast<size_t>(m_queue_hover) < m_info.queue.size()) return m_info.queue[static_cast<size_t>(m_queue_hover)].name;
     // Topmost first.
     std::vector<ui::View*> views = active_views();
     std::reverse(views.begin(), views.end());
@@ -1605,7 +1811,7 @@ void LiveHud::add_build_tools()
     for (const auto& p : m_resources.packages()) {
         if (p->path().filename() != "Build.package") continue;
         for (const auto& e : p->entries()) {
-            if (e.key.type != type_ids::TextList || (e.key.instance != 0x81 && e.key.instance != 0x80 && e.key.instance != 0x8c)) continue;
+            if (e.key.type != type_ids::TextList || (e.key.instance != 0x81 && e.key.instance != 0x80 && e.key.instance != 0x8c && e.key.instance != 0x8a && e.key.instance != 0x85)) continue;
             std::string error;
             auto data = p->read(e, error);
             auto t = data ? StringTable::parse(*data, error) : std::nullopt;
@@ -1629,11 +1835,16 @@ void LiveHud::add_build_tools()
     };
     for (const Tool& t : {Tool{"wall", 0x81, 0, 0xe9261348, "Wall Tool", "70"}, Tool{"room", 0x81, 3, 0xe9261347, "Room Tool", "70"},
              Tool{"raise", 0x80, 0, 0xe9261349, "Raise Terrain Tool", "1"}, Tool{"lower", 0x80, 3, 0xe9261350, "Lower Terrain Tool", "1"},
-             Tool{"level", 0x80, 6, 0xe9261341, "Level Terrain Tool", "1"},
+             Tool{"level", 0x80, 6, 0xe9261341, "Level Terrain Tool", "1"}, Tool{"smooth", 0x80, 9, kSmoothToolThumbnail, "Smooth Terrain Tool", "1"},
+             // The Water Tool (STR# 0x85).
+             Tool{"water", 0x85, 0, 0xe9261340, "Water Tool", "1"},
              // Roofing's roof types (roofs.txt), STR# 0x8C: "roof:" and RoofEntry's type.
              Tool{"roof:1", 0x8c, 0, 0xe9261580, "Shed Gabled Roof", "0"}, Tool{"roof:2", 0x8c, 3, 0xe9261585, "Shed Hipped Roof", "0"},
              Tool{"roof:4", 0x8c, 6, 0xe9261565, "Long Gabled Roof", "0"}, Tool{"roof:3", 0x8c, 9, 0xe9261560, "Short Gabled Roof", "0"},
-             Tool{"roof:5", 0x8c, 12, 0xe9261570, "Hipped Roof", "0"}, Tool{"roof:6", 0x8c, 15, 0xe9261575, "Mansard Roof", "0"}}) {
+             Tool{"roof:5", 0x8c, 12, 0xe9261570, "Hipped Roof", "0"}, Tool{"roof:6", 0x8c, 15, 0xe9261575, "Mansard Roof", "0"},
+             // Foundations & Decks (deckfoundations.txt), STR# 0x8A; pictured by their coverings.
+             Tool{"foundation", 0x8a, 0, 0xF0D70001, "Foundation", "4"}, Tool{"deck", 0x8a, 6, 0xF0D70002, "Latticed Deck", "3"},
+             Tool{"pool", 0x8a, 18, 0xF0D70003, "Swimming Pool Tool", "75"}}) {
         BuyItem item;
         item.kind = BuyItem::Kind::Tool;
         item.build = true;
@@ -1642,23 +1853,68 @@ void LiveHud::add_build_tools()
         item.name = line(t.list, t.text + 1, t.name);
         item.description = line(t.list, t.text + 2, "");
         item.price = std::atoi(line(t.list, t.text, t.price).c_str());
+        if (item.tool == "foundation") item.material = "wall_brick_base", item.subsort = "wall";
+        if (item.tool == "deck") item.material = "floor_deckDarkRedwood", item.subsort = "floor";
+        if (item.tool == "pool") item.material = "floor_poolroundedlipblue", item.subsort = "floor";
         m_catalog.push_back(std::move(item));
     }
 }
 
+namespace {
+
+// The Smooth Terrain Tool's picture, in the other terrain tools' style: a
+// rolling mound of ground, pale blue edged in navy, on nothing.
+std::vector<uint8_t> smooth_tool_picture(int size)
+{
+    std::vector<uint8_t> rgba(static_cast<size_t>(size) * static_cast<size_t>(size) * 4, 0);
+    const float s = static_cast<float>(size) / 128;
+    auto top = [&](float x) { return (66 - 16 * std::sin((x / s - 10) / 108 * 6.2831853f)) * s; };
+    auto inside = [&](float x, float y) {
+        if (x < 8 * s || x > 120 * s || y > 116 * s) return false;
+        return y >= top(x);
+    };
+    const int edge = static_cast<int>(std::lround(8 * s));
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            uint8_t* p = &rgba[(static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4];
+            const float fx = static_cast<float>(x) + 0.5f, fy = static_cast<float>(y) + 0.5f;
+            if (!inside(fx, fy)) continue;
+            // The navy rim: within `edge` of the outside.
+            bool rim = false;
+            for (int dy = -edge; dy <= edge && !rim; ++dy) {
+                for (int dx = -edge; dx <= edge && !rim; ++dx) {
+                    if (dx * dx + dy * dy <= edge * edge && !inside(fx + static_cast<float>(dx), fy + static_cast<float>(dy))) rim = true;
+                }
+            }
+            p[0] = rim ? 5 : 174;
+            p[1] = rim ? 6 : 189;
+            p[2] = rim ? 113 : 255;
+            p[3] = 255;
+        }
+    }
+    return rgba;
+}
+
+} // namespace
+
 const gfx::Texture* LiveHud::thumbnail(const BuyItem& item)
 {
     if (auto it = m_thumbs.find(item.guid); it != m_thumbs.end()) return it->second.get();
+    if (item.kind == BuyItem::Kind::Tool && item.guid == kSmoothToolThumbnail) {
+        const std::vector<uint8_t> rgba = smooth_tool_picture(128);
+        return (m_thumbs[item.guid] = m_renderer->create_texture(128, 128, rgba.data())).get();
+    }
     if (item.kind == BuyItem::Kind::Tool) {
         // The game's own picture of the tool, in ui.package.
         std::string error;
         auto data = m_resources.read(ResourceKey{type_ids::Image, kToolThumbnailGroup, item.guid, 0}, error);
         auto img = data ? decode_image(*data, error) : std::nullopt;
-        if (!img) {
+        if (img) return (m_thumbs[item.guid] = m_renderer->create_texture(img->width, img->height, img->rgba.data())).get();
+        // Tools the game draws no picture for are shown by their covering.
+        if (item.material.empty()) {
             m_thumbs_failed.insert(item.guid);
             return nullptr;
         }
-        return (m_thumbs[item.guid] = m_renderer->create_texture(img->width, img->height, img->rgba.data())).get();
     }
     if (m_thumbs_failed.contains(item.guid) || !m_thumbnailer || m_thumbs_this_frame >= 4) return nullptr;
     ++m_thumbs_this_frame;

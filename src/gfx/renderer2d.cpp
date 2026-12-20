@@ -159,10 +159,22 @@ void Renderer2D::set_logical_size(float w, float h)
     begin(m_window_w, m_window_h);
 }
 
+void Renderer2D::set_ui_scale(float scale)
+{
+    flush(); // what's queued draws as it was laid out
+    if (m_ui_scale == 1.0f) {
+        m_real_w = m_window_w;
+        m_real_h = m_window_h;
+    }
+    m_ui_scale = scale > 0.0f ? scale : 1.0f;
+    begin(m_real_w, m_real_h);
+}
+
 void Renderer2D::begin(int window_w, int window_h)
 {
-    m_window_w = std::max(1, window_w);
-    m_window_h = std::max(1, window_h);
+    // Scaled, the size given is the layouts'; the window stays the same.
+    m_window_w = m_ui_scale == 1.0f ? std::max(1, window_w) : m_real_w;
+    m_window_h = m_ui_scale == 1.0f ? std::max(1, window_h) : m_real_h;
     // Letterbox: largest viewport with the logical aspect ratio, centered.
     const float scale = std::min(m_window_w / m_logical_w, m_window_h / m_logical_h);
     m_vp_w = static_cast<int>(std::lround(m_logical_w * scale));
@@ -177,8 +189,9 @@ void Renderer2D::window_to_logical(float wx, float wy, float& lx, float& ly) con
     ly = (wy - static_cast<float>(m_vp_y)) * m_logical_h / static_cast<float>(m_vp_h);
 }
 
-void Renderer2D::push_quad(unsigned tex, const FRect& d, float u0, float v0, float u1, float v1, Color c)
+void Renderer2D::push_quad(unsigned tex, const FRect& src_d, float u0, float v0, float u1, float v1, Color c)
 {
+    const FRect d{src_d.x * m_sx + m_tx, src_d.y * m_sy + m_ty, src_d.w * m_sx, src_d.h * m_sy};
     if (tex != m_batch_tex) {
         flush();
         m_batch_tex = tex;

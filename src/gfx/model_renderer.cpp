@@ -37,6 +37,9 @@ void main() {
 // gfx/lighting.h; meshes are drawn without face culling) and, at night, from
 // lamps nearby. Unlit materials, such as
 // the soft shadows under trees, keep their flat color, dimmed at night.
+// Depth pull for shadow parts whose material names none (see draw_parts).
+constexpr int kShadowDepthBias = 3;
+
 const char* kModelFS = R"(#version 450 core
 in vec3 v_normal;
 in vec2 v_uv;
@@ -186,7 +189,7 @@ void ModelRenderer::update_vertices(int model, size_t mesh, const std::vector<fl
     }
 }
 
-int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances)
+int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances, const std::function<void()>& busy)
 {
     // Parts are grouped by everything draw_parts sets for them.
     using Key = std::tuple<unsigned, bool, float, int, bool, float, float, float, float, bool, int, bool, bool, bool, bool, bool>;
@@ -203,6 +206,7 @@ int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances)
     };
     std::unordered_map<uint64_t, Geometry> read;
     for (const ModelInstance& inst : instances) {
+        if (busy) busy();
         if (!inst.visible || inst.model < 0 || static_cast<size_t>(inst.model) >= m_models.size()) continue;
         const Gpu& gpu = m_models[static_cast<size_t>(inst.model)];
         for (size_t pi = 0; pi < gpu.parts.size(); ++pi) {
@@ -546,11 +550,16 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
                     gl::Disable(gl::CULL_FACE);
                 }
             }
-            if (st.bias != p.depth_bias) {
+            // Drop shadows lie flat on the ground or a floor, and both of those
+            // are pulled toward the camera (ground 1, floors 2), so a shadow
+            // with no pull of its own z-fights them and flickers as the camera
+            // moves. Shadows get a pull of 3, over the floors.
+            const int bias = p.depth_bias ? p.depth_bias : (p.shadow ? kShadowDepthBias : 0);
+            if (st.bias != bias) {
                 if (!st.bias) gl::Enable(gl::POLYGON_OFFSET_FILL);
-                if (p.depth_bias) gl::PolygonOffset(-1.0f * static_cast<float>(p.depth_bias), -4.0f * static_cast<float>(p.depth_bias));
+                if (bias) gl::PolygonOffset(-1.0f * static_cast<float>(bias), -4.0f * static_cast<float>(bias));
                 else gl::Disable(gl::POLYGON_OFFSET_FILL);
-                st.bias = p.depth_bias;
+                st.bias = bias;
             }
             if (st.vao != p.vao) {
                 st.vao = p.vao;

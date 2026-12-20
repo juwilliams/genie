@@ -232,6 +232,14 @@ bool NeighborhoodHud::load(std::string& error)
         m_confirm.view.reset();
         error.clear();
     }
+    // Naming a new lot: "Choose Lot Type".
+    if (!make(0x49001002, m_lot_type, error)) {
+        log::warn("Lot naming box unavailable: {}", error);
+        m_lot_type.view.reset();
+        error.clear();
+    } else if (ui::Element* box = m_lot_type.view->root()) {
+        box->set("edgeimage", "yes"); // its rounded frame keeps its corners, as the game draws it
+    }
 
     // The lot and family cards' pointer tab (element 2, a flared strip under the
     // card's lower right) hangs below the card as a separate translucent piece;
@@ -313,6 +321,12 @@ void NeighborhoodHud::set_neighborhood(const Neighborhood& hood, const std::file
     m_family_selected = m_family_hovered = -1;
     m_page = 0;
     m_hood_path = hood.package_path;
+    // Lots placed earlier this session are there again (before families move back onto them).
+    if (auto lots = m_created_lots.find(m_hood_path); lots != m_created_lots.end()) {
+        m_hood.lots.insert(m_hood.lots.end(), lots->second.begin(), lots->second.end());
+    }
+    m_empty_pick = -1;
+    m_lot_type_open = false;
     // Families made earlier this session return to the bin.
     if (auto made = m_created.find(m_hood_path); made != m_created.end()) {
         for (const auto& [household, cards] : made->second) add_household(household, cards);
@@ -357,6 +371,20 @@ void NeighborhoodHud::add_created_family(const CreatedFamily& family)
         const auto& m = family.members[i];
         // GUIDs no Sim of the game's has: the top of the range, by household and member.
         household.members.push_back(0xFFF00000u | instance << 8 | static_cast<uint32_t>(i & 0xFF));
+        if (m.body && m.rig) {
+            MovingSim sim{{}, m.body, m.rig, m.first_name, household.members.back()};
+            // Person data as the game keeps it: personality 0..1000 (2 nice,
+            // 3 active, 5 playful, 6 outgoing, 7 neat), 46 the aspiration's
+            // flags, 65 gender (1 female), 70 the zodiac sign (1 Aries).
+            sim.person_data.assign(256, 0);
+            const size_t traits[5] = {7, 6, 3, 5, 2}; // Create a Sim's order: neat, outgoing, active, playful, nice
+            for (size_t t = 0; t < 5; ++t) sim.person_data[traits[t]] = static_cast<int16_t>(m.personality[t] * 100);
+            sim.person_data[46] = static_cast<int16_t>(m.aspiration);
+            sim.person_data[65] = m.gender == 'f' ? 1 : 0;
+            sim.person_data[70] = static_cast<int16_t>(m.zodiac + 1);
+            if (m.portrait.size() == 64 * 64 * 4) sim.portrait = std::make_shared<const std::vector<uint8_t>>(m.portrait);
+            m_new_sims[household.members.back()] = std::move(sim);
+        }
         SimCard card;
         card.first_name = m.first_name;
         card.last_name = family.name;
@@ -590,9 +618,9 @@ std::vector<int32_t> NeighborhoodHud::family_lots() const
     return lots;
 }
 
-std::vector<std::filesystem::path> NeighborhoodHud::moved_in_characters(int32_t lot) const
+std::vector<MovingSim> NeighborhoodHud::moved_in_sims(int32_t lot) const
 {
-    std::vector<std::filesystem::path> out;
+    std::vector<MovingSim> out;
     auto moved = m_moved_in.find(m_hood_path);
     if (moved == m_moved_in.end()) return out;
     for (const auto& [household, on] : moved->second) {
@@ -600,7 +628,9 @@ std::vector<std::filesystem::path> NeighborhoodHud::moved_in_characters(int32_t 
         for (const Household& h : m_hood.households) {
             if (h.instance != household) continue;
             for (uint32_t guid : h.members) {
-                if (auto f = m_hood.characters.find(guid); f != m_hood.characters.end()) out.push_back(f->second);
+                if (auto made = m_new_sims.find(guid); made != m_new_sims.end()) out.push_back(made->second);
+                else if (auto f = m_hood.characters.find(guid); f != m_hood.characters.end()) out.push_back({f->second, nullptr, nullptr, {}, guid});
+                else log::warn("{} family: Sim {:08X} has no character file or body to move in with", h.name, guid);
             }
         }
     }
@@ -716,19 +746,21 @@ void NeighborhoodHud::lay_out()
     m_puck.x = 0;
     m_puck.y = h - 406;
     // The panels open beside it, their backgrounds reaching back under the
-    // puck, their bottoms on the screen's.
-    for (Layout* p : {&m_families, &m_lots, &m_decorations}) {
-        p->x = 104;
-        p->y = h - p->view->height();
+    // puck: each panel's "aabbccdd:tl" marker goes on the puck's element
+    // 0xaabbccdd, as the game attaches them.
+    const ui::Element* socket = m_puck.view->find(0xaabbccdd);
+    for (Layout* p : {&m_families, &m_lots, &m_decorations, &m_options}) {
+        const ui::Element* plug = p->view->find_caption("aabbccdd:tl");
+        if (socket && plug) {
+            const ui::Rect s = layout_rect(socket), q = layout_rect(plug);
+            p->x = m_puck.x + s.x - q.x;
+            p->y = m_puck.y + s.y - q.y;
+        } else {
+            p->x = 104;
+            p->y = h - p->view->height();
+        }
     }
-    m_options.x = 104;
-    m_options.y = h - m_options.view->height() - 4;
-    if (m_option_page) {
-        // An options page rises above the options panel.
-        m_page_x = m_options.x;
-        m_page_y = m_options.y - m_option_page->height() + 12;
-        m_option_page->set_offset(m_page_x, m_page_y);
-    }
+    options_pages::attach(*m_options.view, m_options.x, m_options.y, m_option_page.get(), m_page_x, m_page_y);
     // Dialogs are centred.
     m_story.x = std::floor((w - m_story.view->width()) / 2);
     m_story.y = std::floor((h - m_story.view->height()) / 2);
@@ -738,6 +770,11 @@ void NeighborhoodHud::lay_out()
         m_confirm.x = std::floor((w - m_confirm.view->width()) / 2);
         m_confirm.y = std::floor((h - m_confirm.view->height()) / 2);
         m_confirm.view->set_offset(m_confirm.x, m_confirm.y);
+    }
+    if (m_lot_type.view) {
+        m_lot_type.x = std::floor((w - m_lot_type.view->width()) / 2);
+        m_lot_type.y = std::floor((h - m_lot_type.view->height()) / 2);
+        m_lot_type.view->set_offset(m_lot_type.x, m_lot_type.y);
     }
     for (Layout* l : {&m_puck, &m_families, &m_lots, &m_decorations, &m_options, &m_story, &m_dialog, &m_card, &m_family_card}) {
         l->view->set_offset(l->x, l->y);
@@ -810,6 +847,8 @@ void NeighborhoodHud::draw(int width, int height)
     show(m_lots.view->find(0x0000D000), m_empty_lots);
     m_lots.view->set_latched(m_lots.view->find(0x0000C100), !m_empty_lots);
     m_lots.view->set_latched(m_lots.view->find(0x0000D100), m_empty_lots);
+    // The empty lot carried out over the neighborhood stays down.
+    for (uint32_t id = 0x0000D001; id <= 0x0000D00A; ++id) m_lots.view->set_latched(m_lots.view->find(id), static_cast<int>(id) == m_empty_pick);
 
     switch (m_panel) {
     case Panel::Families:
@@ -817,10 +856,15 @@ void NeighborhoodHud::draw(int width, int height)
         draw_family_browser();
         break;
     case Panel::Lots: m_lots.view->draw_at(m_lots.x, m_lots.y); break;
-    case Panel::Decorations: m_decorations.view->draw_at(m_decorations.x, m_decorations.y); break;
+    case Panel::Decorations:
+        prepare_decorations();
+        m_decorations.view->draw_at(m_decorations.x, m_decorations.y);
+        draw_decorations();
+        break;
     case Panel::Options:
-        m_options.view->draw_at(m_options.x, m_options.y);
+        // An options page under its panel: the panel's buttons on the page's block.
         if (m_option_page) m_option_page->draw_at(m_page_x, m_page_y);
+        m_options.view->draw_at(m_options.x, m_options.y);
         break;
     case Panel::None: break;
     }
@@ -884,7 +928,9 @@ void NeighborhoodHud::draw(int width, int height)
     // The family being moved in, beside the move-in cursor out over the world.
     if (moving_in()) draw_carried_family();
 
-    if (m_confirm_open && m_confirm.view) {
+    if (m_lot_type_open && m_lot_type.view) {
+        draw_lot_type();
+    } else if (m_confirm_open && m_confirm.view) {
         // The game asks over the neighborhood without dimming it.
         m_confirm.view->draw_at(m_confirm.x, m_confirm.y);
     } else if (m_story_open) {
@@ -934,14 +980,18 @@ void NeighborhoodHud::draw_tooltip(const std::string& tip)
 std::string NeighborhoodHud::tooltip() const
 {
     std::vector<const ui::View*> views;
-    if (m_confirm_open && m_confirm.view) views = {m_confirm.view.get()};
+    if (m_lot_type_open && m_lot_type.view) views = {m_lot_type.view.get()};
+    else if (m_confirm_open && m_confirm.view) views = {m_confirm.view.get()};
     else if (m_story_open) views = {m_story.view.get()};
     else if (m_dialog_lot != 0) views = {m_dialog.view.get()};
     else {
         views = {m_puck.view.get()};
         if (m_panel == Panel::Families) views.push_back(m_families.view.get());
         if (m_panel == Panel::Lots) views.push_back(m_lots.view.get());
-        if (m_panel == Panel::Decorations) views.push_back(m_decorations.view.get());
+        if (m_panel == Panel::Decorations) {
+            if (std::string tip = decoration_tip(); !tip.empty()) return tip;
+            views.push_back(m_decorations.view.get());
+        }
         if (m_panel == Panel::Options) views.push_back(m_options.view.get());
         if (option_page_open()) views.insert(views.begin(), m_option_page.get());
     }
@@ -959,6 +1009,10 @@ bool NeighborhoodHud::mouse_move(float x, float y)
     if (!m_loaded) return false;
     m_mouse_x = x;
     m_mouse_y = y;
+    if (m_lot_type_open && m_lot_type.view) {
+        m_lot_type.view->on_mouse_move(x, y);
+        return true;
+    }
     if (m_confirm_open && m_confirm.view) {
         m_confirm.view->on_mouse_move(x, y);
         return true;
@@ -989,6 +1043,7 @@ bool NeighborhoodHud::mouse_move(float x, float y)
             if (x >= t.x && y >= t.y && x < t.x + t.w && y < t.y + t.h) m_family_hovered = t.index;
         }
     }
+    if (m_panel == Panel::Decorations) decorations_hover(x, y);
     m_over_ui = over;
     return over || m_pressed;
 }
@@ -996,6 +1051,10 @@ bool NeighborhoodHud::mouse_move(float x, float y)
 bool NeighborhoodHud::mouse_down(float x, float y)
 {
     if (!m_loaded) return false;
+    if (m_lot_type_open && m_lot_type.view) {
+        m_lot_type.view->on_mouse_down(x, y);
+        return m_pressed = true;
+    }
     if (m_confirm_open && m_confirm.view) {
         m_confirm.view->on_mouse_down(x, y);
         return m_pressed = true;
@@ -1034,6 +1093,12 @@ bool NeighborhoodHud::mouse_up(float x, float y, Command& command, int32_t& lot)
     m_pressed = false;
     auto tip_of = [](const ui::Element* b) { return unescape(std::string(b->get("tiptext").value_or("That button"))); };
 
+    if (m_lot_type_open && m_lot_type.view) {
+        if (m_lot_type.view->on_mouse_up(x, y)) {
+            if (const ui::Element* b = m_lot_type.view->clicked()) lot_type_click(*b, command);
+        }
+        return true;
+    }
     if (m_confirm_open && m_confirm.view) {
         if (m_confirm.view->on_mouse_up(x, y)) {
             if (const ui::Element* b = m_confirm.view->clicked()) {
@@ -1167,13 +1232,14 @@ bool NeighborhoodHud::mouse_up(float x, float y, Command& command, int32_t& lot)
             switch (b->id) {
             case 0x0000C100: m_empty_lots = false; break;
             case 0x0000D100: m_empty_lots = true; break;
-            default: log::info("{} isn't available yet", tip_of(b)); break;
+            default:
+                if (b->id >= 0x0000D001 && b->id <= 0x0000D00A) pick_empty_lot(*b);
+                else log::info("{} isn't available yet", tip_of(b));
+                break;
             }
         }
     }
-    if (m_panel == Panel::Decorations && m_decorations.view->on_mouse_up(x, y)) {
-        if (const ui::Element* b = m_decorations.view->clicked()) log::info("{} isn't available yet", tip_of(b));
-    }
+    if (m_panel == Panel::Decorations) decorations_mouse_up(x, y);
     if (m_panel == Panel::Options && m_options.view->on_mouse_up(x, y)) {
         if (const ui::Element* b = m_options.view->clicked()) {
             switch (b->id) {
@@ -1198,11 +1264,14 @@ bool NeighborhoodHud::key_down(int keycode)
         else if (m_story_open) m_story_open = false;
         else if (m_dialog_lot != 0) m_dialog_lot = 0;
         else if (picked_family()) m_family_selected = -1; // puts the family back in the bin
+        else if (m_empty_pick >= 0) m_empty_pick = -1;     // and an empty lot carried
+        else if (m_panel == Panel::Decorations && m_deco_tool != DecorationTool::None) pick_decoration_tool(DecorationTool::None); // and a decoration or tool
         else if (m_panel != Panel::None) m_panel = Panel::None;
         else return false;
         return true;
     }
     if (modal()) return false;
+    if (decoration_key(keycode)) return true;
     switch (keycode) {
     case SDLK_F1: open_panel(Panel::Families); return true;
     case SDLK_F2: open_panel(Panel::Lots); return true;

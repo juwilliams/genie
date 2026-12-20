@@ -1,4 +1,5 @@
 #include "content/object_state.h"
+#include "content/neighborhood_households.h"
 #include "content/sim.h"
 #include "content/string_table.h"
 
@@ -51,28 +52,30 @@ const DbpfEntry* entry_of(const DbpfPackage& p, uint32_t type, uint32_t instance
 
 } // namespace
 
-std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& lot, std::string& error)
+namespace {
+// The object module (objM): the save format version and each object's save
+// type; and the save type table (OBJT): each type's GUID. False (with
+// `error`) when the lot has neither or they aren't a format this reads.
+bool read_save_types(const DbpfPackage& lot, uint32_t& version, std::unordered_map<uint16_t, int32_t>& save_type,
+    std::unordered_map<int32_t, uint32_t>& guid_of, std::string& error)
 {
-    std::unordered_map<uint16_t, ObjectState> out;
-    // The object module: the save format version and each object's save type.
     const DbpfEntry* module = entry_of(lot, 0x4F626A4D, 1);
     const DbpfEntry* types = entry_of(lot, type_ids::ObjectSaveTypes, 0);
     if (!module || !types) {
         error = "no object module or save type table";
-        return out;
+        return false;
     }
     auto m = lot.read(*module, error);
     auto t = lot.read(*types, error);
-    if (!m || !t) return out;
+    if (!m || !t) return false;
     Reader mr{*m, 64};
     mr.get<uint32_t>();
-    const uint32_t version = mr.get<uint32_t>();
+    version = mr.get<uint32_t>();
     if (mr.get<uint32_t>() != 0x4F626A4D) {
         error = "object module header not recognised";
-        return out;
+        return false;
     }
     const uint32_t count = mr.get<uint32_t>();
-    std::unordered_map<uint16_t, int32_t> save_type;
     for (uint32_t i = 0; i < count && mr.ok; ++i) {
         const int32_t id = mr.get<int32_t>();
         const int32_t type = mr.get<int32_t>();
@@ -82,10 +85,9 @@ std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& 
     Reader tr{*t, 64};
     if (tr.get<uint32_t>() != type_ids::ObjectSaveTypes || tr.get<uint32_t>() < 0x49) {
         error = "save type table not recognised";
-        return out;
+        return false;
     }
     tr.get<uint32_t>();
-    std::unordered_map<int32_t, uint32_t> guid_of;
     while (tr.ok) {
         const uint32_t guid = tr.get<uint32_t>();
         if (guid == 0 || !tr.ok) break;
@@ -98,6 +100,48 @@ std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& 
         tr.get<int32_t>();
         guid_of.emplace(type, guid);
     }
+    return true;
+}
+} // namespace
+
+std::unordered_map<uint16_t, uint32_t> object_guids(const DbpfPackage& lot)
+{
+    std::unordered_map<uint16_t, uint32_t> out;
+    uint32_t version = 0;
+    std::unordered_map<uint16_t, int32_t> save_type;
+    std::unordered_map<int32_t, uint32_t> guid_of;
+    std::string error;
+    if (!read_save_types(lot, version, save_type, guid_of, error)) return out;
+    for (const auto& [id, type] : save_type) {
+        if (auto g = guid_of.find(type); g != guid_of.end()) out.emplace(id, g->second);
+    }
+    return out;
+}
+
+std::vector<std::string> object_model_names(const ResourceIndex& resources, const ObjectDefinition& def)
+{
+    constexpr uint32_t kModelNames = 0x85; // the "Model - Names" STR#
+    std::vector<std::string> out;
+    std::string error;
+    const auto data = resources.read({type_ids::TextList, def.group, kModelNames, 0}, error);
+    const auto names = data ? StringTable::parse(*data, error) : std::nullopt;
+    if (!names) return out;
+    for (size_t i = 0; i < names->count(); ++i) {
+        auto name = names->get(i);
+        if (!name || name->empty()) continue;
+        for (char& c : *name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        out.push_back(std::move(*name));
+    }
+    return out;
+}
+
+std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& lot, std::string& error)
+{
+    std::unordered_map<uint16_t, ObjectState> out;
+    uint32_t version = 0;
+    std::unordered_map<uint16_t, int32_t> save_type;
+    std::unordered_map<int32_t, uint32_t> guid_of;
+    if (!read_save_types(lot, version, save_type, guid_of, error)) return out;
     // Object data fields saved per format version.
     size_t data_count = 0;
     if (version == 0xAD) data_count = 0x58;
@@ -292,6 +336,11 @@ std::unordered_map<uint16_t, std::vector<std::pair<uint16_t, Relationship>>> loa
         r.daily = v[2];
         r.flags = static_cast<uint32_t>(v[3]) & 0xFFFF;
         r.lifetime = v[4];
+        if (v[1] >= 4 && data->size() >= 8 + 4 * 4) {
+            int32_t tie = 0;
+            std::memcpy(&tie, data->data() + 8 + 3 * 4, 4);
+            r.family = tie;
+        }
         // The instance holds both Sims' neighbor ids: from (high), to (low).
         out[static_cast<uint16_t>(e.key.instance >> 16)].emplace_back(static_cast<uint16_t>(e.key.instance & 0xFFFF), r);
     }
@@ -343,6 +392,22 @@ std::optional<int64_t> family_funds(const DbpfPackage& neighborhood, uint32_t lo
         if (lot == lot_instance && lot != 0) return static_cast<int64_t>(funds);
     }
     return std::nullopt;
+}
+
+std::vector<uint32_t> family_members(const DbpfPackage& neighborhood, uint32_t lot_instance)
+{
+    if (lot_instance == 0) return {};
+    for (const auto& e : neighborhood.entries()) {
+        if (e.key.type != type_ids::Family) continue;
+        // Townies' and other unplayable households (0x7F00 and up) live nowhere.
+        if (e.key.instance == 0 || e.key.instance >= 0x7F00) continue;
+        std::string error;
+        const auto data = neighborhood.read(e, error);
+        if (!data) continue;
+        const auto household = parse_household(*data);
+        if (household && static_cast<uint32_t>(household->lot) == lot_instance) return household->members;
+    }
+    return {};
 }
 
 } // namespace genie

@@ -59,6 +59,17 @@ TEST_CASE("ui script builds an element tree")
     CHECK(c && c->r == 255 && c->g == 128 && c->b == 0 && c->a == 255);
 }
 
+TEST_CASE("ui image keys may name their type first")
+{
+    std::string err;
+    auto s = Script::parse("<LEGACY clsid=GZWinScrollbar2 id=0x7 area=(0,0,10,10) thumbimage={856ddbac,499db772,e9f50510}>\n", err);
+    CHECK(s.has_value());
+    if (!s) return;
+    auto* bar = s->find(0x7);
+    auto img = bar ? bar->get_image("thumbimage") : std::nullopt;
+    CHECK(img && img->type == 0x856DDBAC && img->group == 0x499DB772 && img->instance == 0xE9F50510);
+}
+
 TEST_CASE("ui script rejects unbalanced children")
 {
     std::string err;

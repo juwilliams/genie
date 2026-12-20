@@ -1,6 +1,8 @@
 #pragma once
 
+#include "app/family_tree_popup.h"
 #include "app/neighborhood_view.h"
+#include "app/wants_panel.h"
 #include "content/buy_catalog.h"
 #include "content/image.h"
 #include "content/resource_index.h"
@@ -40,6 +42,15 @@ public:
 
     // Set before load(): plays the buttons' click sounds.
     void set_sound_handler(ui::View::SoundHandler handler) { m_sound = std::move(handler); }
+    // Set before load(): starts a looping sound by event (its voice) and
+    // stops it, for the Wants and Fears panel's slot machine.
+    void set_loop_sound_handlers(WantsPanel::LoopStart start, WantsPanel::LoopStop stop)
+    {
+        m_loop_start = std::move(start);
+        m_loop_stop = std::move(stop);
+    }
+    // The want or fear under the mouse, as (fear, slot), for its right-click hold.
+    std::optional<std::pair<bool, size_t>> want_slot_at(float x, float y) const;
     // The settings the Options pages show and change; `changed` is called
     // after each change (to apply and save them).
     void set_settings(Config* settings, std::function<void()> changed)
@@ -49,6 +60,13 @@ public:
     }
     bool load(std::string& error);
     bool loaded() const { return m_loaded; }
+    // The neighbourhood's family trees, for the Relationships panel's Family
+    // Tree button (null when there's no lot).
+    void set_family_source(std::function<const FamilyGraph*()> source) { m_family_source = std::move(source); }
+    // The family tree popup is open: it takes the mouse until it's closed.
+    bool family_tree_open() const { return m_family_tree && m_family_tree->is_open(); }
+    // Opens it for the picked Sim, as the Family Tree button does; false with no Sim picked.
+    bool open_family_tree();
     // Draws the catalog's pictures: an object's model, or a covering's
     // material, as `size` x `size` RGBA, top row first.
     using Thumbnailer = std::function<bool(const BuyItem& item, int size, std::vector<uint8_t>& rgba)>;
@@ -113,6 +131,29 @@ private:
     // A Sim's head shot from its character file, on a see-through background.
     const Portrait* portrait(const std::filesystem::path& character);
     void draw_meter(const ui::Element& e, float x, float y, float w, float h);
+    // The picked Sim's action queue in the top left corner (action_queue_hud.cpp):
+    // a picture of what each action is with, what it's doing now first; a
+    // click on one cancels it.
+    void update_queue();
+    void draw_queue();
+    int queue_at(float x, float y) const; // the action under the mouse, or -1
+    const gfx::Texture* queue_picture(const NeighborhoodView::HudInfo::Action& action);
+    std::unordered_map<std::string, std::unique_ptr<gfx::Texture>> m_queue_models;     // by model
+    std::unordered_set<std::string> m_queue_models_failed;
+    std::map<std::filesystem::path, std::unique_ptr<gfx::Texture>> m_queue_portraits; // by character file
+    std::unique_ptr<gfx::Texture> m_queue_frame, m_queue_cancel, m_queue_walk;
+    std::vector<gfx::FRect> m_queue_boxes; // as last drawn
+    // Each action's place in the row, animated: a new one pops in a few
+    // places past the end and slides left to its place; the rest slide up
+    // when one ahead of them is done.
+    struct QueueSlot {
+        std::string key;            // what the action is, to follow it from frame to frame
+        float x = 0, from_x = 0;    // where it is, and where its slide began
+        double slide_start = 0;     // seconds (steady clock)
+        double born = 0;
+    };
+    std::vector<QueueSlot> m_queue_slots;
+    int m_queue_hover = -1, m_queue_pressed = -1;
     // The Sim panel's tabs, each opening its panel in the band after the mood meter.
     enum class Tab { None, Needs, Relationships, Career, Simology, Rewards };
     ui::View* tab_view(Tab tab) const;
@@ -133,6 +174,9 @@ private:
     void fit_catalog();
     void fit_buy_end();
     void fit_build_end();
+    // The open tab panel's vertical stretch onto the band (y * sy + ty), and the mouse's way back.
+    float m_tab_sy = 1, m_tab_ty = 0;
+    float view_y(const ui::View* v, float y) const;
     std::optional<float> m_build_catalog_x; // where fit_build_end puts the catalog
     int m_catalog_columns = 3;
     // The catalog's parts as the layout places them, before stretching.
@@ -154,13 +198,24 @@ private:
     const ui::FontStyles* m_styles;
     uint8_t m_language;
     std::unique_ptr<ui::View> m_puck, m_panel, m_needs, m_wants;
+    // The wants and fears in the Wants and Fears panel (wants_panel.cpp).
+    std::unique_ptr<WantsPanel> m_wants_panel;
+    WantsPanel::LoopStart m_loop_start;
+    WantsPanel::LoopStop m_loop_stop;
     std::unique_ptr<ui::View> m_relations, m_career, m_simology, m_rewards;
+    // The Relationships panel's Family Tree button's popup.
+    std::unique_ptr<FamilyTreePopup> m_family_tree;
+    std::function<const FamilyGraph*()> m_family_source;
     std::unique_ptr<ui::View> m_options, m_buy, m_build, m_option_page;
     uint32_t m_option_page_id = 0;
     Config* m_settings = nullptr;
     std::function<void()> m_settings_changed;
     Mode m_mode = Mode::Live;
     bool m_options_open = false;
+    // The Wall Display button: the mode's picture on the puck, and its
+    // flyout of the four modes, open after a click on it.
+    bool m_walls_open = false;
+    void show_wall_display();
     Action m_action = Action::None;
     float m_side_x = 0, m_side_y = 0, m_page_x = 0, m_page_y = 0;
     // The Relationships panel's cells, one per Sim shown, and which of
@@ -214,6 +269,11 @@ private:
     // Build mode's: the open category's button (0xa?00, 0 for none) and the
     // picked sub-category's (0xb?x0, 0 for all of it).
     uint32_t m_build_category = 0, m_build_subsort = 0;
+    // The Terrain panel's brush size button that's down (small, medium,
+    // large: 0xb751-0xb753), and a command a panel button gives the view.
+    uint32_t m_brush = 0xb752;
+    void latch_brush(ui::View& view);
+    std::optional<NeighborhoodView::HudCommand> m_side_command;
     std::vector<size_t> m_catalog_shown; // into m_catalog
     int m_catalog_page = 0;
     bool m_catalog_expanded = false;

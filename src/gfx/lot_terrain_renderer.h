@@ -31,6 +31,9 @@ public:
     // paint, row by row (four points per tile).
     void set_ground(const std::vector<float>& vertices, const std::vector<uint32_t>& indices, const Image& base,
         const std::vector<Image>& paints, int mask_width, int mask_height, const std::vector<std::vector<uint8_t>>& masks);
+    // New coverage for the paints already set (the same number, the same
+    // size); false if they don't match, and nothing changes.
+    bool update_masks(int mask_width, int mask_height, const std::vector<std::vector<uint8_t>>& masks);
     // Water triangles, laid out like the ground's.
     void set_water(const std::vector<float>& vertices, const std::vector<uint32_t>& indices);
     void clear();

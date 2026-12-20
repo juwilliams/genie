@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace genie {
@@ -21,6 +22,7 @@ inline constexpr uint32_t LotWallGraph = 0x0A284D0B; // wall graph (also gives t
 inline constexpr uint32_t LotWallLayer = 0x8A84D7B0; // wall type and coverings per wall segment
 inline constexpr uint32_t LotRoof = 0xAB9406AA;      // roof outlines
 inline constexpr uint32_t CatalogRoof = 0xACA8EA06;  // roof style catalog entry (textures)
+inline constexpr uint32_t CatalogTerrainPaint = 0x4DCADB7E; // terrain paint catalog entry (ground texture)
 inline constexpr uint32_t CatalogObject = 0xCCA8E925; // buy/build catalog entry (property set)
 } // namespace type_ids
 
@@ -148,6 +150,16 @@ struct RoofEntry {
     static std::optional<std::vector<RoofEntry>> parse_all(std::span<const uint8_t> data, std::string& error);
 };
 
+// The ground's paints as Build mode leaves them: the textures painted over
+// the lot's base ground, and each one's coverage, four points per tile
+// ((4 * tiles + 1) a side, 0-255), as the lot keeps them.
+struct GroundPaint {
+    std::vector<std::string> textures;
+    int32_t mask_width = 0, mask_height = 0;
+    std::vector<std::vector<uint8_t>> masks;
+    bool operator==(const GroundPaint&) const = default;
+};
+
 // The parts of a lot's architecture the lot view draws.
 struct LotArchitecture {
     StringMap floor_map;
@@ -160,6 +172,13 @@ struct LotArchitecture {
     WallLayer wall_layer;
     std::string walls_error; // why there are no walls, if they couldn't be read
     std::vector<RoofEntry> roofs;
+    // Set once the ground has been painted in Build mode; until then the
+    // lot's own paints stand.
+    std::optional<GroundPaint> painted;
+    // Set once water has been added or taken away in Build mode: the water
+    // level at each ground corner (the elevation grid's size, y-major);
+    // water stands where it's above the ground. Until then the lot's own.
+    std::optional<std::vector<float>> water;
 
     static std::optional<LotArchitecture> load(const DbpfPackage& package, std::string& error);
 };
@@ -234,18 +253,35 @@ bool is_lowerable_wall(const LotArchitecture& arch, size_t line);
 // The highest level with any floor or wall on it (gables aside).
 int top_built_level(const LotArchitecture& arch);
 // The wall lines the cutaway view lowers for a camera looking from the
-// direction (`toward_x`, `toward_y`) in the lot's plan: every inside wall,
-// and the outside walls facing the camera with more of the house behind them.
+// direction (`toward_x`, `toward_y`) in the lot's plan: with the rooms known,
+// each room's walls between the camera and its middle (walls bounding no
+// room stay up); otherwise every inside wall, and the outside walls facing
+// the camera with more of the house behind them.
 std::vector<bool> cutaway_walls(const LotArchitecture& arch, float toward_x, float toward_y);
 // Per wall line, which of its sides are indoors (bit 1 its left, bit 2 its
 // right, as in build_walls); 0 for lines that aren't whole walls.
 std::vector<uint8_t> indoor_sides(const LotArchitecture& arch);
+// Per wall line, the rooms on its left and right (0 outdoors), as build_walls
+// has its sides; `known` is false when the lot doesn't number its rooms, and
+// then a side with a floor reads -1.
+struct WallLineRooms {
+    bool known = false;
+    std::vector<std::pair<int32_t, int32_t>> sides;
+};
+WallLineRooms wall_line_rooms(const LotArchitecture& arch);
+// A half wall (the fence-like short walls with wallpaper): it keeps its height
+// in cutaway and drops only with walls down.
+bool is_half_wall(const LotArchitecture& arch, size_t line);
 // An outside wall: indoors on one side only.
 bool is_exterior_wall(const std::vector<uint8_t>& sides, size_t line);
 // Cutaway cuts the walls whose face turns at most 60 degrees from the camera
 // (|cos| of the angle at least this): both front walls of a room seen from
 // near a diagonal, only the one most across the view seen nearly head-on.
 inline constexpr float kCutawayFacing = 0.5f;
+// A room's wall drops in cutaway when its outside (away from the room's
+// middle) turns toward the camera by more than this (cos of the angle):
+// both front walls from a diagonal, not the side walls from straight on.
+inline constexpr float kCutawayRoomFacing = 0.1f;
 // How far from a corner a lowered wall slopes back down to its stub (tiles):
 // one wall tile, as the game's corner wedges.
 inline constexpr float kCutawayRamp = 1.0f;

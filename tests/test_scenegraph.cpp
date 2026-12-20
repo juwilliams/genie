@@ -471,8 +471,10 @@ TEST_CASE("walls meeting at a corner close it, and free ends are capped")
             if (g.material == "a" && std::abs(g.vertices[v] - 1.075f) < 1e-4f && std::abs(g.vertices[v + 1] + 0.075f) < 1e-4f) ++corner_hits;
         }
     }
-    // Two wall faces per side (4 triangles each) plus one end cap (2 triangles).
-    CHECK(a == 10 && b == 10);
+    // Two wall faces per side (4 triangles each), plus the side's half of
+    // each of the two free ends (2 triangles each): an end is covered on
+    // each side of the wall's line as that side's face is.
+    CHECK(a == 12 && b == 12);
     CHECK(top == 12);
     CHECK(highest == kWallHeight);
     // Both walls' outer faces reach the same outside corner (bottom and top vertices).
@@ -673,4 +675,33 @@ TEST_CASE("lot imposter materials draw as the game's imposters.matShad says")
     // Everything else keeps its mipmaps.
     auto plain = genie::material_from_definition(make("StandardMaterial", {{"stdMatBaseTextureName", "t"}}), "t");
     CHECK(plain.filter == Filter::Mipmapped && !plain.clamp_uv && !plain.blend_with_opaque);
+}
+
+TEST_CASE("a mirrored pose swaps left and right bones, reflected across X")
+{
+    CHECK(mirrored_bone("l_hand") == "r_hand");
+    CHECK(mirrored_bone("r_hand_grip") == "l_hand_grip");
+    CHECK(mirrored_bone("spine0") == "spine0");
+    SimSkeleton sk;
+    for (const char* name : {"root", "l_hand", "r_hand"}) {
+        SimSkeleton::Bone b;
+        b.name = name;
+        sk.bones.push_back(b);
+    }
+    std::vector<SimTransform> pose(3);
+    pose[0].m[0][3] = 0.5f;  // the root off to one side
+    pose[1].m[0][3] = 0.25f; // the left hand out
+    pose[1].m[1][3] = 1.0f;
+    pose[1].m[0][1] = 0.6f;  // and turned
+    pose[1].m[1][0] = -0.6f;
+    mirror_pose(sk, pose);
+    CHECK(std::fabs(pose[0].m[0][3] + 0.5f) < 1e-6f);
+    // The right hand is where the left was, reflected; the left where the right was.
+    CHECK(std::fabs(pose[2].m[0][3] + 0.25f) < 1e-6f);
+    CHECK(std::fabs(pose[2].m[1][3] - 1.0f) < 1e-6f);
+    CHECK(std::fabs(pose[2].m[0][1] + 0.6f) < 1e-6f);
+    CHECK(std::fabs(pose[2].m[1][0] - 0.6f) < 1e-6f);
+    CHECK(std::fabs(pose[1].m[0][3]) < 1e-6f);
+    const RootPlacement r = mirrored(RootPlacement{0.3f, 0.4f, 0.5f, true});
+    CHECK(std::fabs(r.x + 0.3f) < 1e-6f && std::fabs(r.y - 0.4f) < 1e-6f && std::fabs(r.yaw + 0.5f) < 1e-6f);
 }

@@ -41,6 +41,20 @@ LaunchOptions parse_command_line(int argc, char** argv)
             opts.open_lot = std::atoi(argv[++i]);
         } else if (arg == "--cas") {
             opts.open_cas = true;
+        } else if (arg == "--family-tree") {
+            opts.open_family_tree = true;
+        } else if (arg == "--lab") {
+            // Bare, the lab watches whatever the Sims do; with
+            // "object:Interaction" it sends a Sim to do that.
+            opts.lab = i + 1 < argc && std::string_view(argv[i + 1]).rfind("--", 0) != 0 ? argv[++i] : "*";
+        } else if (arg == "--lab-sim" && i + 1 < argc) {
+            opts.lab_sim = std::atoi(argv[++i]);
+        } else if (arg == "--lab-log" && i + 1 < argc) {
+            opts.lab_log = argv[++i];
+        } else if (arg == "--lab-shots" && i + 1 < argc) {
+            opts.lab_shots = argv[++i];
+        } else if (arg == "--lab-every" && i + 1 < argc) {
+            opts.lab_every = std::max(1, std::atoi(argv[++i]));
         }
     }
     return opts;
@@ -117,6 +131,10 @@ bool Application::init(const LaunchOptions& options)
     } else {
         log::warn("No sound device ({}); continuing silently", error);
     }
+    // The Audio page's music lists, and the song a click there plays.
+    options_pages::set_music(&m_sound->music_lists(), [this](const ResourceKey& track) {
+        if (m_sound) m_sound->preview(track);
+    });
 
     // UI text: the game's FontStyle.ini names each style's face, size and
     // weight; each is drawn with that font where it's installed (the game's
@@ -217,6 +235,14 @@ bool Application::init(const LaunchOptions& options)
         m_font ? font_path : std::filesystem::path());
 
     m_hood_view = std::make_unique<NeighborhoodView>(m_resources);
+    // While a neighborhood loads, a big lot can take many seconds to build on
+    // this thread. Windows calls a window that doesn't take its messages for
+    // five seconds "not responding" and freezes its picture, so the messages
+    // are taken now and then (the events wait in SDL's queue until the main
+    // loop gets to them).
+    m_hood_view->set_busy_handler([this] {
+        if (m_screen == Screen::Loading) SDL_PumpEvents();
+    });
     if (!m_hood_view->init(error)) {
         log::error("Neighborhood view unavailable: {}", error);
         m_hood_view.reset();
@@ -224,14 +250,22 @@ bool Application::init(const LaunchOptions& options)
     m_live_hud = std::make_unique<LiveHud>(m_renderer.get(), m_resources, m_font.get(), &m_font_styles,
         static_cast<uint8_t>(m_config.language));
     m_live_hud->set_sound_handler([this](uint32_t ev) { play_ui_sound(ev); });
+    m_live_hud->set_loop_sound_handlers(
+        [this](uint32_t ev) { return m_sound ? m_sound->play_event(ev, AudioMixer::Bus::Ui, 1.0f, 0.0f, true) : 0; },
+        [this](int voice) {
+            if (m_sound) m_sound->mixer().stop(voice, 0.05f);
+        });
     m_live_hud->set_thumbnailer([this](const BuyItem& item, int size, std::vector<uint8_t>& rgba) {
         if (!m_hood_view) return false;
         if (item.kind == BuyItem::Kind::Object || item.kind == BuyItem::Kind::Fence) return m_hood_view->render_thumbnail(item.model, size, rgba);
-        if (item.kind == BuyItem::Kind::Roof) return m_hood_view->texture_thumbnail(item.material, size, rgba);
+        if (item.kind == BuyItem::Kind::Roof || item.kind == BuyItem::Kind::TerrainPaint) return m_hood_view->texture_thumbnail(item.material, size, rgba);
+        if (item.kind == BuyItem::Kind::Tool) return m_hood_view->material_thumbnail(item.material, item.subsort == "wall", size, rgba);
         return m_hood_view->material_thumbnail(item.material, item.kind == BuyItem::Kind::Wall, size, rgba);
     });
     // Buy mode: a catalog object picked is held over the lot to be placed.
     m_live_hud->set_pick_handler([this](const BuyItem& item) { return m_hood_view && m_hood_view->hold_purchase(item); });
+    // The Relationships panel's family tree: the neighbourhood's families.
+    m_live_hud->set_family_source([this]() -> const FamilyGraph* { return m_hood_view ? &m_hood_view->family_graph() : nullptr; });
     // Build mode: a tool or covering picked from the catalog is used on the lot.
     m_live_hud->set_build_pick_handler([this](const BuyItem& item) { return m_hood_view && m_hood_view->hold_build_tool(item); });
     if (m_hood_view) {
@@ -252,6 +286,10 @@ bool Application::init(const LaunchOptions& options)
     m_hood_hud = std::make_unique<NeighborhoodHud>(m_renderer.get(), m_resources, m_font.get(), &m_font_styles,
         static_cast<uint8_t>(m_config.language));
     m_hood_hud->set_sound_handler([this](uint32_t ev) { play_ui_sound(ev); });
+    // The Decorations panel's pictures, drawn from the decorations' models.
+    m_hood_hud->set_decoration_thumbnailer([this](const DecorationItem& item, int size, std::vector<uint8_t>& rgba) {
+        return m_hood_view && m_hood_view->render_thumbnail(item.model, size, rgba);
+    });
     if (!m_hood_hud->load(error)) {
         log::error("Neighborhood panels unavailable: {}", error);
         m_hood_hud.reset();
@@ -259,6 +297,8 @@ bool Application::init(const LaunchOptions& options)
     if (m_hood_view && m_hood_hud) {
         // A click on a lot opens its dialog (Enter Lot is there), as in the game.
         m_hood_view->set_lot_click_handler([this](int32_t lot) { m_hood_hud->lot_clicked(lot); });
+        // A new lot from the bin, clicked down: the interface asks its name and type.
+        m_hood_view->set_lot_placed_handler([this] { m_hood_hud->lot_placed(); });
     }
     // The Options pages show and change the settings; each change is applied
     // at once and saved to the config file.
@@ -271,6 +311,23 @@ bool Application::init(const LaunchOptions& options)
     if (m_hood_hud) m_hood_hud->set_settings(&m_config, settings_changed);
     apply_settings();
     if (options.open_cas) open_create_a_sim();
+    m_launch_family_tree = options.open_family_tree;
+    if (!options.lab.empty() && m_hood_view) {
+        // "object:Interaction" (the interaction's name may itself hold a colon).
+        NeighborhoodView::LabRequest lab;
+        if (options.lab != "*") {
+            const auto colon = options.lab.find(':');
+            lab.object = options.lab.substr(0, colon);
+            if (colon != std::string::npos) lab.interaction = options.lab.substr(colon + 1);
+        }
+        lab.sim = options.lab_sim;
+        lab.log_path = options.lab_log;
+        m_hood_view->start_lab(std::move(lab));
+        if (!options.lab_shots.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(options.lab_shots, ec);
+        }
+    }
     if (!options.open_neighborhood.empty()) {
         m_launch_lot = options.open_lot;
         for (const auto& n : m_all_hoods) {
@@ -321,12 +378,18 @@ void Application::apply_settings()
         mixer.set_bus_volume(AudioMixer::Bus::Ui, effects);
         mixer.set_bus_volume(AudioMixer::Bus::Voice, level(m_config.volume.voices, op::kMuteVoices));
         mixer.set_bus_volume(AudioMixer::Bus::Ambience, level(m_config.volume.ambience, op::kMuteAmbience));
+        mixer.set_quality(op::audio_quality(m_config));
+        // The songs ticked on the Audio page.
+        m_sound->set_track_filter([this](uint32_t list, const ResourceKey& track) { return op::track_enabled(m_config, list, track); });
     }
     gfx::set_lighting_quality(op::value(m_config, op::kLighting));
+    m_ui_scale = op::ui_scale(m_config);
     if (m_hood_view) {
         m_hood_view->set_edge_scrolling(op::value(m_config, op::kEdgeScrolling) != 0);
         m_hood_view->set_shadows(op::value(m_config, op::kShadows) != 0);
+        m_hood_view->set_reflections(op::value(m_config, op::kReflections) != 0);
     }
+    if (m_cas) m_cas->set_reflections(op::value(m_config, op::kReflections) != 0);
 }
 
 void Application::load_lighting()
@@ -357,6 +420,13 @@ void Application::to_pixels(float wx, float wy, float& px, float& py) const
     py = wy * (wh > 0 ? static_cast<float>(ph) / wh : 1.0f);
 }
 
+void Application::to_ui(float wx, float wy, float& px, float& py) const
+{
+    to_pixels(wx, wy, px, py);
+    px /= m_ui_scale;
+    py /= m_ui_scale;
+}
+
 bool Application::hud_event(const SDL_Event& ev)
 {
     if (!m_live_hud || !m_hood_view || !m_hood_view->in_lot_view() || m_hood_view->pie_menu()) {
@@ -366,18 +436,27 @@ bool Application::hud_event(const SDL_Event& ev)
     float px = 0, py = 0;
     switch (ev.type) {
     case SDL_EVENT_MOUSE_MOTION:
-        to_pixels(ev.motion.x, ev.motion.y, px, py);
+        to_ui(ev.motion.x, ev.motion.y, px, py);
         m_over_live_panel = m_live_hud->mouse_move(px, py);
         return m_hud_captured;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (ev.button.button == SDL_BUTTON_RIGHT) {
+            // A right-click on a want or fear holds it (or lets it go).
+            to_ui(ev.button.x, ev.button.y, px, py);
+            const auto slot = m_live_hud->want_slot_at(px, py);
+            if (!slot) return false;
+            const bool held = m_hood_view->toggle_want_lock(slot->first, slot->second);
+            play_ui_sound(held ? ui::View::kDefaultClickSound : instance_hash("ui_error"));
+            return true;
+        }
         if (ev.button.button != SDL_BUTTON_LEFT) return false;
-        to_pixels(ev.button.x, ev.button.y, px, py);
+        to_ui(ev.button.x, ev.button.y, px, py);
         m_hud_captured = m_live_hud->mouse_down(px, py);
         return m_hud_captured;
     case SDL_EVENT_MOUSE_BUTTON_UP: {
         if (ev.button.button != SDL_BUTTON_LEFT || !m_hud_captured) return false;
         m_hud_captured = false;
-        to_pixels(ev.button.x, ev.button.y, px, py);
+        to_ui(ev.button.x, ev.button.y, px, py);
         std::optional<NeighborhoodView::HudCommand> command;
         int sim = -1;
         m_live_hud->mouse_up(px, py, command, sim);
@@ -406,7 +485,7 @@ bool Application::hud_event(const SDL_Event& ev)
     case SDL_EVENT_MOUSE_WHEEL: {
         float mx = 0, my = 0;
         SDL_GetMouseState(&mx, &my);
-        to_pixels(mx, my, px, py);
+        to_ui(mx, my, px, py);
         return m_live_hud->mouse_move(px, py);
     }
     default:
@@ -423,19 +502,19 @@ bool Application::hood_hud_event(const SDL_Event& ev, bool& running)
     float px = 0, py = 0;
     switch (ev.type) {
     case SDL_EVENT_MOUSE_MOTION:
-        to_pixels(ev.motion.x, ev.motion.y, px, py);
+        to_ui(ev.motion.x, ev.motion.y, px, py);
         // Over a panel no lot shows its card; the world still sees the motion (a drag goes on).
         m_over_hood_panel = m_hood_hud->mouse_move(px, py);
         return m_hood_hud_captured || m_hood_hud->modal();
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (ev.button.button != SDL_BUTTON_LEFT) return m_hood_hud->modal();
-        to_pixels(ev.button.x, ev.button.y, px, py);
+        to_ui(ev.button.x, ev.button.y, px, py);
         m_hood_hud_captured = m_hood_hud->mouse_down(px, py);
         return m_hood_hud_captured;
     case SDL_EVENT_MOUSE_BUTTON_UP: {
         if (ev.button.button != SDL_BUTTON_LEFT || !m_hood_hud_captured) return m_hood_hud->modal();
         m_hood_hud_captured = false;
-        to_pixels(ev.button.x, ev.button.y, px, py);
+        to_ui(ev.button.x, ev.button.y, px, py);
         NeighborhoodHud::Command command = NeighborhoodHud::Command::None;
         int32_t lot = 0;
         m_hood_hud->mouse_up(px, py, command, lot);
@@ -444,7 +523,18 @@ bool Application::hood_hud_event(const SDL_Event& ev, bool& running)
     }
     case SDL_EVENT_MOUSE_WHEEL:
         return m_hood_hud->modal();
+    case SDL_EVENT_TEXT_INPUT:
+        if (!m_hood_hud->typing()) return false;
+        m_hood_hud->text_input(ev.text.text);
+        return true;
     case SDL_EVENT_KEY_DOWN:
+        // Naming a new lot: the keys are for the name.
+        if (m_hood_hud->typing()) {
+            NeighborhoodHud::Command command = NeighborhoodHud::Command::None;
+            m_hood_hud->typing_key(static_cast<int>(ev.key.key), command);
+            hood_hud_command(command, 0, running);
+            return true;
+        }
         if (ev.key.repeat) return m_hood_hud->modal();
         return m_hood_hud->key_down(static_cast<int>(ev.key.key)) || m_hood_hud->modal();
     default:
@@ -465,11 +555,24 @@ void Application::hood_hud_command(NeighborhoodHud::Command command, int32_t lot
     case Command::MoveIn:
         // A family moved in from the bin this session arrives by the mailbox
         // (the first time it opens; they stay on the lot for the rest of the session).
-        if (const auto residents = m_hood_hud->moved_in_characters(lot); !residents.empty()) m_hood_view->move_in_family(lot, residents);
-        else if (command == Command::MoveIn) log::info("The family moving into lot {} has no character files to bring", lot);
+        if (const auto residents = m_hood_hud->moved_in_sims(lot); !residents.empty()) m_hood_view->move_in_family(lot, residents);
+        else if (command == Command::MoveIn) log::info("The family moving into lot {} has no Sims to bring", lot);
         // As in the game, the lot opens once the family has moved in.
         if (!m_hood_view->open_lot(lot)) log::warn("Lot {} isn't in this neighborhood", lot);
         break;
+    case Command::CreateLot: {
+        // The lot clicked down and named: it joins the neighborhood.
+        const auto [a, b] = m_hood_hud->placing_lot();
+        LotSummary made;
+        made.name = m_hood_hud->new_lot_name();
+        made.type = m_hood_hud->new_lot_community() ? 1 : 0;
+        made.width = static_cast<uint32_t>(a);
+        made.depth = static_cast<uint32_t>(b);
+        made.id = m_hood_view->create_lot(made.name, made.community());
+        if (made.id) m_hood_hud->add_lot(made);
+        else log::warn("The new lot \"{}\" couldn't be made", made.name);
+        break;
+    }
     case Command::CreateFamily: open_create_a_sim(); break;
     case Command::MainMenu:
         m_screen = Screen::MainMenu;
@@ -493,6 +596,7 @@ void Application::open_create_a_sim()
         }
     }
     m_cas_return = m_screen == Screen::CreateASim ? Screen::MainMenu : m_screen;
+    m_cas->set_reflections(options_pages::value(m_config, options_pages::kReflections) != 0);
     m_cas->begin();
     m_screen = Screen::CreateASim;
     SDL_StartTextInput(m_window.handle());
@@ -706,17 +810,45 @@ void Application::render()
         const Uint64 scene_start = SDL_GetTicksNS();
         // A plumbob floats over every lot a family lives on.
         if (m_hood_hud && !m_hood_view->in_lot_view()) m_hood_view->set_family_lots(m_hood_hud->family_lots());
+        // An empty lot carried from the bin follows the mouse out over the
+        // neighborhood (not over the panels); typing its name takes the keys.
+        if (m_hood_hud && !m_hood_view->in_lot_view()) {
+            auto [a, b] = m_hood_hud->placing_lot();
+            if (m_over_hood_panel) a = b = 0;
+            m_hood_view->set_lot_placement(a, b);
+            if (!m_hood_hud->naming_lot() && m_hood_view->lot_held()) m_hood_view->cancel_lot_placement();
+            // The Decorations panel's tools work out over the neighborhood
+            // (not over the panels), while the panel is open.
+            for (const auto& r : m_hood_hud->take_decoration_requests()) {
+                if (r.kind == NeighborhoodHud::DecorationRequest::Undo) m_hood_view->undo_decoration();
+                else if (r.kind == NeighborhoodHud::DecorationRequest::Redo) m_hood_view->redo_decoration();
+                else m_hood_view->set_decoration_tool(r.tool, r.guid);
+            }
+            if (!m_hood_hud->decorating() && m_hood_view->decoration_tool() != DecorationTool::None) m_hood_view->set_decoration_tool(DecorationTool::None);
+            m_hood_view->set_decoration_hidden(m_over_hood_panel);
+            m_hood_hud->set_decoration_state(m_hood_view->decoration_tool(), m_hood_view->decoration_held(), m_hood_view->can_undo_decoration(),
+                m_hood_view->can_redo_decoration());
+            if (m_hood_hud->typing() != SDL_TextInputActive(m_window.handle())) {
+                if (m_hood_hud->typing()) SDL_StartTextInput(m_window.handle());
+                else SDL_StopTextInput(m_window.handle());
+            }
+        }
         m_hood_view->draw(pw, ph);
         m_times.scene_ns += SDL_GetTicksNS() - scene_start;
         // Over the 3D view, 2D draws in window pixels (the menus' layout size
-        // would letterbox it).
+        // would letterbox it), divided by the UI scale: the panels lay out in
+        // that size (uw by uh) and the renderer stretches it over the window.
         const float layout_w = m_renderer->logical_width(), layout_h = m_renderer->logical_height();
-        m_renderer->set_logical_size(static_cast<float>(pw), static_cast<float>(ph));
+        const int uw = std::max(1, static_cast<int>(std::lround(pw / m_ui_scale)));
+        const int uh = std::max(1, static_cast<int>(std::lround(ph / m_ui_scale)));
+        m_renderer->set_logical_size(static_cast<float>(uw), static_cast<float>(uh));
+        m_renderer->begin(pw, ph);
+        m_renderer->set_ui_scale(m_ui_scale);
         // Label for the open lot (the neighborhood's panels show the lot under the cursor).
         const bool panels = m_hood_hud && !m_hood_view->in_lot_view();
         const std::string label = panels ? std::string() : m_hood_view->status_text();
         if (!label.empty() && m_font) {
-            m_renderer->begin(pw, ph);
+            m_renderer->begin(uw, uh);
             const float size = 16.0f;
             const float w = m_font->measure(label, size);
             m_renderer->fill_rect({8, 8, w + 16, m_font->line_height(size) + 8}, {0, 0, 0, 160});
@@ -730,14 +862,21 @@ void Application::render()
             m_hood_view->set_build_mode(m_live_hud->build_mode());
             if (!m_hood_view->holding_purchase() && !m_hood_view->holding_build_tool()) m_live_hud->clear_catalog_pick();
             else if (m_hood_view->holding_build_tool() && !m_live_hud->has_catalog_pick()) m_hood_view->drop_build_tool();
+            // --family-tree: pick a resident first, so the tree has a Sim to centre on.
+            if (m_launch_family_tree) m_hood_view->pick_first_sim_if_none();
             m_live_hud->update(m_hood_view->hud_info());
-            m_live_hud->draw(pw, ph);
+            if (m_launch_family_tree && m_live_hud->open_family_tree()) m_launch_family_tree = false;
+            m_live_hud->draw(uw, uh);
         }
         if (panels) {
             m_hood_hud->set_hovered_lot(m_over_hood_panel ? 0 : m_hood_view->hovered_lot_id());
-            m_hood_hud->draw(pw, ph);
+            m_hood_hud->draw(uw, uh);
         }
-        draw_pie_menu(pw, ph);
+        draw_pie_menu(uw, uh);
+        m_renderer->set_ui_scale(1);
+        // The animation lab's marks sit on the 3D view: in window pixels.
+        m_renderer->set_logical_size(static_cast<float>(pw), static_cast<float>(ph));
+        draw_lab_overlay(pw, ph);
         m_renderer->set_logical_size(layout_w, layout_h);
         return;
     }
@@ -769,6 +908,47 @@ void Application::render()
     m_renderer->flush();
 }
 
+void Application::draw_lab_overlay(int pw, int ph)
+{
+    if (!m_hood_view || !m_hood_view->in_lot_view()) return;
+    const NeighborhoodView::LabOverlay lab = m_hood_view->lab_overlay(pw, ph);
+    if (lab.text.empty() && lab.marks.empty()) return;
+    m_renderer->begin(pw, ph);
+    auto color = [](const std::array<uint8_t, 4>& c) { return gfx::Color{c[0], c[1], c[2], c[3]}; };
+    // Lines as runs of small squares (dotted: spaced out).
+    for (const auto& l : lab.lines) {
+        const float dx = l.x1 - l.x0, dy = l.y1 - l.y0;
+        const float length = std::hypot(dx, dy);
+        const float step = l.dotted ? 6.0f : 1.5f;
+        const int n = std::min(2000, static_cast<int>(length / step) + 1);
+        for (int k = 0; k <= n; ++k) {
+            const float t = n > 0 ? static_cast<float>(k) / static_cast<float>(n) : 0;
+            m_renderer->fill_rect({l.x0 + dx * t - 1, l.y0 + dy * t - 1, 2, 2}, color(l.color));
+        }
+    }
+    const float size = 13.0f;
+    for (const auto& m : lab.marks) {
+        // A dark edge so each shows on any floor.
+        m_renderer->fill_rect({m.x - m.size / 2 - 1, m.y - m.size / 2 - 1, m.size + 2, m.size + 2}, {0, 0, 0, 200});
+        m_renderer->fill_rect({m.x - m.size / 2, m.y - m.size / 2, m.size, m.size}, color(m.color));
+        if (!m.label.empty() && m_font) {
+            m_font->draw(m.label, m.x + m.size / 2 + 3 + 1, m.y - size / 2 + 1, size, {0, 0, 0, 255});
+            m_font->draw(m.label, m.x + m.size / 2 + 3, m.y - size / 2, size, {m.color[0], m.color[1], m.color[2], m.color[3]});
+        }
+    }
+    if (m_font && !lab.text.empty()) {
+        const float line = m_font->line_height(size);
+        float width = 0;
+        for (const std::string& t : lab.text) width = std::max(width, m_font->measure(t, size));
+        const float x = 8, y = 44;
+        m_renderer->fill_rect({x, y, width + 16, line * static_cast<float>(lab.text.size()) + 12}, {0, 0, 0, 170});
+        for (size_t i = 0; i < lab.text.size(); ++i) {
+            m_font->draw(lab.text[i], x + 8, y + 6 + line * static_cast<float>(i), size, {235, 235, 235, 255});
+        }
+    }
+    m_renderer->flush();
+}
+
 void Application::draw_pie_menu(int pw, int ph)
 {
     if (!m_hood_view) return;
@@ -783,9 +963,13 @@ void Application::draw_pie_menu(int pw, int ph)
         }
     }
     const bool open = pie && m_pie_view && m_pie_view->is_open();
-    // Every frame, so the head's model is let go once the menu closes.
-    m_hood_view->draw_pie_head(pw, ph, open ? m_pie_view->center_x() : 0, open ? m_pie_view->center_y() : 0,
-        open ? m_pie_view->head_half() : 0, open ? m_pie_view->mouse_x() : 0, open ? m_pie_view->mouse_y() : 0);
+    // Every frame, so the head's model is let go once the menu closes. It
+    // draws in the window's pixels; the menu (pw by ph) is in UI units.
+    const float s = m_ui_scale;
+    int ww = 0, wh = 0;
+    m_window.drawable_size(ww, wh);
+    m_hood_view->draw_pie_head(ww, wh, open ? m_pie_view->center_x() * s : 0, open ? m_pie_view->center_y() * s : 0,
+        open ? m_pie_view->head_half() * s : 0, open ? m_pie_view->mouse_x() * s : 0, open ? m_pie_view->mouse_y() * s : 0);
     if (open) m_pie_view->draw(pw, ph);
 }
 
@@ -795,14 +979,14 @@ bool Application::pie_event(const SDL_Event& ev)
     float px = 0, py = 0;
     switch (ev.type) {
     case SDL_EVENT_MOUSE_MOTION:
-        to_pixels(ev.motion.x, ev.motion.y, px, py);
+        to_ui(ev.motion.x, ev.motion.y, px, py);
         m_pie_view->mouse_move(px, py);
         return true;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_WHEEL:
         return true;
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        to_pixels(ev.button.x, ev.button.y, px, py);
+        to_ui(ev.button.x, ev.button.y, px, py);
         int entry = -1;
         const PieMenuView::Result r = ev.button.button == SDL_BUTTON_LEFT ? m_pie_view->click(px, py, entry)
             : ev.button.button == SDL_BUTTON_RIGHT                         ? m_pie_view->back()
@@ -964,7 +1148,9 @@ void Application::main_loop(const LaunchOptions& options)
         }
 
         const Uint64 now = SDL_GetTicksNS();
-        const double dt = static_cast<double>(now - last_tick) / 1e9;
+        double dt = static_cast<double>(now - last_tick) / 1e9;
+        // A lab run to a set number of frames steps time evenly, so two runs line up frame for frame.
+        if (!options.lab.empty() && options.max_frames > 0) dt = 1.0 / 30.0;
         last_tick = now;
         report_frame_times(now);
         if (m_screen == Screen::Neighborhood && m_hood_view) m_hood_view->update(dt);
@@ -1002,6 +1188,10 @@ void Application::main_loop(const LaunchOptions& options)
         const bool last = !loading && options.max_frames > 0 && frame >= options.max_frames;
         if (last && !options.screenshot_path.empty()) {
             save_screenshot(options.screenshot_path);
+        }
+        if (!options.lab_shots.empty() && !loading && m_screen == Screen::Neighborhood && m_hood_view && m_hood_view->in_lot_view() &&
+            frame % options.lab_every == 0) {
+            save_screenshot(options.lab_shots / std::format("frame_{:05}.bmp", frame));
         }
         if (m_snapshot_pending && !loading) {
             // The puck's camera: the frame as drawn, into the Snapshots folder.
@@ -1059,6 +1249,7 @@ void Application::report_frame_times(uint64_t now_ns)
 
 void Application::shutdown()
 {
+    options_pages::set_music(nullptr, {});
     m_sound.reset();
     if (m_loading) m_loading->stop_thread(); // before the window and its context go
     m_hood_view.reset();

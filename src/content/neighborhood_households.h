@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,6 +13,25 @@
 #include <vector>
 
 namespace genie {
+
+struct Model;
+struct SimRig;
+
+// A Sim of a family moving onto a lot: from their character file (a Sim
+// the neighborhood already has), or, for a Sim just made in Create a Sim
+// that has no file yet, the body Create a Sim built with its rig.
+struct MovingSim {
+    std::filesystem::path character;
+    std::shared_ptr<const Model> body;
+    std::shared_ptr<const SimRig> rig;
+    std::string first_name;
+    uint32_t guid = 0; // the Sim's GUID in the neighborhood
+    // For a new Sim, what Create a Sim chose, by the game's person data
+    // numbers (a Sim with a character file has the neighborhood's own), and
+    // its 64x64 RGBA head shot.
+    std::vector<int16_t> person_data;
+    std::shared_ptr<const std::vector<uint8_t>> portrait;
+};
 
 // A household of a neighborhood, from its family record (FAMI) and the text
 // list of the same instance (its name, then its bio).

@@ -5,6 +5,8 @@
 #include "content/property_set.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -380,6 +382,24 @@ public:
         static const std::map<std::string, std::shared_ptr<sg::Collection>> kNone;
         if (key.type == type_ids::ScenegraphShpe) return add_shape(key, SimTransform{}, category, kNone, out);
         if (key.type == type_ids::ScenegraphCres) return add_cres(key, category, kNone, out);
+        // Painted overlays (eyebrows, makeup, stubble): a texture laid over
+        // the face's, in its layer's order (assemble_sim does the laying).
+        if (key.type == type_ids::TextureOverlay) {
+            auto d = read(key);
+            std::string e;
+            auto entry = d ? PropertySet::parse(*d, e) : std::nullopt;
+            const std::vector<ResourceKey> keys = key_list(key);
+            const auto idx = entry ? parse_int(entry->get("materialkeyidx")) : std::nullopt;
+            auto m = idx && *idx >= 0 && static_cast<size_t>(*idx) < keys.size() ? collection(keys[static_cast<size_t>(*idx)]) : std::nullopt;
+            const sg::Block* mat = m ? m->first(sg::block::Material) : nullptr;
+            const std::string* texture = mat ? mat->property("stdMatBaseTextureName") : nullptr;
+            if (!texture || texture->empty()) {
+                ++m_missing;
+                return;
+            }
+            paint.emplace_back(parse_int(entry->get("layer")).value_or(0), *texture);
+            return;
+        }
         // Mesh overlays (glasses, beards) are written like the parts.
         if (key.type != type_ids::SkinEntry && key.type != type_ids::MeshOverlay) return;
         auto d = read(key);
@@ -449,6 +469,8 @@ public:
     void cache_textures(SimBuilder::TextureCache* cache) { m_textures = cache; }
 
     int missing() const { return m_missing; }
+    // The painted overlays' textures, by layer (lowest first once sorted).
+    std::vector<std::pair<int, std::string>> paint;
 
 private:
     const ResourceIndex& m_resources;
@@ -615,10 +637,13 @@ void euler_quaternion(float x, float y, float z, float q[4])
 // A node's transform relative to its parent at `tick`: keyed values where
 // the animation has them, else `rest`. A keyed rotation is turned by the
 // joint's orientation (`orientation` after the keyed angles).
-SimTransform animated(std::string_view name, const sg::Transform& rest, const float orientation[4], const Animation& a, float tick)
+// Keyed positions are taken `scale` times (a teen playing an adult's
+// animation).
+SimTransform animated(std::string_view name, const sg::Transform& rest, const float orientation[4], const Animation& a, float tick,
+    Animation::Skeletons which = Animation::Skeletons::Any, int target = -1, float scale = 1)
 {
     sg::Transform t = rest;
-    if (const AnimationChannel* r = a.find(name, AnimationChannel::Rotation); r && r->kind == AnimationChannel::EulerDegrees) {
+    if (const AnimationChannel* r = a.find(name, AnimationChannel::Rotation, 3, which, target); r && r->kind == AnimationChannel::EulerDegrees) {
         float e[4];
         euler_quaternion(r->sample(0, tick), r->sample(1, tick), r->sample(2, tick), e);
         const float* o = orientation;
@@ -628,15 +653,18 @@ SimTransform animated(std::string_view name, const sg::Transform& rest, const fl
         t.q[2] = o[3] * e[2] + o[0] * e[1] - o[1] * e[0] + o[2] * e[3];
         t.q[3] = o[3] * e[3] - o[0] * e[0] - o[1] * e[1] - o[2] * e[2];
     }
-    if (const AnimationChannel* p = a.find(name, AnimationChannel::Position); p && p->kind == AnimationChannel::Vector) {
-        for (int i = 0; i < 3; ++i) t.t[i] = p->sample(static_cast<size_t>(i), tick);
+    if (const AnimationChannel* p = a.find(name, AnimationChannel::Position, 3, which, target); p && p->kind == AnimationChannel::Vector) {
+        for (int i = 0; i < 3; ++i) t.t[i] = p->sample(static_cast<size_t>(i), tick) * scale;
     }
     return SimTransform::from(t);
 }
 
 class Poser {
 public:
-    Poser(const SimSkeleton& s, const Animation& a, float tick, std::vector<SimTransform>& world) : m_s(s), m_a(a), m_tick(tick), m_world(world) {}
+    Poser(const SimSkeleton& s, const Animation& a, float tick, std::vector<SimTransform>& world, float scale = 1)
+        : m_s(s), m_a(a), m_tick(tick), m_world(world), m_scale(scale)
+    {
+    }
 
     // Two-bone IK: turns `upper` so the middle joint lies toward the pole at
     // the distance that lets `middle` reach the target, then turns `middle`
@@ -668,7 +696,7 @@ public:
         // parent instead. The animation's IK chains say which, and aren't
         // read, so a target out of the limb's reach that its parent's space
         // brings within it is taken from there (and its turn with it).
-        if (!goal_at && length(position(*goal) - pa) > (len_a + len_b) * 1.3f) {
+        if (!goal_at && !framed(target) && length(position(*goal) - pa) > (len_a + len_b) * 1.3f) {
             if (const int t = m_s.find(target); t >= 0 && bone(t).parent >= 0) {
                 const SimTransform alt = from_parent(t, target);
                 if (length(position(alt) - pa) <= (len_a + len_b) * 1.3f) {
@@ -677,54 +705,260 @@ public:
                 }
             }
         }
-        const V3 to_goal = position(*goal) - pa;
+        std::optional<V3> pole_at;
+        if (m_a.find(pole, AnimationChannel::Position)) {
+            if (const auto p = node(pole)) pole_at = position(*p);
+        }
+        // The end takes the target's turn as it is: it is keyed in the end
+        // bone's own frame. (Taken relative to the two rest poses, it bent
+        // the hands up at the wrist.)
+        std::optional<SimTransform> turn;
+        if (m_s.find(orient) >= 0 && m_a.find(orient, AnimationChannel::Rotation)) turn = node(orient);
+        reach(a, m, e, position(*goal), pole_at, turn ? &*turn : nullptr);
+    }
+
+    // The limbs the animation's IK chains move, as the game does: each
+    // chain's end reaches for its targets, blended by their contact
+    // weights, each keyed in its own frame (the animation's space, a joint
+    // of the Sim, or a node of the IK object); its middle joint bends
+    // toward the pole, keyed from the chain's twist joint. Returns the end
+    // bones it posed.
+    std::vector<int> chains(const IkObjectFrame* ik_object)
+    {
+        std::vector<int> done;
+        if (m_a.ik_chains.empty()) return done;
+        std::unordered_map<uint32_t, std::string> names;
+        for (const AnimationChannel& c : m_a.channels) {
+            if (m_a.sim_target(c.target)) names.emplace(crc32_mpeg2(c.name), c.name);
+        }
+        auto name_of = [&](uint32_t h) -> const std::string* {
+            const auto it = names.find(h);
+            return it == names.end() ? nullptr : &it->second;
+        };
+        auto joint = [&](uint32_t h) {
+            if (!h) return -1;
+            if (m_joint_hashes.empty()) {
+                for (const SimSkeleton::Bone& b : m_s.bones) m_joint_hashes.push_back(crc32_mpeg2(b.name));
+            }
+            for (size_t i = 0; i < m_joint_hashes.size(); ++i) {
+                if (m_joint_hashes[i] == h) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        for (const Animation::IkChain& chain : m_a.ik_chains) {
+            if (!m_a.sim_target(chain.target)) continue;
+            const int a = joint(chain.begin), e = joint(chain.end);
+            if (a < 0 || e < 0) continue;
+            // The joint it bends at: the elbow or knee between them (the
+            // arm has a bicep and wrist joint in between too).
+            int m = -1;
+            bool reaches = false;
+            for (int b = bone(e).parent; b >= 0; b = bone(b).parent) {
+                if (b == a) {
+                    reaches = true;
+                    break;
+                }
+                const std::string& n = bone(b).name;
+                if (m < 0 && (n.find("forearm") != std::string::npos || n.find("calf") != std::string::npos)) m = b;
+            }
+            if (!reaches) continue;
+            if (m < 0) m = bone(e).parent;
+            if (m == a) continue; // two-bone limbs only
+            // Where each target puts the end, and how much it counts.
+            V3 sum{0, 0, 0};
+            float total = 0;
+            std::optional<SimTransform> turn; // the heaviest target's turn
+            float heaviest = -1;
+            for (const Animation::IkTarget& g : chain.targets) {
+                const std::string* at = name_of(g.translation);
+                if (!at) continue;
+                float weight = 1;
+                if (const std::string* c = name_of(g.contact)) {
+                    if (const AnimationChannel* ch = m_a.find(*c, 3, 1)) weight = std::clamp(ch->sample(0, m_tick), 0.0f, 1.0f);
+                }
+                if (chain.targets.size() == 1) weight = 1;
+                std::optional<SimTransform> frame;
+                switch (g.type) {
+                case 0: frame.emplace(); break;
+                case 1:
+                    if (const int j = joint(g.bone); j >= 0) frame = w(j);
+                    break;
+                case 2:
+                    if (ik_object && *ik_object) frame = (*ik_object)(g.bone);
+                    break;
+                default: break;
+                }
+                if (!frame) continue;
+                SimTransform goal = *frame * keyed(*at);
+                if (const std::string* r2 = name_of(g.rotation2)) goal = goal * keyed(*r2);
+                if (weight > heaviest) heaviest = weight, turn = goal;
+                const V3 p = position(goal);
+                sum = sum + p * weight;
+                total += weight;
+            }
+            if (!turn) continue;
+            V3 goal = total > 1e-4f ? sum * (1 / total) : position(*turn);
+            // The chain's own weight: how far it follows its targets
+            // rather than the limb's keyed (or resting) pose.
+            if (const std::string* wn = name_of(chain.weight)) {
+                if (const AnimationChannel* ch = m_a.find(*wn, 4, 1)) {
+                    const float k = std::clamp(ch->sample(0, m_tick), 0.0f, 1.0f);
+                    const V3 fk = position(w(e));
+                    goal = fk + (goal - fk) * k;
+                    if (k < 1e-3f) {
+                        done.push_back(e);
+                        continue;
+                    }
+                }
+            }
+            std::optional<V3> pole;
+            if (const std::string* pn = name_of(chain.twist)) {
+                SimTransform frame;
+                if (const int j = joint(chain.twist_bone); j >= 0) frame = w(j);
+                if (m_a.find(*pn, AnimationChannel::Position)) pole = position(frame * keyed(*pn));
+            }
+            reach(a, m, e, goal, pole, &*turn);
+            done.push_back(e);
+        }
+        return done;
+    }
+
+private:
+    // A limb's IK as the game solves it (Body Shop's cIKStrategy7DOF, the
+    // engine the game shares): limb joints point along +Y; the upper joint
+    // (shoulder, hip) swings so the middle joint lies toward the pole at
+    // the distance that lets the end reach `goal`; the middle joint
+    // (elbow, knee) is a hinge, bending about its own X axis alone; the end
+    // takes `orient`'s turn. The arm's twist joints share the twist, so the
+    // skin doesn't wring: the bicep takes 65% of the shoulder's twist and
+    // the wrist 75% of the hand's.
+    void reach(int a, int m, int e, V3 goal, std::optional<V3> pole, const SimTransform* orient)
+    {
+        // The chain from `a` to `e`; the twist joints are the ones just
+        // above the middle and the end (the bicep and wrist) if any.
+        std::vector<int> path;
+        for (int b = e; b >= 0; b = bone(b).parent) {
+            path.insert(path.begin(), b);
+            if (b == a) break;
+        }
+        if (path.empty() || path.front() != a) return;
+        const auto mi = std::find(path.begin(), path.end(), m);
+        if (mi == path.end() || mi == path.begin() || mi + 1 == path.end()) return;
+        const int upper_twist = *(mi - 1) != a ? *(mi - 1) : -1;
+        const int lower_twist = path[path.size() - 2] != m ? path[path.size() - 2] : -1;
+
+        const V3 rest_a = position(bone(a).world), rest_m = position(bone(m).world), rest_e = position(bone(e).world);
+        const float len_a = length(rest_m - rest_a), len_b = length(rest_e - rest_m);
+        if (len_a < 1e-5f || len_b < 1e-5f) return;
+        // The hand's wanted turn, before the arm moves: the animation's
+        // own, else the one it has now relative to the forearm.
+        const SimTransform hand_from_forearm = turn_of(w(m)).inverse() * turn_of(w(e));
+        const V3 s = position(w(a));
+        const V3 to_goal = goal - s;
         const float d = std::clamp(length(to_goal), std::fabs(len_a - len_b) + 1e-3f, len_a + len_b - 1e-3f);
         const V3 u = normalized(to_goal);
         if (length(u) == 0) return;
-        V3 bend = position(w(m)) - pa;
-        if (m_a.find(pole, AnimationChannel::Position)) {
-            if (const auto p = node(pole)) bend = position(*p) - pa;
-        }
+        V3 bend = pole ? *pole - s : position(w(m)) - s;
         V3 v = bend - u * dot(bend, u);
         if (dot(v, v) < 1e-8f) {
-            v = position(w(m)) - pa;
+            v = position(w(m)) - s;
             v = v - u * dot(v, u);
         }
         if (dot(v, v) < 1e-8f) v = cross(u, V3{1, 0, 0});
         v = normalized(v);
-        const float c = std::clamp((len_a * len_a + d * d - len_b * len_b) / (2 * len_a * d), -1.0f, 1.0f);
-        const V3 knee = pa + u * (len_a * c) + v * (len_a * std::sqrt(1 - c * c));
-        const V3 tip = pa + u * d;
-        aim(a, pa, position(w(m)) - pa, knee - pa);
-        aim(m, position(w(m)), position(w(e)) - position(w(m)), tip - position(w(m)));
+        // The shoulder's angle off the line to the goal, toward the pole.
+        const float ca = std::clamp((len_a * len_a + d * d - len_b * len_b) / (2 * len_a * d), -1.0f, 1.0f);
+        const V3 dir = normalized(u * ca + v * std::sqrt(1 - ca * ca));
+        // The hinge's frame: Y along the upper bone, Z toward the goal's
+        // side (a hinge turn about X takes Y toward Z), X = Y x Z.
+        const V3 tip = s + u * d;
+        const V3 elbow = s + dir * len_a;
+        V3 z = (tip - elbow) - dir * dot(tip - elbow, dir);
+        if (dot(z, z) < 1e-10f) z = v * -1.0f;
+        z = normalized(z);
+        const V3 x = normalized(cross(dir, z));
+        SimTransform frame; // upper bone's world turn, twist and all
+        const V3 cols[3] = {x, dir, z};
+        for (int c = 0; c < 3; ++c) {
+            frame.m[0][c] = cols[c].x;
+            frame.m[1][c] = cols[c].y;
+            frame.m[2][c] = cols[c].z;
+        }
+        if (upper_twist >= 0) {
+            // The upper joint's own turn in its parent's frame (its rest
+            // turn included); its Y angle, as Z-Y-X angles, is the twist.
+            SimTransform parent;
+            if (bone(a).parent >= 0) parent = turn_of(w(bone(a).parent));
+            const SimTransform rest = turn_of(SimTransform::from(sg::Transform{{0, 0, 0}, {bone(a).local.q[0], bone(a).local.q[1], bone(a).local.q[2], bone(a).local.q[3]}}));
+            const SimTransform rel = (parent * rest).inverse() * frame;
+            const float beta = std::atan2(-rel.m[2][0], std::sqrt(rel.m[0][0] * rel.m[0][0] + rel.m[1][0] * rel.m[1][0]));
+            set_turn(a, frame * about_y(-0.65f * beta));
+            set_turn(upper_twist, frame);
+        } else {
+            set_turn(a, frame);
+        }
+        // The elbow (knee) bends about its X axis alone.
+        const float cm = std::clamp((len_a * len_a + len_b * len_b - d * d) / (2 * len_a * len_b), -1.0f, 1.0f);
+        const float theta = std::numbers::pi_v<float> - std::acos(cm);
+        const float xa[3] = {1, 0, 0}, o[3] = {0, 0, 0};
+        const SimTransform lower = frame * SimTransform::rotation(xa, theta, o);
+        set_turn(m, lower);
+        const SimTransform hand = orient ? turn_of(*orient) : lower * hand_from_forearm;
+        if (lower_twist >= 0) {
+            // The hand's turn from the forearm, as Y-Z-X angles: its Y
+            // angle (about the forearm) is the twist, 75% of it the wrist's.
+            const SimTransform rel = lower.inverse() * hand;
+            const float b = std::atan2(-rel.m[2][0], rel.m[0][0]);
+            set_turn(lower_twist, lower * about_y(0.75f * b));
+        }
+        set_turn(e, hand);
+        if (trace) {
+            IkTrace t;
+            t.end = bone(e).name;
+            t.goal = {goal.x, goal.y, goal.z};
+            if (pole) t.pole = {pole->x, pole->y, pole->z}, t.has_pole = true;
+            const V3 got = position(w(e));
+            t.reached = {got.x, got.y, got.z};
+            trace->push_back(std::move(t));
+        }
+    }
 
-        const int o = m_s.find(orient);
-        if (o < 0 || !m_a.find(orient, AnimationChannel::Rotation)) return;
-        const auto target_world = node(orient);
-        if (!target_world) return;
-        // The target is keyed in the end bone's own frame: the hand (or
-        // foot) takes its turn as it is. (Taken relative to the two rest
-        // poses, it bent the hands up at the wrist.)
-        const SimTransform& wanted = *target_world;
-        const SimTransform& now = w(e);
-        // Rotation taking `now` to `wanted`: wanted.R * now.R^T, about the end joint.
-        SimTransform turn;
-        for (int r = 0; r < 3; ++r) {
-            for (int col = 0; col < 3; ++col) {
-                float s = 0;
-                for (int k = 0; k < 3; ++k) s += wanted.m[r][k] * now.m[col][k];
-                turn.m[r][col] = s;
+public:
+    std::vector<IkTrace>* trace = nullptr; // the lab's record of each solve, when it asks
+
+private:
+    static SimTransform turn_of(const SimTransform& t)
+    {
+        SimTransform r = t;
+        for (int i = 0; i < 3; ++i) r.m[i][3] = 0;
+        // Unscaled: a teen's (or a mirrored) frame keeps unit axes.
+        for (int c = 0; c < 3; ++c) {
+            const float l = std::sqrt(r.m[0][c] * r.m[0][c] + r.m[1][c] * r.m[1][c] + r.m[2][c] * r.m[2][c]);
+            if (l > 1e-8f) {
+                for (int i = 0; i < 3; ++i) r.m[i][c] /= l;
             }
         }
-        const V3 at = position(now);
+        return r;
+    }
+
+    static SimTransform about_y(float radians)
+    {
+        const float ya[3] = {0, 1, 0}, o[3] = {0, 0, 0};
+        return SimTransform::rotation(ya, radians, o);
+    }
+
+    // Turns joint `b` (and what hangs off it) about itself to world turn `r`.
+    void set_turn(int b, const SimTransform& r)
+    {
+        SimTransform turn = r * turn_of(w(b)).inverse();
+        const V3 at = position(w(b));
         const float p[3] = {at.x, at.y, at.z};
         float moved[3];
         turn.vector(p, moved);
-        for (int r = 0; r < 3; ++r) turn.m[r][3] = p[r] - moved[r];
-        turn_under(e, turn);
+        for (int i = 0; i < 3; ++i) turn.m[i][3] = p[i] - moved[i];
+        turn_under(b, turn);
     }
 
-private:
     const SimSkeleton::Bone& bone(int i) const { return m_s.bones[static_cast<size_t>(i)]; }
     SimTransform& w(int i) { return m_world[static_cast<size_t>(i)]; }
 
@@ -742,11 +976,13 @@ private:
         if (m_from_parent.contains(name)) {
             if (const int i = m_s.find(name); i >= 0 && bone(i).parent >= 0) return from_parent(i, name);
         }
+        // Keyed from a joint of the body (a jog's hands from the belly).
+        if (const int j = framed(name); j >= 0) return w(j) * keyed(name);
         // Its turn (`rot`) too, as a joint of the skeleton: keyed angles
         // after the joint's own orientation.
         if (name.size() > 3 && name.ends_with("rot") && m_from_parent.contains(name.substr(0, name.size() - 3))) {
             const int ri = m_s.find(name);
-            if (auto p = node(name.substr(0, name.size() - 3)); p && ri >= 0) return *p * animated(name, bone(ri).local, bone(ri).orientation, m_a, m_tick);
+            if (auto p = node(name.substr(0, name.size() - 3)); p && ri >= 0) return *p * animated(name, bone(ri).local, bone(ri).orientation, m_a, m_tick, Animation::Skeletons::Any, -1, m_scale);
         }
         SimTransform parent;
         if (name.size() > 3 && name.ends_with("rot")) {
@@ -767,7 +1003,7 @@ private:
     SimTransform from_parent(int i, const std::string& name)
     {
         const SimTransform& hips = w(bone(i).parent);
-        SimTransform t = hips * animated(name, bone(i).local, bone(i).orientation, m_a, m_tick);
+        SimTransform t = hips * animated(name, bone(i).local, bone(i).orientation, m_a, m_tick, Animation::Skeletons::Any, -1, m_scale);
         if (!name.ends_with("rot")) {
             const float dx = t.m[0][3] - hips.m[0][3], dy = t.m[1][3] - hips.m[1][3];
             const float out = std::sqrt(dx * dx + dy * dy);
@@ -780,11 +1016,25 @@ private:
         return t;
     }
 
+    // The joint the animation keys a target from, -1 for its own space.
+    int framed(const std::string& name)
+    {
+        const uint32_t hash = m_a.target_frame(name);
+        if (!hash) return -1;
+        if (m_joint_hashes.empty()) {
+            for (const SimSkeleton::Bone& b : m_s.bones) m_joint_hashes.push_back(crc32_mpeg2(b.name));
+        }
+        for (size_t i = 0; i < m_joint_hashes.size(); ++i) {
+            if (m_joint_hashes[i] == hash) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
     // A node as the animation keys it, from nothing.
     SimTransform keyed(const std::string& name) const
     {
         static constexpr float kNone[4] = {0, 0, 0, 1};
-        return animated(name, sg::Transform{}, kNone, m_a, m_tick);
+        return animated(name, sg::Transform{}, kNone, m_a, m_tick, Animation::Skeletons::Any, -1, m_scale);
     }
 
     bool under(int b, int ancestor) const
@@ -818,6 +1068,8 @@ private:
     const Animation& m_a;
     float m_tick;
     std::vector<SimTransform>& m_world;
+    float m_scale = 1;
+    std::vector<uint32_t> m_joint_hashes; // the skeleton's joints' name hashes, when asked
     std::unordered_set<std::string> m_from_parent; // targets keyed from their skeleton parent
 };
 
@@ -858,17 +1110,46 @@ void hang_arm(const SimSkeleton& skeleton, std::vector<SimTransform>& world, con
     }
 }
 
-std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick)
+// How much of an animation's keyed positions a skeleton takes: a teen's
+// (smaller) skeleton takes less of the adults' animations, and its own as
+// keyed.
+float position_scale(const SimSkeleton& skeleton, const Animation& animation)
 {
+    if (skeleton.scale == 1) return 1;
+    const std::string& n = animation.name;
+    const bool teens = n.size() >= 2 && (n[0] == 't' || n[0] == 'T') && (n[1] == '-' || n[1] == '2');
+    return teens ? 1.0f : skeleton.scale;
+}
+
+std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick, Animation::Skeletons which,
+    const IkObjectFrame* ik_object, std::vector<IkTrace>* ik_trace)
+{
+    const float scale = which == Animation::Skeletons::Object ? 1.0f : position_scale(skeleton, animation);
     std::vector<SimTransform> world(skeleton.bones.size());
+    // An object's skeleton moves by the target with its name where the
+    // animation has one, else by any that isn't the Sim's (the game shares
+    // object animations: a serving platter takes the dessert plate's carry).
+    int target = -1;
+    if (which == Animation::Skeletons::Object && !skeleton.bones.empty()) target = animation.target_named(skeleton.bones.front().name);
     for (size_t b = 0; b < skeleton.bones.size(); ++b) {
         const SimSkeleton::Bone& bone = skeleton.bones[b];
-        const SimTransform local = animated(bone.name, bone.local, bone.orientation, animation, tick);
+        const SimTransform local = animated(bone.name, bone.local, bone.orientation, animation, tick, which, target, scale);
         world[b] = bone.parent >= 0 ? world[static_cast<size_t>(bone.parent)] * local : local;
     }
-    Poser poser(skeleton, animation, tick, world);
+    Poser poser(skeleton, animation, tick, world, scale);
+    poser.trace = ik_trace;
+    // The animation's own IK chains where it has them; the guesses below
+    // for limbs it has none for.
+    const std::vector<int> chained = which == Animation::Skeletons::Object ? std::vector<int>{} : poser.chains(ik_object);
+    auto has_chain = [&](const std::string& end) {
+        const int e = skeleton.find(end);
+        return e >= 0 && std::find(chained.begin(), chained.end(), e) != chained.end();
+    };
     for (const std::string side : {"l", "r"}) {
-        poser.solve(side + "_thigh", side + "_calf", side + "_foot", side + "_foot_ikctr", side + "_foot_ikpole", side + "_foot_ikctr");
+        if (!has_chain(side + "_foot")) {
+            poser.solve(side + "_thigh", side + "_calf", side + "_foot", side + "_foot_ikctr", side + "_foot_ikpole", side + "_foot_ikctr");
+        }
+        if (has_chain(side + "_hand")) continue;
         // Arms the animation leaves to a hand target.
         if (!animation.find(side + "_upperarm", AnimationChannel::Rotation)) {
             // Animations key the hand to one of a few targets
@@ -977,7 +1258,7 @@ RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& anima
     SimTransform world;
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         const SimSkeleton::Bone& bone = skeleton.bones[static_cast<size_t>(*it)];
-        world = world * animated(bone.name, bone.local, bone.orientation, animation, tick);
+        world = world * animated(bone.name, bone.local, bone.orientation, animation, tick, Animation::Skeletons::Sim, -1, position_scale(skeleton, animation));
     }
     // Turned from the way the Sim faces at rest.
     const SimTransform turn = world * skeleton.bones[static_cast<size_t>(root)].world.inverse();
@@ -991,9 +1272,154 @@ RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& anima
     return out;
 }
 
-std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick)
+std::string mirrored_bone(std::string_view name)
 {
-    const auto world = pose_skeleton(skeleton, animation, tick);
+    std::string out(name);
+    if (out.size() > 2 && out[1] == '_' && (out[0] == 'l' || out[0] == 'r')) out[0] = out[0] == 'l' ? 'r' : 'l';
+    return out;
+}
+
+void mirror_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world)
+{
+    // Bone b takes its counterpart's place reflected: M * world[m(b)] * M
+    // with M flipping X, which negates the entries where exactly one of row
+    // and column is X (and the X of the position).
+    const std::vector<SimTransform> was = world;
+    const size_t n = std::min(world.size(), skeleton.bones.size());
+    for (size_t b = 0; b < n; ++b) {
+        const std::string other = mirrored_bone(skeleton.bones[b].name);
+        int m = other == skeleton.bones[b].name ? static_cast<int>(b) : skeleton.find(other);
+        if (m < 0 || static_cast<size_t>(m) >= was.size()) m = static_cast<int>(b);
+        const SimTransform& from = was[static_cast<size_t>(m)];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) world[b].m[r][c] = (r == 0) != (c == 0) ? -from.m[r][c] : from.m[r][c];
+        }
+    }
+}
+
+namespace {
+using Quat = std::array<float, 4>; // x, y, z, w
+
+Quat multiply(const Quat& a, const Quat& b)
+{
+    return {a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+}
+Quat conjugate(const Quat& q) { return {-q[0], -q[1], -q[2], q[3]}; }
+V3 rotate(const Quat& q, V3 v)
+{
+    const Quat r = multiply(multiply(q, {v.x, v.y, v.z, 0}), conjugate(q));
+    return {r[0], r[1], r[2]};
+}
+
+// The angles (degrees, X then Y then Z) euler_quaternion makes `q` from.
+std::array<float, 3> quaternion_euler(const Quat& q)
+{
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float r00 = 1 - 2 * (y * y + z * z), r10 = 2 * (x * y + w * z), r20 = 2 * (x * z - w * y);
+    const float r21 = 2 * (y * z + w * x), r22 = 1 - 2 * (x * x + y * y);
+    const float k = 180 / std::numbers::pi_v<float>;
+    return {std::atan2(r21, r22) * k, std::asin(std::clamp(-r20, -1.0f, 1.0f)) * k, std::atan2(r10, r00) * k};
+}
+
+// A Sim bone's turn from its parent at the start of `a` (keyed, else at rest),
+// and the channel that keys it.
+Quat bone_turn(const SimSkeleton::Bone& bone, const Animation& a, AnimationChannel** keyed)
+{
+    *keyed = const_cast<AnimationChannel*>(a.find(bone.name, AnimationChannel::Rotation, 3, Animation::Skeletons::Sim));
+    if (!*keyed || (*keyed)->kind != AnimationChannel::EulerDegrees) {
+        *keyed = nullptr;
+        return {bone.local.q[0], bone.local.q[1], bone.local.q[2], bone.local.q[3]};
+    }
+    float e[4];
+    euler_quaternion((*keyed)->sample(0, 0), (*keyed)->sample(1, 0), (*keyed)->sample(2, 0), e);
+    return multiply({bone.orientation[0], bone.orientation[1], bone.orientation[2], bone.orientation[3]}, {e[0], e[1], e[2], e[3]});
+}
+
+// Keys `bone` to turn `q` from its parent, for the whole animation.
+void hold_turn(Animation& a, AnimationChannel* keyed, const SimSkeleton::Bone& bone, int body, const Quat& q)
+{
+    const Quat o{bone.orientation[0], bone.orientation[1], bone.orientation[2], bone.orientation[3]};
+    const auto e = quaternion_euler(multiply(conjugate(o), q));
+    if (!keyed) {
+        AnimationChannel c;
+        c.name = bone.name;
+        c.target = body;
+        c.attribute = AnimationChannel::Rotation;
+        c.kind = AnimationChannel::EulerDegrees;
+        a.channels.push_back(std::move(c));
+        keyed = &a.channels.back();
+    }
+    keyed->components = {{{0, e[0]}}, {{0, e[1]}}, {{0, e[2]}}};
+}
+} // namespace
+
+void stand_root_up(const SimSkeleton& skeleton, const Animation& top, Animation& layered)
+{
+    const int rr = skeleton.find("root_rot");
+    if (rr < 0) return;
+    // Only for an animation that keys what hangs from the root (the spine).
+    bool spine = false;
+    for (const SimSkeleton::Bone& b : skeleton.bones) {
+        spine = spine || (b.parent == rr && top.find(b.name, AnimationChannel::Rotation, 3, Animation::Skeletons::Sim));
+    }
+    if (!spine) return;
+    int body = 0;
+    for (size_t t = 0; t < layered.targets.size(); ++t) {
+        if (layered.targets[t] == "auskel") body = static_cast<int>(t);
+    }
+    const SimSkeleton::Bone& root = skeleton.bones[static_cast<size_t>(rr)];
+    AnimationChannel* root_keyed = nullptr;
+    const Quat held = bone_turn(root, layered, &root_keyed);
+    if (!root_keyed) return;
+    const Quat rest{root.local.q[0], root.local.q[1], root.local.q[2], root.local.q[3]};
+    // The root's parents' turn, to the floor's space (the root turns about
+    // its parent's own up).
+    Quat parents{0, 0, 0, 1};
+    for (int b = root.parent; b >= 0; b = skeleton.bones[static_cast<size_t>(b)].parent) {
+        AnimationChannel* ignored = nullptr;
+        parents = multiply(bone_turn(skeleton.bones[static_cast<size_t>(b)], layered, &ignored), parents);
+    }
+    // The root as the pose has it against standing: which way it faces, and
+    // how far it leans.
+    const Quat from_rest = multiply(multiply(parents, held), conjugate(multiply(parents, rest)));
+    const V3 ahead = rotate(from_rest, {0, 1, 0});
+    const float flat = std::hypot(ahead.x, ahead.y);
+    if (flat < 0.7f) return; // lying down, not leaning: left as it is
+    const float yaw = std::atan2(-ahead.x, ahead.y);
+    const Quat upright = multiply(conjugate(parents), multiply(multiply({0, 0, std::sin(yaw / 2), std::cos(yaw / 2)}, parents), rest));
+    hold_turn(layered, root_keyed, root, body, upright);
+    // What hangs from the root that the animation leaves as the pose had it
+    // (the hips, and the legs from them) stays where it was.
+    const Quat back = multiply(conjugate(upright), held);
+    for (const SimSkeleton::Bone& b : skeleton.bones) {
+        if (b.parent != rr || top.find(b.name, AnimationChannel::Rotation, 3, Animation::Skeletons::Sim)) continue;
+        AnimationChannel* keyed = nullptr;
+        const Quat turn = bone_turn(b, layered, &keyed);
+        hold_turn(layered, keyed, b, body, multiply(back, turn));
+        auto* at = const_cast<AnimationChannel*>(layered.find(b.name, AnimationChannel::Position, 3, Animation::Skeletons::Sim));
+        V3 t{b.local.t[0], b.local.t[1], b.local.t[2]};
+        if (at && at->kind == AnimationChannel::Vector) t = {at->sample(0, 0), at->sample(1, 0), at->sample(2, 0)};
+        const V3 moved = rotate(back, t);
+        if (!at || at->kind != AnimationChannel::Vector) {
+            AnimationChannel c;
+            c.name = b.name;
+            c.target = body;
+            c.attribute = AnimationChannel::Position;
+            c.kind = AnimationChannel::Vector;
+            layered.channels.push_back(std::move(c));
+            at = &layered.channels.back();
+        }
+        at->components = {{{0, moved.x}}, {{0, moved.y}}, {{0, moved.z}}};
+    }
+}
+
+std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick, bool mirrored)
+{
+    auto world = pose_skeleton(skeleton, animation, tick, Animation::Skeletons::Object);
+    // Mirrored, as the Sim's half of a mirrored pair is: the chair pulled
+    // out to the other side.
+    if (mirrored) mirror_pose(skeleton, world);
     std::vector<SimTransform> out;
     for (size_t b = 0; b < skeleton.bones.size() && b < world.size(); ++b) {
         const int32_t id = skeleton.bones[b].bone_id;
@@ -1032,9 +1458,47 @@ namespace {
 // A Sim's model from its parts: posed with arms at the sides, with bare skin
 // of `tone` under clothes and each part's textures layered. `age_flag` is the
 // game's age bit (1 toddler, 2 child, 4 teen, 8 adult, 16 elder, 32 baby).
-std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>& parts, const SimSkeleton& skeleton, int tone,
+// Teens share the adults' skeleton, but their bodies are made (and bound)
+// on one about 94% its size. Posed on the adults' as it is, every joint of
+// the body sits a little out from where the mesh was made around it, and
+// the limbs stretch and kink between them; so a teen's skeleton is the
+// shared one scaled down to their body's bind pose.
+SimSkeleton scaled_to_body(const SimSkeleton& skeleton, const std::vector<Part>& parts)
+{
+    const int root = skeleton.find("root_trans");
+    if (root < 0) return skeleton;
+    const SimSkeleton::Bone& r = skeleton.bones[static_cast<size_t>(root)];
+    // The body's bind pose, or (a head on its own, as Create a Sim's
+    // pictures have) any part's.
+    std::vector<const Part*> order;
+    for (const Part& p : parts) {
+        if (p.category == "body" || p.category == "top" || p.category == "bottom") order.push_back(&p);
+    }
+    for (const Part& p : parts) order.push_back(&p);
+    for (const Part* part : order) {
+        const Part& p = *part;
+        if (r.bone_id < 0 || static_cast<size_t>(r.bone_id) >= p.bind_poses.size()) continue;
+        float bound[3], rest[3];
+        SimTransform::from(p.bind_poses[static_cast<size_t>(r.bone_id)]).inverse().translation_column(bound);
+        r.world.translation_column(rest);
+        if (rest[2] < 0.1f) break;
+        const float k = bound[2] / rest[2];
+        if (k < 0.8f || k > 0.99f) break; // bound on the skeleton as it is
+        SimSkeleton out = skeleton;
+        out.scale = k;
+        for (SimSkeleton::Bone& b : out.bones) {
+            for (float& t : b.local.t) t *= k;
+            b.world = b.parent >= 0 ? out.bones[static_cast<size_t>(b.parent)].world * SimTransform::from(b.local) : SimTransform::from(b.local);
+        }
+        return out;
+    }
+    return skeleton;
+}
+
+std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>& parts, const SimSkeleton& shared_skeleton, int tone,
     int age_flag, const std::string& name, SimBuilder::Stats* stats, SimRig* rig, char gender = 0)
 {
+    const SimSkeleton skeleton = age_flag == 4 ? scaled_to_body(shared_skeleton, parts) : shared_skeleton;
     std::string prefix;
     for (const Part& p : parts) {
         if (p.category != "body" && p.category != "top" && p.category != "bottom") continue;
@@ -1128,6 +1592,12 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
             if ((part.category == "body" || part.category == "top" || part.category == "bottom") && !skin_texture.empty()) layers.push_back(skin_texture);
             layers.push_back(*base);
         }
+        // The face wears what's painted on it, over its skin.
+        if (!build.paint.empty() && !layers.empty() && lower(part.name) == "face") {
+            auto paint = build.paint;
+            std::stable_sort(paint.begin(), paint.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+            for (const auto& [layer, texture] : paint) layers.push_back(texture);
+        }
 
         ModelMesh mesh;
         mesh.part = part.name;
@@ -1170,6 +1640,21 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
         if (cutout) {
             mesh.material.alpha_test = true;
             mesh.material.alpha_ref = 0.5f;
+        }
+        // Untextured blended parts (glasses' lenses) are their material's own
+        // colour, as see-through as it says, not a solid grey.
+        if (layers.empty() && blend == "blend") {
+            mesh.material.blend = ModelMaterial::Blend::Alpha;
+            if (const std::string* d = mat.property("stdMatDiffCoef")) {
+                float c[3];
+                if (std::sscanf(d->c_str(), "%f,%f,%f", &c[0], &c[1], &c[2]) == 3) {
+                    for (int k = 0; k < 3; ++k) mesh.material.diffuse[k] = std::clamp(c[k], 0.0f, 1.0f);
+                }
+            }
+            float alpha = 1;
+            if (const std::string* a = mat.property("stdMatUntexturedDiffAlpha")) alpha = std::strtof(a->c_str(), nullptr);
+            if (const std::string* m = mat.property("stdMatAlphaMultiplier")) alpha *= std::strtof(m->c_str(), nullptr);
+            mesh.material.alpha_multiplier = std::clamp(alpha, 0.0f, 1.0f);
         }
 
         const sg::Primitive& p = part.primitive;
@@ -1245,22 +1730,9 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
                     }
                     const bool turned = (trace - 1) * 0.5f < 0.94f; // more than ~20 degrees
                     if (!turned || bone.name.find("hair") == std::string::npos) continue;
-                    // Adults' hair takes the rest pose itself. Teens' hair is
-                    // made on their own (smaller) heads, which their skeleton
-                    // doesn't have at rest: their bangs keep the bind's place,
-                    // turned as the head they hang from is bound.
-                    SimTransform fixed = bone.world;
-                    if (age_flag == 4) {
-                        for (int up = bone.parent; up >= 0; up = skeleton.bones[static_cast<size_t>(up)].parent) {
-                            const SimSkeleton::Bone& head = skeleton.bones[static_cast<size_t>(up)];
-                            if (head.name.find("hair") != std::string::npos) continue;
-                            if (head.bone_id >= 0 && static_cast<size_t>(head.bone_id) < part.bind_poses.size()) {
-                                fixed = SimTransform::from(part.bind_poses[static_cast<size_t>(head.bone_id)]).inverse() * head.world.inverse() * bone.world;
-                            }
-                            break;
-                        }
-                        for (int k = 0; k < 3; ++k) fixed.m[k][3] = bound.m[k][3];
-                    }
+                    // The hair takes the rest pose itself (a teen's, on the
+                    // skeleton scaled to their size).
+                    const SimTransform fixed = bone.world;
                     r.inverse_bind[id] = fixed.inverse();
                 }
             }

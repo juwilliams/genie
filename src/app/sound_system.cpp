@@ -123,9 +123,34 @@ int SoundSystem::play_event(uint32_t event_instance, AudioMixer::Bus bus, float 
     return play_clip(clips[pick(m_rng)], bus, volume, pan, loop);
 }
 
+const std::vector<MusicList>& SoundSystem::music_lists()
+{
+    if (!m_lists) m_lists = load_music_lists(m_resources);
+    return *m_lists;
+}
+
 std::vector<SoundSystem::Track> SoundSystem::tracks_for(Music music)
 {
     std::vector<Track> out;
+    // The screens' music as the game lists it, less the songs turned off on the Audio page.
+    uint32_t list = 0;
+    switch (music) {
+    case Music::Neighborhood: list = music_lists::kNeighborhood; break;
+    case Music::CreateASim: list = music_lists::kCreateAFamily; break;
+    case Music::Buy: list = music_lists::kBuy; break;
+    case Music::Build: list = music_lists::kBuild; break;
+    default: break;
+    }
+    if (list) {
+        for (const MusicList& l : music_lists()) {
+            if (l.instance != list) continue;
+            for (const MusicTrack& t : l.tracks) {
+                if (m_filter && !m_filter(list, t.key)) continue;
+                if (auto at = m_resources.find(t.key); at && at->package) out.push_back({at->package->path(), t.key});
+            }
+            return out;
+        }
+    }
     const char* name = music_package(music);
     if (!name) return out;
     const auto path = m_sound_folder / name;
@@ -140,28 +165,80 @@ std::vector<SoundSystem::Track> SoundSystem::tracks_for(Music music)
     return out;
 }
 
+void SoundSystem::rebuild_playlist()
+{
+    m_playlist = tracks_for(m_music);
+    std::shuffle(m_playlist.begin(), m_playlist.end(), m_rng);
+    m_next_track = 0;
+    m_loop_single = m_playlist.size() == 1;
+}
+
+void SoundSystem::set_track_filter(TrackFilter filter)
+{
+    m_filter = std::move(filter);
+    if (m_music == Music::None) return;
+    rebuild_playlist();
+    const bool current_on = std::any_of(m_playlist.begin(), m_playlist.end(), [&](const Track& t) { return t.key == m_current_track; });
+    if (m_previewing || current_on) {
+        // Keep playing what's on; it loops only if it's now the only song.
+        return;
+    }
+    // The song playing was turned off: on to another, or silence.
+    ++m_generation;
+    m_mixer.stop_music(1.0f);
+    m_current_track = {};
+    m_music_started = false;
+    if (!m_playlist.empty()) start_next_track();
+}
+
+void SoundSystem::preview(const ResourceKey& track)
+{
+    if (!m_mixer.is_open() || !m_resources.find(track)) return;
+    ++m_generation;
+    m_mixer.stop_music(0.5f);
+    m_preview_request = track;
+    m_music_started = false;
+    // A decode already under way finishes first (update() then starts this one).
+    if (!m_pending.valid()) start_next_track();
+}
+
 void SoundSystem::set_music(Music music)
 {
     if (music == m_music) return;
     m_music = music;
     ++m_generation;
+    m_previewing = false;
+    m_preview_request.reset();
     m_mixer.stop_music(1.5f);
-    m_playlist = tracks_for(music);
-    std::shuffle(m_playlist.begin(), m_playlist.end(), m_rng);
-    m_next_track = 0;
-    m_loop_single = m_playlist.size() == 1;
+    rebuild_playlist();
     m_music_started = false;
+    m_current_track = {};
     if (!m_playlist.empty()) {
-        log::info("Music: {} track(s) from {}", m_playlist.size(), music_package(music));
+        log::info("Music: {} track(s) for this screen", m_playlist.size());
         start_next_track();
     }
 }
 
 void SoundSystem::start_next_track()
 {
-    if (m_playlist.empty() || m_pending.valid() || !m_mixer.is_open()) return;
+    if (m_pending.valid() || !m_mixer.is_open()) return;
+    if (m_preview_request) {
+        // A song asked for on the Audio page.
+        const ResourceKey key = *m_preview_request;
+        m_preview_request.reset();
+        if (auto at = m_resources.find(key); at && at->package) {
+            m_current_track = key;
+            m_previewing = true;
+            m_pending_generation = m_generation;
+            m_pending = std::async(std::launch::async, decode_track, at->package->path(), key);
+            return;
+        }
+    }
+    m_previewing = false;
+    if (m_playlist.empty()) return;
     const Track t = m_playlist[m_next_track % m_playlist.size()];
     ++m_next_track;
+    m_current_track = t.key;
     m_pending_generation = m_generation;
     m_pending = std::async(std::launch::async, decode_track, t.package, t.key);
 }
@@ -194,11 +271,14 @@ void SoundSystem::update()
             start_next_track();
             return;
         }
-        if (sound && !m_playlist.empty() && m_mixer.is_open()) {
-            m_mixer.play_music(std::move(sound), m_loop_single, 1.5f);
+        if (sound && (m_previewing || !m_playlist.empty()) && m_mixer.is_open()) {
+            m_mixer.play_music(std::move(sound), !m_previewing && m_loop_single, m_previewing ? 0.3f : 1.5f);
             m_music_started = true;
-        } else if (!sound) {
+        } else if (!sound && !m_previewing) {
             m_playlist.clear(); // don't retry a track that won't decode every frame
+        } else if (!sound) {
+            m_previewing = false;
+            start_next_track();
         }
         return;
     }

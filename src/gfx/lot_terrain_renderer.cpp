@@ -262,6 +262,25 @@ void LotTerrainRenderer::set_ground(const std::vector<float>& vertices, const st
     m_mask_size[1] = static_cast<float>(mask_height);
 }
 
+bool LotTerrainRenderer::update_masks(int mask_width, int mask_height, const std::vector<std::vector<uint8_t>>& masks)
+{
+    const size_t mask_size = static_cast<size_t>(mask_width) * static_cast<size_t>(mask_height);
+    if (!m_masks || m_paint_count <= 0 || masks.size() != static_cast<size_t>(m_paint_count) || static_cast<float>(mask_width) != m_mask_size[0] ||
+        static_cast<float>(mask_height) != m_mask_size[1]) {
+        return false;
+    }
+    for (const auto& m : masks) {
+        if (m.size() < mask_size) return false;
+    }
+    gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+    gl::BindTexture(gl::TEXTURE_2D_ARRAY, m_masks);
+    for (size_t i = 0; i < masks.size(); ++i) {
+        gl::TexSubImage3D(gl::TEXTURE_2D_ARRAY, 0, 0, 0, static_cast<GLint>(i), mask_width, mask_height, 1, gl::RED, gl::UNSIGNED_BYTE,
+            masks[i].data());
+    }
+    return true;
+}
+
 void LotTerrainRenderer::set_water(const std::vector<float>& vertices, const std::vector<uint32_t>& indices)
 {
     upload(m_water, vertices, indices);

@@ -4,8 +4,9 @@
 // Sims standing on the front walk by the mailbox, ready to play. A lot saved
 // by the game keeps its Sims as objects in its package; a family new to the
 // lot has none there yet, so its Sims are added to the lot's contents here,
-// built from their character files like any other Sim, and kept for the rest
-// of the session (the move isn't written to the lot's package yet).
+// built from their character files like any other Sim (or, for Sims just
+// made in Create a Sim, from the body made there), and kept for the rest of
+// the session (the move isn't written to the lot's package yet).
 
 #include "app/neighborhood_view.h"
 
@@ -13,12 +14,41 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 
 namespace genie {
 
-size_t NeighborhoodView::move_in_family(int32_t lot_id, const std::vector<std::filesystem::path>& characters)
+int NeighborhoodView::add_sim_model(const std::string& key, const Model& model, SimRig rig)
 {
-    if (characters.empty() || m_lot_residents.contains(lot_id)) return 0;
+    if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
+    // As sim_model_id() sets up a Sim built from a character file.
+    int id = m_model_renderer.add(model);
+    m_model_renderer.set_sim(id);
+    if (id >= 0 && !rig.skeleton.bones.empty()) {
+        if (auto anim = animation(rig.idle_animation()); anim && anim->duration_ticks > 0) {
+            AnimatedSim& sim = m_animated_sims[id];
+            sim.model = model;
+            sim.rig = std::move(rig);
+            sim.animation = std::move(anim);
+            sim.phase = static_cast<float>(id % 7) * 0.53f;
+            sim.height = 0;
+            for (const ModelMesh& mesh : model.meshes) {
+                for (size_t v = 2; v < mesh.vertices.size(); v += 8) sim.height = std::max(sim.height, mesh.vertices[v]);
+            }
+            if (sim.height < 0.3f) sim.height = 1.7f;
+            if (auto walk = animation(sim.rig.walk_animation()); walk && walk->duration_ticks > 0 && walk->walk_speed() > 0) {
+                sim.walk_speed = walk->walk_speed();
+                sim.walk = std::move(walk);
+            }
+        }
+    }
+    m_model_ids[key] = id;
+    return id;
+}
+
+size_t NeighborhoodView::move_in_family(int32_t lot_id, const std::vector<MovingSim>& sims)
+{
+    if (sims.empty() || m_lot_residents.contains(lot_id)) return 0;
     const auto record = std::find_if(m_lots.begin(), m_lots.end(), [&](const LotRecord& l) { return l.id == lot_id; });
     if (record == m_lots.end() || !record->package) return 0;
     const LotRecord& lot = *record;
@@ -55,34 +85,42 @@ size_t NeighborhoodView::move_in_family(int32_t lot_id, const std::vector<std::f
     const gfx::Vec3 across{in.y, -in.x, 0};
     constexpr float kSpacing = 0.8f;
 
-    std::vector<std::filesystem::path> placed;
-    std::vector<int> models;
-    for (const std::filesystem::path& character : characters) {
-        const int model = sim_model_id(character);
+    struct Placed {
+        int model = -1;
+        const MovingSim* sim = nullptr;
+    };
+    std::vector<Placed> placed;
+    for (size_t i = 0; i < sims.size(); ++i) {
+        const MovingSim& s = sims[i];
+        int model = -1;
+        if (s.body && s.rig) model = add_sim_model(std::format("moved-in:{}:{}", lot_id, i), *s.body, *s.rig);
+        else if (!s.character.empty()) model = sim_model_id(s.character);
         if (model < 0) {
-            log::warn("{} can't move in: no body could be built", character.stem().string());
+            log::warn("{} can't move in: no body could be built",
+                !s.first_name.empty() ? s.first_name : s.character.empty() ? std::string("A Sim") : s.character.stem().string());
             continue;
         }
-        models.push_back(model);
-        placed.push_back(character);
+        placed.push_back({model, &s});
     }
     auto& sim_ids = m_lot_sim_ids[lot_id];
     auto& sim_files = m_lot_sim_files[lot_id];
+    std::vector<size_t>& residents = m_lot_residents[lot_id];
     for (size_t i = 0; i < placed.size(); ++i) {
         const float offset = (static_cast<float>(i) - static_cast<float>(placed.size() - 1) / 2) * kSpacing;
         const gfx::Vec3 at = start + across * offset;
         gfx::ModelInstance sim;
-        sim.model = models[i];
+        sim.model = placed[i].model;
         sim.world = to_scene * gfx::Mat4::translation(at.x, at.y, at.z) * gfx::Mat4::rotation_z(yaw);
         const size_t k = contents.size();
         contents.push_back(sim);
         // No saved object yet: marked as a Sim (kept out of the lot's
         // neighborhood picture and its floors' visibility) with no object id.
         sim_ids[k] = 0;
-        sim_files[k] = placed[i];
+        if (!placed[i].sim->character.empty()) sim_files[k] = placed[i].sim->character;
+        residents.push_back(k);
+        m_resident_sims[lot_id][k] = *placed[i].sim;
     }
-    m_lot_residents[lot_id] = placed;
-    log::info("{} of {} Sims move into lot {}", placed.size(), characters.size(), lot_id);
+    log::info("{} of {} Sims move into lot {}", placed.size(), sims.size(), lot_id);
     return placed.size();
 }
 

@@ -2,6 +2,7 @@
 
 #include "content/neighborhood.h"
 #include "content/neighborhood_households.h"
+#include "content/neighborhood_catalog.h"
 #include "content/resource_index.h"
 #include "content/string_table.h"
 #include "gfx/renderer2d.h"
@@ -11,6 +12,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <set>
+#include <utility>
 #include <map>
 #include <memory>
 #include <optional>
@@ -49,6 +53,7 @@ public:
         EnterLot,     // the lot is in `lot`
         CreateFamily, // Create New Family, in the Families bin
         MoveIn,       // a family from the bin moved onto `lot`: open it
+        CreateLot,    // a new empty lot was named: see new_lot_name(), new_lot_community()
         MainMenu,
         Quit,
     };
@@ -94,10 +99,25 @@ public:
     // The lots families live on (those moved in this session too), for the
     // plumbobs over them.
     std::vector<int32_t> family_lots() const;
-    // The character files of the family moved onto `lot` from the bin this
-    // session (empty for a lot whose family the game placed there, and for
-    // members without a character file, such as Create a Sim's new Sims).
-    std::vector<std::filesystem::path> moved_in_characters(int32_t lot) const;
+    // The Sims of the family moved onto `lot` from the bin this session
+    // (none for a lot whose family the game placed there): each by its
+    // character file, or for Create a Sim's new Sims, the body made there.
+    std::vector<MovingSim> moved_in_sims(int32_t lot) const;
+    // A new empty lot (neighborhood_hud_lots.cpp): the size picked in the
+    // bin's Empty Lots (as the game names it, "Small Lot (3x2)": 3, 2), 0 x 0
+    // when none is carried; lot_placed() when it's been clicked down (asks
+    // its name and type); then, after Command::CreateLot, its name and type,
+    // and add_lot() once it's made. Kept in memory like a family moved in.
+    std::pair<int, int> placing_lot() const;
+    void lot_placed();
+    bool naming_lot() const { return m_lot_type_open; }
+    const std::string& new_lot_name() const { return m_new_lot_name; }
+    bool new_lot_community() const { return m_new_lot_community; }
+    void add_lot(const LotSummary& lot);
+    // Typing a name: text from SDL's text input, and the keys while typing.
+    bool typing() const { return m_lot_type_open; }
+    void text_input(const char* utf8);
+    void typing_key(int keycode, Command& command) { lot_type_key(keycode, command); }
 
     // Draws over a `width` x `height` pixel view.
     void draw(int width, int height);
@@ -111,7 +131,23 @@ public:
     // True when the key was used.
     bool key_down(int keycode);
     // A dialog or the story is open: the world behind doesn't take clicks.
-    bool modal() const { return m_dialog_lot != 0 || m_story_open || m_confirm_open; }
+    bool modal() const { return m_dialog_lot != 0 || m_story_open || m_confirm_open || m_lot_type_open; }
+
+    // The Decorations panel (neighborhood_hud_decorations.cpp): the catalog's
+    // groups and pictures, and its tools. What it asks of the neighborhood
+    // is taken each frame (take_decoration_requests) and what the
+    // neighborhood is doing given back (set_decoration_state).
+    struct DecorationRequest {
+        enum Kind { Tool, Undo, Redo } kind = Tool;
+        DecorationTool tool = DecorationTool::None;
+        uint32_t guid = 0; // the decoration picked (with DecorationTool::Place)
+    };
+    // Draws a decoration's picture from its model.
+    using DecorationThumbnailer = std::function<bool(const DecorationItem& item, int size, std::vector<uint8_t>& rgba)>;
+    void set_decoration_thumbnailer(DecorationThumbnailer thumbnailer) { m_deco_thumbnailer = std::move(thumbnailer); }
+    std::vector<DecorationRequest> take_decoration_requests() { return std::exchange(m_deco_requests, {}); }
+    bool decorating() const { return m_loaded && m_panel == Panel::Decorations; }
+    void set_decoration_state(DecorationTool tool, uint32_t held, bool can_undo, bool can_redo);
 
 private:
     enum class Panel { None, Families, Lots, Decorations, Options };
@@ -152,6 +188,36 @@ private:
     void close_move_in();
     // The picked family's picture beside the mouse, as the game carries it.
     void draw_carried_family();
+    // The Decorations panel.
+    std::vector<DecorationItem> m_deco_items;
+    bool m_deco_loaded = false;
+    std::string m_deco_sort = "flora";
+    std::vector<size_t> m_deco_shown; // the group's, as indices into m_deco_items
+    int m_deco_page = 0;
+    bool m_deco_expanded = false;
+    struct DecoCell {
+        gfx::FRect box;
+        size_t item = 0;
+    };
+    std::vector<DecoCell> m_deco_cells;
+    std::optional<size_t> m_deco_hover;
+    std::map<uint32_t, std::unique_ptr<gfx::Texture>> m_deco_thumbs;
+    std::set<uint32_t> m_deco_thumbs_failed;
+    DecorationThumbnailer m_deco_thumbnailer;
+    std::vector<DecorationRequest> m_deco_requests;
+    DecorationTool m_deco_tool = DecorationTool::None;
+    uint32_t m_deco_held = 0;
+    bool m_deco_can_undo = false, m_deco_can_redo = false;
+    void show_decoration_sort(const std::string& sort);
+    int decoration_pages() const;
+    void prepare_decorations();
+    void draw_decorations();
+    const gfx::Texture* decoration_thumbnail(const DecorationItem& item, int& budget);
+    void decorations_hover(float x, float y);
+    std::string decoration_tip() const;
+    void pick_decoration_tool(DecorationTool tool, uint32_t guid = 0);
+    bool decorations_mouse_up(float x, float y);
+    bool decoration_key(int keycode);
 
     gfx::Renderer2D* m_renderer;
     const ResourceIndex& m_resources;
@@ -169,6 +235,21 @@ private:
     int32_t m_confirm_lot = 0;       // the lot asked about
     uint32_t m_confirm_family = 0;   // the household asked about
     ui::Rect m_confirm_yes_area{};   // the Yes button where the layout puts it
+    // The game's "Choose Lot Type" box, naming a new lot (neighborhood_hud_lots.cpp).
+    Layout m_lot_type;
+    bool m_lot_type_open = false;
+    std::string m_new_lot_name;
+    bool m_new_lot_community = false;
+    int m_empty_pick = -1;              // the Empty Lots button picked (-1: none)
+    std::pair<int, int> m_empty_size{}; // its lot's size
+    std::map<std::filesystem::path, std::vector<LotSummary>> m_created_lots; // this session's, by neighborhood file
+    void pick_empty_lot(const ui::Element& button);
+    void fill_lot_type();
+    void draw_lot_type();
+    void close_lot_type();
+    bool lot_name_ok() const;
+    bool lot_type_key(int keycode, Command& command);
+    void lot_type_click(const ui::Element& b, Command& command);
     // An Options page (Graphics, Audio, Game, Camera, Credits), over the options panel.
     std::unique_ptr<ui::View> m_option_page;
     uint32_t m_option_page_id = 0;
@@ -192,6 +273,8 @@ private:
     // Families moved in from the bin this session, by neighborhood file:
     // household instance to lot (kept in memory, not yet written to the file).
     std::map<std::filesystem::path, std::map<uint32_t, int32_t>> m_moved_in;
+    // Create a Sim's new Sims' bodies, by the GUIDs given them here.
+    std::map<uint32_t, MovingSim> m_new_sims;
     std::string m_hood_name;
     std::vector<StoryPage> m_pages;
     size_t m_page = 0;

@@ -61,6 +61,13 @@ void AudioMixer::callback(void* user, SDL_AudioStream* stream, int additional, i
 int AudioMixer::start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch)
 {
     if (!sound || sound->channels <= 0 || sound->rate <= 0 || sound->frames() == 0) return 0;
+    if (bus != Bus::Music && bus != Bus::Ambience) {
+        // Past the quality's limit a new sound is skipped (the ones playing carry on).
+        const auto busy = std::count_if(m_voices.begin(), m_voices.end(), [](const Voice& v) {
+            return v.bus != Bus::Music && v.bus != Bus::Ambience && !v.stopping;
+        });
+        if (busy >= voice_limit(m_quality)) return 0;
+    }
     Voice v;
     v.id = m_next_id++;
     if (m_next_id <= 0) m_next_id = 1;
@@ -164,6 +171,23 @@ void AudioMixer::set_master_volume(float volume)
     m_master = std::clamp(volume, 0.0f, 1.0f);
 }
 
+int AudioMixer::voice_limit(int quality)
+{
+    return quality <= 1 ? 16 : quality == 2 ? 32 : 64;
+}
+
+void AudioMixer::set_quality(int level)
+{
+    std::lock_guard lock(m_mutex);
+    m_quality = std::clamp(level, 1, 3);
+}
+
+int AudioMixer::quality() const
+{
+    std::lock_guard lock(m_mutex);
+    return m_quality;
+}
+
 size_t AudioMixer::active_voices() const
 {
     std::lock_guard lock(m_mutex);
@@ -174,6 +198,7 @@ void AudioMixer::mix(int16_t* out, int frames)
 {
     std::lock_guard lock(m_mutex);
     m_scratch.assign(static_cast<size_t>(frames) * kChannels, 0.0f);
+    const bool smooth = m_quality > 1;
     for (auto& v : m_voices) {
         const auto& s = *v.sound;
         const size_t count = s.frames();
@@ -190,7 +215,7 @@ void AudioMixer::mix(int16_t* out, int frames)
             const size_t i0 = static_cast<size_t>(v.position);
             size_t i1 = i0 + 1;
             if (i1 >= count) i1 = v.loop ? 0 : i0;
-            const float t = static_cast<float>(v.position - static_cast<double>(i0));
+            const float t = smooth ? static_cast<float>(v.position - static_cast<double>(i0)) : 0.0f;
             float l, r;
             if (ch == 1) {
                 l = r = s.samples[i0] + (s.samples[i1] - s.samples[i0]) * t;

@@ -52,6 +52,13 @@ public:
     float bus_volume(Bus bus) const;
     void set_master_volume(float volume);
 
+    // The Audio page's Audio Quality, 1 (low) .. 3 (high): how many sounds
+    // play at once (16, 32 or 64 besides the music and ambience; a sound past
+    // that is skipped) and, at low, plain rather than smoothed resampling.
+    void set_quality(int level);
+    int quality() const;
+    static int voice_limit(int quality);
+
     // Mixes `frames` stereo frames into `out` (interleaved). Public for tests.
     void mix(int16_t* out, int frames);
     size_t active_voices() const;
@@ -80,6 +87,7 @@ private:
     std::vector<float> m_scratch;
     std::array<float, static_cast<size_t>(Bus::Count)> m_bus_volume{1.0f, 1.0f, 0.7f, 0.8f, 1.0f};
     float m_master = 1.0f;
+    int m_quality = 3;
     int m_next_id = 1;
     int m_music = 0;
 };

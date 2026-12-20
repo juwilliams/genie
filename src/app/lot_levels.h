@@ -66,8 +66,11 @@ struct LotLevels {
     static void direction_vector(int direction, float& x, float& y);
 
     // Shows and hides the lot's instances (`contents`, in content order) for
-    // looking at `level` in `mode` from camera direction `quadrant`.
-    void apply(std::span<gfx::ModelInstance> contents, int level, WallMode mode, int quadrant) const;
+    // looking at `level` in `mode` from camera direction `quadrant`. When
+    // given, `cut_hidden` marks the contents hidden only because their wall
+    // is cut down (a wall lamp there still lights the room).
+    void apply(std::span<gfx::ModelInstance> contents, int level, WallMode mode, int quadrant,
+               std::vector<bool>* cut_hidden = nullptr) const;
     // The triangles that block clicks in that view.
     std::vector<float> solid(int level, WallMode mode, int quadrant) const;
 

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace genie {
@@ -19,7 +20,7 @@ struct BuyItem {
     // "wall", "room", and the terrain tools "raise", "lower", "flatten").
     // A roof pattern is Kind::Roof (`guid` its style, `material` its top texture);
     // the roof types are tools ("roof:<RoofEntry::Type>").
-    enum class Kind { Object, Floor, Wall, Tool, Fence, Roof } kind = Kind::Object;
+    enum class Kind { Object, Floor, Wall, Tool, Fence, Roof, TerrainPaint } kind = Kind::Object;
     std::string tool;
     bool build = false; // sold in Build mode
     uint32_t guid = 0;
@@ -83,6 +84,11 @@ inline constexpr uint16_t Openings = 8;
 // mode's objects, then Build mode's: its objects (doors, windows, stairs,
 // plants, columns, fireplaces, gates) and its floor and wall coverings.
 std::vector<BuyItem> load_buy_catalog(const ResourceIndex& resources, uint8_t language);
+
+// The models (lowercase CRES names without "_cres") of Build mode's arches:
+// openings sorted under arches (BuildType Openings, subsort 0x10). They are
+// named "door..." like doors but have no door to swing, open or shut.
+std::unordered_set<std::string> load_archway_models(const ResourceIndex& resources);
 
 // What selling an object that has been on the lot gives back: its price less
 // its first depreciation (OBJD), never below its depreciation limit (the

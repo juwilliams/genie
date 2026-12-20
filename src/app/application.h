@@ -37,6 +37,19 @@ struct LaunchOptions {
     bool open_cas = false;
     // With --hood, open this lot once the neighborhood is loaded (--lot 82).
     int32_t open_lot = 0;
+    // Once a lot is open, show the picked Sim's family tree (--family-tree).
+    bool open_family_tree = false;
+    // The animation lab, with --hood and --lot: a Sim does an object's
+    // interaction ("chairDining:Sit", --lab), with the animation overlay on.
+    // --lab-sim picks the Sim (by its place in the lot's list), --lab-log
+    // writes what the lab records (JSON lines), --lab-shots saves a picture
+    // every --lab-every frames into a folder. With --frames, time steps a
+    // fixed 1/30 s a frame, so runs can be compared.
+    std::string lab;
+    int lab_sim = -1;
+    std::filesystem::path lab_log;
+    std::filesystem::path lab_shots;
+    int lab_every = 15;
 };
 
 class Application {
@@ -46,6 +59,7 @@ public:
 
 private:
     int32_t m_launch_lot = 0; // --lot: opened once the neighborhood has loaded
+    bool m_launch_family_tree = false; // --family-tree: opened once a Sim is picked on the lot
     bool init(const LaunchOptions& options);
     void load_content();
     void load_lighting();
@@ -65,6 +79,7 @@ private:
     // An object's pie menu over the lot view, when one is open: the Sim's
     // head, then the game's buttons around it.
     void draw_pie_menu(int pw, int ph);
+    void draw_lab_overlay(int pw, int ph);
     std::unique_ptr<PieMenuView> m_pie_view;
     // The pie menu takes the mouse while it is open: true when it took the event.
     bool pie_event(const SDL_Event& ev);
@@ -107,6 +122,9 @@ private:
     void live_hud_action();
     bool m_snapshot_pending = false;
     void to_pixels(float wx, float wy, float& px, float& py) const;
+    // The same in the in-game panels' units: pixels divided by the UI scale.
+    void to_ui(float wx, float wy, float& px, float& py) const;
+    float m_ui_scale = 1; // the Graphics page's UI Scale, for the in-game panels
     std::vector<Neighborhood> m_all_hoods;
     enum class Screen { MainMenu, Loading, Neighborhood, CreateASim };
     Screen m_screen = Screen::MainMenu;

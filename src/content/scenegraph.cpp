@@ -118,24 +118,32 @@ std::vector<uint32_t> indices(BinaryReader& r, uint32_t version)
     return out;
 }
 
-void data_list_item(BinaryReader& r, int depth)
+// Reads one data list item. With `b`, the top list's name goes to b.name and
+// the strings directly in it to b.properties (name, value): an effects list
+// ("EffectsList": slot name -> effect name).
+void data_list_item(BinaryReader& r, int depth, Block* b = nullptr)
 {
     const uint8_t type = r.u8();
-    r.var_string();
+    std::string name = r.var_string();
     switch (type) {
     case 1: r.u8(); break;
     case 2:
     case 3: r.u32(); break;
     case 4: r.skip(8); break;
     case 5: r.skip(12); break;
-    case 6: r.var_string(); break;
+    case 6: {
+        std::string value = r.var_string();
+        if (b && depth == 1) b->properties.emplace_back(std::move(name), std::move(value));
+        break;
+    }
     case 7: {
         const uint32_t n = r.u32();
         if (depth > 16 || n > r.remaining()) {
             r.skip(r.remaining() + 1);
             return;
         }
-        for (uint32_t i = 0; i < n && r.ok(); ++i) data_list_item(r, depth + 1);
+        if (b && depth == 0) b->name = name;
+        for (uint32_t i = 0; i < n && r.ok(); ++i) data_list_item(r, depth + 1, depth == 0 ? b : nullptr);
         break;
     }
     case 8: r.skip(16); break;
@@ -472,7 +480,7 @@ bool read_block(BinaryReader& r, Block& b, std::string& error)
         return r.ok();
     case block::DataListExtension:
         type_info(r); // cExtension
-        data_list_item(r, 0);
+        data_list_item(r, 0, &b);
         return r.ok();
     case block::TagExtension: {
         type_info(r); // cExtension

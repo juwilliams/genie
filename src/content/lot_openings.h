@@ -24,6 +24,8 @@ std::optional<std::unordered_set<uint32_t>> live_object_ids(const DbpfPackage& p
 // Doors, windows and archways cut the wall they stand in; gates sit in fences.
 bool is_opening_name(std::string_view resource);
 bool is_gate_name(std::string_view resource);
+// Doors and gates: what swings (or slides) open as a Sim comes through.
+bool swings_open(std::string_view resource);
 
 // A door or window model measured for cutting its wall, in its own space
 // turned to where it is thinnest (straight, or 45 degrees for diagonal

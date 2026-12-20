@@ -60,6 +60,8 @@ public:
     // Per-element overrides, for elements that share ids.
     void set_text(const Element* e, std::string text) { m_text_overrides[e] = std::move(text); }
     void set_element_image(const Element* e, int width, int height, const std::vector<uint8_t>& rgba);
+    // Back to the element's own image.
+    void clear_element_image(const Element* e) { m_element_images.erase(e); }
     // A button drawn held down (the current speed, the open panel).
     void set_latched(const Element* e, bool latched);
     // Draws only part of an element's image, as a bar's fill: `from` to `to`

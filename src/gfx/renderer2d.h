@@ -56,9 +56,18 @@ public:
     float logical_height() const { return m_logical_h; }
     // Converts window pixel coordinates to logical coordinates.
     void window_to_logical(float wx, float wy, float& lx, float& ly) const;
+    // Draws the 2D layer larger (scale > 1) or smaller, for the UI Scale
+    // option. Call after begin() with the window's pixels: from then on
+    // begin() is given the layouts' size (the window's divided by the scale)
+    // and still draws to that window. 1 turns it off.
+    void set_ui_scale(float scale);
+    float ui_scale() const { return m_ui_scale; }
 
     void draw(const Texture& tex, const FRect* src, const FRect& dst, Color tint = {});
     void fill_rect(const FRect& dst, Color color);
+    // Scales and moves everything drawn after it (x * sx + tx, y * sy + ty),
+    // for one panel stretched to fit; reset with the identity (1, 1, 0, 0).
+    void set_transform(float sx, float sy, float tx, float ty) { m_sx = sx, m_sy = sy, m_tx = tx, m_ty = ty; }
     // Submits any queued quads (call before raw GL drawing or at frame end).
     void flush();
 
@@ -83,7 +92,11 @@ private:
     unsigned m_batch_tex = 0;
 
     float m_logical_w = 800, m_logical_h = 600;
+
+    float m_sx = 1, m_sy = 1, m_tx = 0, m_ty = 0;
     int m_window_w = 1, m_window_h = 1;
+    float m_ui_scale = 1;
+    int m_real_w = 1, m_real_h = 1; // the window's pixels while scaled
     int m_vp_x = 0, m_vp_y = 0, m_vp_w = 1, m_vp_h = 1;
 };
 

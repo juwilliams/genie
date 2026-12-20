@@ -1,0 +1,138 @@
+#include "test_framework.h"
+
+#include "app/effects_player.h"
+
+#include <cmath>
+
+using namespace genie;
+
+namespace {
+
+// A directory with "puffs" (particles rising from a spot), "boats" (two
+// meta-particles roaming, each a model) and "patch" (a decal).
+std::shared_ptr<EffectsDirectory> small_directory()
+{
+    auto fx = std::make_shared<EffectsDirectory>();
+    FxParticles puff;
+    puff.texture = "puff";
+    puff.life = {2, 2};
+    puff.rate.values = {10};
+    puff.rate_time = 1;
+    puff.size.values = {3};
+    puff.alpha.values = {1};
+    puff.direction = {{0, 0, 1}, {0, 0, 1}};
+    puff.speed = {1, 1};
+    puff.rate_delay = {-1, -1};
+    puff.rate_trigger = {-1, -1};
+    fx->particles.push_back(puff);
+
+    FxModel boat;
+    boat.model = "boat_cres";
+    fx->models.push_back(boat);
+
+    FxMetaParticles roam;
+    roam.flags = 1ull << 33; // the rate is how many are about
+    roam.base = "boat";
+    roam.life = {100, 100};
+    roam.rate.values = {2};
+    roam.volume = {{-50, -50, 0}, {50, 50, 0}};
+    roam.direction = {{1, 0, 0}, {1, 0, 0}};
+    roam.speed = {5, 5};
+    roam.rate_delay = {-1, -1};
+    roam.rate_trigger = {-1, -1};
+    fx->meta_particles.push_back(roam);
+
+    FxDecal patch;
+    patch.texture = "patch";
+    patch.size.values = {20};
+    patch.alpha.values = {0, 1};
+    fx->decals.push_back(patch);
+
+    auto visual = [&](const char* name, uint8_t kind, int index, const char* part = "") {
+        FxVisual v;
+        FxPart p;
+        p.name = part;
+        p.kind = kind;
+        p.index = index;
+        v.parts.push_back(p);
+        fx->names[name] = static_cast<uint32_t>(fx->visuals.size());
+        fx->visuals.push_back(v);
+    };
+    visual("puffs", FxPart::Particles, 0);
+    visual("boat", FxPart::Model, 0);
+    visual("boats", FxPart::MetaParticles, 0);
+    visual("patch", FxPart::Decal, 0);
+    return fx;
+}
+
+} // namespace
+
+TEST_CASE("effects: names are found whatever their case")
+{
+    auto fx = small_directory();
+    fx->names.clear();
+    fx->names["puffs"] = 0;
+    CHECK(fx->find("Puffs") == &fx->visuals[0]);
+    CHECK(fx->find("none") == nullptr);
+}
+
+TEST_CASE("effects: particles rise from where an effect plays")
+{
+    EffectsPlayer player(small_directory());
+    CHECK(player.start("missing", gfx::Mat4{}) == -1);
+    const int id = player.start("puffs", gfx::Mat4::translation(100, 200, 5));
+    CHECK(id > 0);
+    for (int i = 0; i < 10; ++i) player.update(0.1f);
+    std::vector<FxSprite> sprites;
+    std::vector<FxDecalDraw> decals;
+    std::vector<FxModelDraw> models;
+    player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+    CHECK(sprites.size() >= 8);
+    CHECK(sprites.size() <= 12);
+    for (const auto& s : sprites) {
+        const float cx = (s.corners[0].x + s.corners[2].x) / 2, cz = (s.corners[0].z + s.corners[2].z) / 2;
+        CHECK(std::fabs(cx - 100) < 0.01f);
+        CHECK(cz >= 5 && cz <= 6.1f);                         // risen at most a second
+        CHECK(std::fabs(s.corners[1].x - s.corners[0].x - 3) < 0.01f); // 3 across, facing the camera
+        CHECK(s.texture == "puff");
+    }
+    player.stop(id);
+    CHECK(player.playing() == 0);
+}
+
+TEST_CASE("effects: roaming boats stay on the water")
+{
+    EffectsPlayer player(small_directory());
+    // Water west of x = 0, land east of it.
+    player.set_ground([](float x, float) { return x < 0 ? -5.0f : 5.0f; });
+    player.set_water_level(0);
+    player.start("boats", gfx::Mat4::translation(-60, 0, 0), true);
+    for (int i = 0; i < 200; ++i) {
+        player.update(0.1f);
+        std::vector<FxSprite> sprites;
+        std::vector<FxDecalDraw> decals;
+        std::vector<FxModelDraw> models;
+        player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+        CHECK(models.size() == 2); // the rate: two about at once
+        for (const auto& m : models) {
+            CHECK(m.model == "boat_cres");
+            CHECK(m.world.m[12] < 0); // never on land
+        }
+    }
+}
+
+TEST_CASE("effects: a decal lies where its effect plays")
+{
+    EffectsPlayer player(small_directory());
+    player.start("patch", gfx::Mat4::translation(10, 20, 3) * gfx::Mat4::rotation_z(1.0f));
+    std::vector<FxSprite> sprites;
+    std::vector<FxDecalDraw> decals;
+    std::vector<FxModelDraw> models;
+    player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+    CHECK(decals.size() == 1);
+    CHECK(decals[0].texture == "patch");
+    CHECK(std::fabs(decals[0].center.x - 10) < 1e-4f);
+    CHECK(std::fabs(decals[0].size - 20) < 1e-4f);
+    CHECK(std::fabs(decals[0].rotation - 1.0f) < 1e-4f);
+    CHECK(decals[0].color[3] == 1.0f); // as it shows at its fullest
+}

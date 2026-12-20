@@ -43,8 +43,12 @@ void NeighborhoodView::build_lot_preview(size_t index)
     const auto started = std::chrono::steady_clock::now();
 
     // What the lot view draws, with every floor, the walls up and the roofs on.
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point t) { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count(); };
     auto cached = m_lot_contents.find(lot.id);
     if (cached == m_lot_contents.end()) cached = m_lot_contents.emplace(lot.id, build_lot_contents(lot)).first;
+    const auto contents_ms = ms_since(started);
+    keep_responsive();
     std::vector<gfx::ModelInstance> contents = cached->second;
     auto levels = m_lot_levels.find(lot.id);
     if (levels == m_lot_levels.end() || levels->second.pieces.empty()) {
@@ -66,7 +70,10 @@ void NeighborhoodView::build_lot_preview(size_t index)
     }
     // Nothing in a lot drawn from the neighborhood moves, so its models are
     // merged into a few draws, one per material, instead of one per part.
-    preview.merged = m_model_renderer.add_merged(preview.instances);
+    const auto merge_started = Clock::now();
+    preview.merged = m_model_renderer.add_merged(preview.instances, [this] { keep_responsive(); });
+    const auto merge_ms = ms_since(merge_started);
+    const auto ground_started = Clock::now();
     // Its lamps, which light it and what is around it at night.
     preview.lamps.clear();
     for (const gfx::ModelInstance& inst : preview.instances) {
@@ -79,6 +86,7 @@ void NeighborhoodView::build_lot_preview(size_t index)
     std::string error;
     auto arch = lot_architecture(lot, error);
     auto ground = arch ? LotGround::load(*lot.package, error) : std::nullopt;
+    if (ground) fit_new_lot_ground(lot.id, *ground);
     if (ground) {
         auto image = [this](const std::string& name) {
             gfx::LotTerrainRenderer::Image img;
@@ -99,10 +107,12 @@ void NeighborhoodView::build_lot_preview(size_t index)
         }
     }
     if (!preview.ground) log::debug("Lot {} preview keeps its imposter ground: {}", lot.id, error);
+    const auto ground_ms = ms_since(ground_started);
     preview.state = LotPreview::State::Built;
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-    log::info("Lot {} drawn in full in the neighborhood: {} models{}{}, built in {} ms", lot.id, preview.instances.size(),
-        preview.ground ? " and its own ground" : "", preview.merged >= 0 ? ", merged" : "", ms);
+    log::info("Lot {} drawn in full in the neighborhood: {} models{}{}, built in {} ms (contents {} ms, merging {} ms, ground {} ms)", lot.id,
+        preview.instances.size(), preview.ground ? " and its own ground" : "", preview.merged >= 0 ? ", merged" : "", ms, contents_ms, merge_ms,
+        ground_ms);
 }
 
 void NeighborhoodView::update_lot_previews()

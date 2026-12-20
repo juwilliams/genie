@@ -36,7 +36,16 @@ public:
         float x = 0, y = 0, z = 0;
         uint32_t flags = 0; // 1 front, 2 front-right, ... 128 front-left (eighths round); 256 any turn
         float min_proximity = 0, max_proximity = 1, optimal_proximity = 1; // tiles
+        // The container slot of the object a Sim snapped to this slot goes
+        // into (a seat), -1 for none: the Sim stands at the slot instead.
+        int snap_target = -1;
+        // Snapping to it turns the Sim to the slot's facing (else it keeps its own).
+        bool snap_to_direction() const { return (flags & 0x1000) != 0; }
         int facing = -2;    // -2 toward the object, -1 away, -3 any; 0-7 eighths round from the object's front
+        // The bones in the object's model that mark the exact spots to stand
+        // on (each faces the way the Sim should), lowercase; empty when the
+        // slot is placed by its offset and proximities alone.
+        std::vector<std::string> bones;
     };
     const std::vector<RoutingSlot>& routing_slots(uint32_t group, uint32_t instance) { return slots(group, instance, 3); }
     // A SLOT's entries of one type (0: where things are put on it, 3: routing).
@@ -120,6 +129,8 @@ public:
         std::string sim_animation;
         std::string object_animation; // the object's part, empty if none
         int16_t object = 0;           // the object playing it
+        bool mirrored = false;        // played left for right
+        int16_t ik_object = 0;        // the object its hand targets may be keyed from
     };
     struct Plan {
         std::vector<PlanStep> steps;
@@ -183,8 +194,18 @@ public:
     // Runs an object's set-up script (its function table's first entry), as
     // the game does when an object is made: to its end or its first wait.
     void run_init(int16_t id);
+    // Runs an object's entry `entry` of its function table (33: "Start
+    // Live Mode", which the game runs for every object as a lot is played:
+    // a dining chair at a table pushes itself in) to its end, on a scratch
+    // thread. Animations it asks for are handed to `animate` and taken as
+    // played; other waits as over.
+    void run_entry(int16_t id, size_t entry, const std::function<void(const PlanStep&)>& animate);
     // Moves a Sim's needs on by their changes over `hours` of game time.
     static void advance_motives(VmObject& sim, double hours);
+    // Object data 25: while above 0, Find Best Object For Function passes
+    // the object over. It counts down one a tick.
+    static constexpr size_t kLockoutCount = 25;
+    static void count_down_lockouts(std::unordered_map<int16_t, VmObject>& objects, int ticks);
 
     // What the engine does for scripts (each optional).
     struct Place {
@@ -206,12 +227,30 @@ public:
         Near,    // the nearest free tile around `ref`
     };
     std::function<bool(int16_t id, Put how, int16_t ref)> place_object;
+    // Sets (or with "" stops) the pose a Sim keeps over whatever it does
+    // (Animate Overlay: how it holds what it carries), live only.
+    std::function<void(int16_t sim, const std::string& animation)> overlay;
     // Snaps an object into a container slot of another (a Sim's hand, a
     // fridge's shelf), after the scripts' own record of it has changed.
     std::function<void(int16_t id, int16_t container, int slot)> snap_object;
+    // Snap, live only: moves the Sim `sim` to where the game would have it
+    // for its next animation with `object` (its logical place, which the
+    // animations are played from). `how` says where: one of the object's
+    // routing slots (`slot`), into its first container slot, or in front of
+    // it. False when the Sim can't be put there.
+    enum class SnapTo { RoutingSlot, Contained, InFront };
+    std::function<bool(int16_t sim, int16_t object, SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot)> snap_sim;
+    // Snap Into for a Sim: into container slot `slot` of `object` (a seat),
+    // keeping the way it faces. False when it can't.
+    std::function<bool(int16_t sim, int16_t object, int slot)> snap_sim_into;
     // Queues interaction `interaction` (its row in the object's interaction
     // table) of `object` for the Sim `sim` to do next; false if it can't.
     std::function<bool(int16_t sim, int16_t object, int interaction)> push_interaction;
+
+    // Want Satisfy, live only: something a Sim wants or fears happened to the
+    // Sim `owner` (an object id), about `subject` (an object id, or 0), with a
+    // number; `mode` 0 counts it, the others only set the Sim's wants up.
+    std::function<void(int16_t owner, uint32_t want, int16_t subject, int16_t value, uint8_t mode)> want_satisfy;
 
     // Why the last run was Unknown.
     const std::string& unknown_reason() const { return m_reason; }
@@ -236,6 +275,9 @@ private:
     // Runs the stack until it waits or empties; `resume` is the result of
     // the instruction it last waited at.
     Step execute(std::vector<Frame>& stack, VmObject& me, std::optional<Step> resume);
+    // Whether an object's check for a function (a table's "can serve here")
+    // lets `me` use it; a check that can't be worked out lets it.
+    bool function_allowed(uint16_t check, const VmObject& object, const VmObject& me);
     bool push(std::vector<Frame>& stack, uint16_t tree, uint32_t private_group, uint32_t semi_group, int16_t stack_object,
         std::vector<int16_t> args);
     Step call(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me);

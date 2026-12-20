@@ -10,8 +10,10 @@
 
 #include "content/lot_architecture.h"
 #include "content/lot_openings.h"
+#include "content/lot_terrain.h"
 #include "core/log.h"
 
+#include <cstring>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -24,6 +26,9 @@
 namespace genie {
 
 namespace {
+
+// Content levels at or above this aren't shown (sold, held, put away).
+constexpr int kHiddenLevel = 1 << 20;
 
 // The covering a catalog GUID stands for in the lot's grids ("6cc13e32").
 std::string covering_value(uint32_t guid) { return std::format("{:x}", guid); }
@@ -97,16 +102,28 @@ void add_quad(std::vector<float>& v, std::vector<uint32_t>& idx, const gfx::Vec3
 }
 
 // The build grid: a thin line along each edge of the tiles that can be built
-// on, lying on the level's floor height.
+// on, lying on the level's floor height. Not where that height jumps (from a
+// foundation's top up to the open level beside it): that's no floor to draw
+// on; nor on the ground under a foundation or deck.
 void grid_lines(const LotArchitecture& arch, int level, const lot_edit::BuildableTiles& tiles, std::vector<float>& v, std::vector<uint32_t>& idx)
 {
     constexpr float kHalf = 0.018f, kLift = 0.035f;
     const Array3D& elev = arch.elevation;
     if (level < 0 || level >= elev.depth) return;
     auto z = [&](int x, int y) { return elev.f32(level, x, y) + kLift; };
+    constexpr float kStep = 1.0f; // a floor upstairs is level; a foundation is 2.25 below the level
+    const bool ground = level == std::max(0, -arch.base_floor);
+    auto tile = [&](int x, int y) {
+        if (!tiles.tile(x, y)) return false;
+        // The ground under a foundation or deck is hidden; its grid is on top.
+        if (ground && lot_edit::platform_tile(arch, x, y)) return false;
+        if (ground) return true; // hills may be steep
+        const float h[4] = {z(x, y), z(x + 1, y), z(x + 1, y + 1), z(x, y + 1)};
+        return *std::max_element(h, h + 4) - *std::min_element(h, h + 4) < kStep;
+    };
     for (int y = 0; y <= tiles.height; ++y) {
         for (int x = 0; x < tiles.width; ++x) {
-            if (!tiles.tile(x, y) && !tiles.tile(x, y - 1)) continue;
+            if (!tile(x, y) && !tile(x, y - 1)) continue;
             const float fx = static_cast<float>(x), fy = static_cast<float>(y);
             const gfx::Vec3 q[4] = {{fx, fy - kHalf, z(x, y)}, {fx + 1, fy - kHalf, z(x + 1, y)}, {fx + 1, fy + kHalf, z(x + 1, y)}, {fx, fy + kHalf, z(x, y)}};
             add_quad(v, idx, q);
@@ -114,7 +131,7 @@ void grid_lines(const LotArchitecture& arch, int level, const lot_edit::Buildabl
     }
     for (int x = 0; x <= tiles.width; ++x) {
         for (int y = 0; y < tiles.height; ++y) {
-            if (!tiles.tile(x, y) && !tiles.tile(x - 1, y)) continue;
+            if (!tile(x, y) && !tile(x - 1, y)) continue;
             const float fx = static_cast<float>(x), fy = static_cast<float>(y);
             const gfx::Vec3 q[4] = {{fx - kHalf, fy, z(x, y)}, {fx + kHalf, fy, z(x, y)}, {fx + kHalf, fy + 1, z(x, y + 1)}, {fx - kHalf, fy + 1, z(x, y + 1)}};
             add_quad(v, idx, q);
@@ -236,10 +253,13 @@ bool NeighborhoodView::hold_build_tool(const BuyItem& item)
     case BuyItem::Kind::Tool:
         if (item.tool == "wall") tool.kind = BuildTool::Kind::Wall;
         else if (item.tool == "room") tool.kind = BuildTool::Kind::Room;
-        else if (item.tool.starts_with("roof:")) {
+        else if (item.tool == "foundation" || item.tool == "deck" || item.tool == "pool") {
+            tool.kind = BuildTool::Kind::Platform;
+            tool.value = item.tool;
+        } else if (item.tool.starts_with("roof:")) {
             tool.kind = BuildTool::Kind::Roof;
             tool.value = item.tool.substr(5);
-        } else if (item.tool == "raise" || item.tool == "lower" || item.tool == "level") {
+        } else if (item.tool == "raise" || item.tool == "lower" || item.tool == "level" || item.tool == "smooth" || item.tool == "water") {
             tool.kind = BuildTool::Kind::Terrain;
             tool.value = item.tool;
         } else return false;
@@ -255,6 +275,10 @@ bool NeighborhoodView::hold_build_tool(const BuyItem& item)
     case BuyItem::Kind::Fence:
         tool.kind = BuildTool::Kind::Fence;
         tool.guid = item.guid;
+        break;
+    case BuyItem::Kind::TerrainPaint:
+        tool.kind = BuildTool::Kind::Paint;
+        tool.value = item.material;
         break;
     case BuyItem::Kind::Roof: {
         // A roof pattern covers every roof on the lot at once, and the ones
@@ -288,6 +312,8 @@ bool NeighborhoodView::hold_build_tool(const BuyItem& item)
 
 bool NeighborhoodView::build_point(float nx, float ny, float& x, float& y) const
 {
+    // The terrain tools work the ground, whatever floor is looked at.
+    if (m_build_tool.kind == BuildTool::Kind::Terrain) return cursor_floor(nx, ny, m_buy_floor.ground_level(), x, y) >= 0;
     return cursor_floor(nx, ny, m_view_level, x, y) >= 0;
 }
 
@@ -383,10 +409,20 @@ bool NeighborhoodView::build_event(const SDL_Event& ev)
             });
             return true;
         }
+        if (kind == K::Paint) {
+            // Painted on the ground, whatever floor is looked at.
+            const int ground = m_lot_levels.contains(m_lots[static_cast<size_t>(m_selected)].id) ? m_lot_levels[m_lots[static_cast<size_t>(m_selected)].id].ground : 0;
+            if (cursor_floor(nx, ny, ground, x, y) < 0) return true;
+            m_build_erasing = (mod & SDL_KMOD_CTRL) != 0;
+            m_paint_stroke.assign(1, {x, y});
+            m_build_dragging = true;
+            preview_paint_stroke();
+            return true;
+        }
         if (!build_point(nx, ny, x, y)) return true;
         m_build_level = m_view_level;
         m_build_erasing = (mod & SDL_KMOD_CTRL) != 0;
-        if (kind == K::Floor) m_build_from = {static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))};
+        if (kind == K::Floor || kind == K::Platform) m_build_from = {static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))};
         else m_build_from = {static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y))};
         m_build_to = m_build_from;
         m_build_dragging = true;
@@ -400,9 +436,18 @@ bool NeighborhoodView::build_event(const SDL_Event& ev)
             return false;
         }
         float nx = 0, ny = 0, x = 0, y = 0;
+        if (kind == K::Paint) {
+            const int ground = m_lot_levels[m_lots[static_cast<size_t>(m_selected)].id].ground;
+            if (!mouse_in_window(nx, ny) || cursor_floor(nx, ny, ground, x, y) < 0) return false;
+            const auto& last = m_paint_stroke.back();
+            if (std::hypot(x - last[0], y - last[1]) < 0.25f) return false;
+            m_paint_stroke.push_back({x, y});
+            preview_paint_stroke();
+            return false;
+        }
         if (!mouse_in_window(nx, ny) || !build_point(nx, ny, x, y)) return false;
         lot_edit::GridPoint to;
-        if (kind == K::Floor) to = {static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))};
+        if (kind == K::Floor || kind == K::Platform) to = {static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))};
         else to = {static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y))};
         if (kind == K::Wall || kind == K::Fence) to = lot_edit::snap_run(m_build_from, to);
         if (!(to == m_build_to)) {
@@ -424,6 +469,7 @@ bool NeighborhoodView::build_event(const SDL_Event& ev)
         if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE && m_build_dragging) {
             m_build_dragging = false;
             clear_build_preview();
+            if (kind == K::Paint && m_selected >= 0) load_lot_ground(m_lots[static_cast<size_t>(m_selected)]);
             return true;
         }
         // Ctrl turns the hover preview into what would be taken away.
@@ -451,6 +497,20 @@ void NeighborhoodView::finish_build_drag()
     const uint32_t guid = m_build_tool.guid;
     if (m_selected < 0) return;
     const int32_t lot_id = m_lots[static_cast<size_t>(m_selected)].id;
+    if (kind == K::Paint) {
+        const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
+        const GroundPaint own = own_ground_paint(lot);
+        const auto stroke = std::move(m_paint_stroke);
+        m_paint_stroke.clear();
+        const bool painted = apply_build_edit([&](LotArchitecture& arch, lot_edit::LineMap&) -> std::optional<int64_t> {
+            if (lot_edit::paint_ground(arch, own, value, stroke, erase, m_brush_radius) == 0) return std::nullopt;
+            return int64_t{0};
+        });
+        // Nothing changed: the stroke shown comes off again.
+        if (!painted) load_lot_ground(lot);
+        return;
+    }
+    const std::vector<float> own_water = kind == K::Terrain && value == "water" ? own_ground_water(m_lots[static_cast<size_t>(m_selected)]) : std::vector<float>{};
     const bool done = apply_build_edit([&](LotArchitecture& arch, lot_edit::LineMap& map) -> std::optional<int64_t> {
         std::vector<std::pair<lot_edit::GridPoint, lot_edit::GridPoint>> runs;
         if (kind == K::Wall) {
@@ -510,6 +570,52 @@ void NeighborhoodView::finish_build_drag()
             }
             return static_cast<int64_t>(built) * price;
         }
+        if (kind == K::Platform && value == "pool") {
+            // Pools are dug into the ground, whatever floor is looked at, from
+            // under what stands there.
+            const int x0 = std::min(from.x, to.x), x1 = std::max(from.x, to.x), y0 = std::min(from.y, to.y), y1 = std::max(from.y, to.y);
+            if (!erase && m_selected >= 0) {
+                const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
+                const auto levels = m_lot_levels.find(lot.id);
+                const int ground = std::max(0, -arch.base_floor);
+                for (const Pickable& p : m_lot_pickables[lot.id]) {
+                    const int px = static_cast<int>(std::floor(p.local.m[12])), py = static_cast<int>(std::floor(p.local.m[13]));
+                    if (px < x0 || px > x1 || py < y0 || py > y1) continue;
+                    if (levels != m_lot_levels.end() && p.offset < levels->second.content_level.size() &&
+                        levels->second.content_level[p.offset] >= kHiddenLevel) {
+                        continue;
+                    }
+                    if (std::abs(p.local.m[14] - lot_edit::corner_height(arch, ground, {px, py})) > 0.5f) continue;
+                    m_build_why = "something stands there";
+                    return std::nullopt;
+                }
+            }
+            std::string why;
+            const size_t n = erase ? lot_edit::remove_pool(arch, x0, y0, x1, y1) : lot_edit::add_pool(arch, x0, y0, x1, y1, &why);
+            if (n == 0) {
+                if (!why.empty()) {
+                    m_build_why = why;
+                    log::info("Build mode: can't: {}", why);
+                }
+                return std::nullopt;
+            }
+            return (erase ? -1 : 1) * static_cast<int64_t>(n) * price;
+        }
+        if (kind == K::Platform) {
+            // Foundations and decks go on the ground, whatever floor is looked at.
+            const auto& style = value == "deck" ? lot_edit::kDeck : lot_edit::kFoundation;
+            std::string why;
+            const size_t n = erase ? lot_edit::remove_platform(arch, from.x, from.y, to.x, to.y, &why)
+                                   : lot_edit::add_platform(arch, from.x, from.y, to.x, to.y, style, &why);
+            if (n == 0) {
+                if (!why.empty()) {
+                    m_build_why = why;
+                    log::info("Build mode: can't: {}", why);
+                }
+                return std::nullopt;
+            }
+            return (erase ? -1 : 1) * static_cast<int64_t>(n) * price;
+        }
         if (kind == K::Roof) {
             if (erase) {
                 const size_t removed = lot_edit::remove_roofs(arch, level, from, to, &map);
@@ -519,13 +625,29 @@ void NeighborhoodView::finish_build_drag()
             if (!lot_edit::add_roof(arch, level, from, to, std::atoi(value.c_str()), m_build_roof_pattern)) return std::nullopt;
             return int64_t{0};
         }
+        if (kind == K::Terrain && value == "water") {
+            // A click fills the dip there with a pond (Ctrl drains it).
+            std::string why;
+            const size_t n = erase ? lot_edit::drain_pond(arch, own_water, to) : lot_edit::fill_pond(arch, own_water, to, &why);
+            if (n == 0) {
+                if (!why.empty()) {
+                    m_build_why = why;
+                    log::info("Build mode: can't: {}", why);
+                }
+                return std::nullopt;
+            }
+            return erase ? int64_t{0} : static_cast<int64_t>(n) * price;
+        }
         if (kind == K::Terrain) {
             // Raise and Lower move the ground under the drag a step (Ctrl the
-            // other way); Level brings it to the height where the drag began.
+            // other way); Level brings it to the height where the drag began;
+            // Smooth evens out the bumps.
             const int ground = std::max(0, -arch.base_floor);
             const auto corners = lot_edit::sculptable_corners(arch, from, to);
             size_t n = 0;
-            if (value == "level") {
+            if (value == "smooth") {
+                n = lot_edit::smooth_ground(arch, corners);
+            } else if (value == "level") {
                 n = lot_edit::flatten(arch, ground, corners, lot_edit::corner_height(arch, ground, from));
             } else {
                 const float step = (value == "raise") != erase ? lot_edit::kTerrainStep : -lot_edit::kTerrainStep;
@@ -585,10 +707,12 @@ bool NeighborhoodView::apply_build_edit(const std::function<std::optional<int64_
     m_build_steps[lot.id].push_back({});
     m_build_undone[lot.id].clear();
     if (m_lot_funds) *m_lot_funds -= *cost;
-    const bool ground = changed.elevation.data != current->elevation.data;
+    const bool ground = changed.elevation.data != current->elevation.data || changed.painted != current->painted || changed.water != current->water;
     m_edited_arch[lot.id] = std::move(changed);
     m_build_why.clear();
     rebuild_architecture(map.empty() ? nullptr : &map, ground);
+    // Stairs against a foundation or deck that came or went change length.
+    sync_stairs();
     log::info("Build mode: {} ({}){}", m_build_tool.name, money(*cost), m_lot_funds ? std::format(", {} left", money(*m_lot_funds)) : std::string());
     return true;
 }
@@ -724,7 +848,8 @@ bool NeighborhoodView::arch_undo()
             }
         }
     }
-    rebuild_architecture(&map, before.elevation.data != arch->second.elevation.data);
+    rebuild_architecture(&map, before.elevation.data != arch->second.elevation.data || before.painted != arch->second.painted || before.water != arch->second.water);
+    sync_stairs();
     log::info("Build mode: undone");
     return true;
 }
@@ -751,7 +876,8 @@ bool NeighborhoodView::arch_redo()
             }
         }
     }
-    rebuild_architecture(&map, before.elevation.data != arch->second.elevation.data);
+    rebuild_architecture(&map, before.elevation.data != arch->second.elevation.data || before.painted != arch->second.painted || before.water != arch->second.water);
+    sync_stairs();
     log::info("Build mode: redone");
     return true;
 }
@@ -786,6 +912,14 @@ void NeighborhoodView::rebuild_architecture(const lot_edit::LineMap* map, bool g
     architecture_pieces(lot, openings == m_lot_openings.end() ? std::vector<WallOpening>{} : openings->second, cut, fresh);
     fresh.content_level = std::move(old.content_level);
     fresh.content_spots = std::move(old.content_spots);
+    // A basement dug (or undone) moves every level's index.
+    if (const int shift = fresh.ground - old.ground; shift != 0) {
+        for (int& level : fresh.content_level) {
+            if (level >= 0 && level < kHiddenLevel) level = std::max(0, level + shift);
+        }
+        m_view_level += shift;
+        m_build_level = std::max(0, m_build_level + shift);
+    }
     if (map) {
         for (auto& spots : fresh.content_spots) {
             for (LotLevels::WallSpot& spot : spots) {
@@ -920,7 +1054,7 @@ void NeighborhoodView::update_build_hover(float nx, float ny)
         }
         return;
     }
-    const lot_edit::GridPoint at = m_build_tool.kind == K::Floor ? lot_edit::GridPoint{static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))}
+    const lot_edit::GridPoint at = m_build_tool.kind == K::Floor || m_build_tool.kind == K::Platform ? lot_edit::GridPoint{static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))}
                                                                  : lot_edit::GridPoint{static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y))};
     if (m_build_hovering && at == m_build_from && m_build_level == m_view_level && ctrl == m_build_erasing) return;
     m_build_hovering = true;
@@ -1057,13 +1191,74 @@ void NeighborhoodView::update_build_preview()
                  lot_edit::GridPoint{m_build_from.x, m_build_to.y}}) {
             corner_marker(*current, m_build_level, c, cursor_v, cursor_idx);
         }
-    } else if (m_build_tool.kind == K::Terrain) {
-        // A post at each corner of the ground that would move, and a red one
-        // at the corner under the mouse when it can't.
+    } else if (m_build_tool.kind == K::Platform && m_build_tool.value == "pool") {
+        // The pool's water, where it would be dug (red where it can't).
         const int ground = std::max(0, -current->base_floor);
-        const auto corners = lot_edit::sculptable_corners(*current, m_build_from, m_build_to);
+        const int x0 = std::min(m_build_from.x, m_build_to.x), x1 = std::max(m_build_from.x, m_build_to.x);
+        const int y0 = std::min(m_build_from.y, m_build_to.y), y1 = std::max(m_build_from.y, m_build_to.y);
+        std::string why;
+        bool fits = true;
+        if (!m_build_erasing) {
+            LotArchitecture trial = *current;
+            fits = lot_edit::add_pool(trial, x0, y0, x1, y1, &why) > 0;
+        }
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y0; y <= y1; ++y) {
+                if (x < 0 || y < 0 || x >= tiles.width || y >= tiles.height) continue;
+                if (m_build_erasing ? !lot_edit::pool_tile(*current, x, y) : lot_edit::pool_tile(*current, x, y)) continue;
+                ghost_tile(fits ? ghost : bad, ground, x, y, std::string(lot_edit::kPoolFloor));
+                if (fits) ++m_build_preview_count;
+                else ++bad_count;
+            }
+        }
+        if (!fits) m_build_why = why;
+        const int level = m_build_level;
+        m_build_level = ground;
+        meshes = floor_meshes(ghost, 0.03f);
+        bad_meshes = floor_meshes(bad, 0.03f);
+        m_build_level = level;
+        depth_bias = 3;
+    } else if (m_build_tool.kind == K::Platform) {
+        // The platform's outline on the ground where it would stand (red where it can't).
+        const int ground = std::max(0, -current->base_floor);
+        const auto& style = m_build_tool.value == "deck" ? lot_edit::kDeck : lot_edit::kFoundation;
+        const int x0 = std::min(m_build_from.x, m_build_to.x), x1 = std::max(m_build_from.x, m_build_to.x);
+        const int y0 = std::min(m_build_from.y, m_build_to.y), y1 = std::max(m_build_from.y, m_build_to.y);
+        std::string why;
+        bool fits = true;
+        if (!m_build_erasing) {
+            LotArchitecture trial = *current;
+            fits = lot_edit::add_platform(trial, x0, y0, x1, y1, style, &why) > 0;
+        }
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y0; y <= y1; ++y) {
+                if (x < 0 || y < 0 || x >= tiles.width || y >= tiles.height) continue;
+                if (m_build_erasing && !lot_edit::platform_tile(*current, x, y)) continue;
+                ghost_tile(fits ? ghost : bad, ground, x, y, std::string(style.floor));
+                if (fits) ++m_build_preview_count;
+                else ++bad_count;
+            }
+        }
+        if (!fits) m_build_why = why;
+        const int level = m_build_level;
+        m_build_level = ground;
+        // Laid on the ground it would stand on, as the game shows it.
+        meshes = floor_meshes(ghost, 0.02f);
+        bad_meshes = floor_meshes(bad, 0.02f);
+        m_build_level = level;
+        depth_bias = 3;
+    } else if (m_build_tool.kind == K::Terrain) {
+        // A post at each corner of the ground that would move (or the pond
+        // would cover), and a red one at the corner under the mouse when it can't.
+        const int ground = std::max(0, -current->base_floor);
+        std::string why;
+        const auto corners = m_build_tool.value != "water" ? lot_edit::sculptable_corners(*current, m_build_from, m_build_to)
+                             : m_build_erasing ? lot_edit::pond_at(*current, own_ground_water(m_lots[static_cast<size_t>(m_selected)]), m_build_to)
+                                               : lot_edit::pond_corners(*current, m_build_to, nullptr, &why);
+        if (m_build_tool.value == "water" && corners.empty()) m_build_why = m_build_erasing ? "there's no pond there" : why;
         for (const lot_edit::GridPoint& c : corners) corner_marker(*current, ground, c, cursor_v, cursor_idx);
-        m_build_preview_count = static_cast<int>(corners.size());
+        // Draining a pond is free.
+        m_build_preview_count = m_build_tool.value == "water" && m_build_erasing ? 0 : static_cast<int>(corners.size());
         if (corners.empty()) {
             cursor_ok = false;
             corner_marker(*current, ground, m_build_to, cursor_v, cursor_idx);
@@ -1121,7 +1316,9 @@ void NeighborhoodView::update_build_preview()
         m_build_preview_ok = false;
         m_build_why = std::format("that costs {}, and the family has {}", money(cost), money(*m_lot_funds));
     } else if (m_build_tool.kind == K::Terrain && !cursor_ok) {
-        m_build_why = "walls, fences, floors, the street and the lot's edge hold the ground there";
+        if (m_build_tool.value != "water") m_build_why = "walls, fences, floors, the street and the lot's edge hold the ground there";
+    } else if (m_build_tool.kind == K::Platform && bad_count > 0) {
+        // m_build_why says what's in the way.
     } else if (bad_count > 0 || !cursor_ok) {
         m_build_why = m_build_level > std::max(0, -current->base_floor) ? "nothing holds it up there (red): it needs a wall on the floor below"
                                                                         : "the street and sidewalk (red) are off limits";
@@ -1132,7 +1329,7 @@ void NeighborhoodView::update_build_preview()
         for (const LotMesh& g : parts) {
             ModelMesh mesh;
             if (auto shared = m_models.shared_material(g.material)) mesh.material = *shared;
-            else if (auto fallback = m_models.shared_material(m_build_tool.kind == K::Floor ? kFloorFallbackMaterial : kWallFallbackMaterial)) {
+            else if (auto fallback = m_models.shared_material(m_build_tool.kind == K::Floor || m_build_tool.kind == K::Platform ? kFloorFallbackMaterial : kWallFallbackMaterial)) {
                 mesh.material = *fallback;
             }
             mesh.material.depth_bias = depth_bias;
@@ -1166,7 +1363,7 @@ void NeighborhoodView::draw_build_preview(const gfx::Mat4& vp, const gfx::Lighti
     // Red walls that can't be built stand with the rest; red floor is drawn
     // over everything after (draw_build_overlay): the street and sidewalk
     // are the neighborhood's and stand above the lot's ground.
-    if (m_build_preview_bad >= 0 && m_build_tool.kind != BuildTool::Kind::Floor) {
+    if (m_build_preview_bad >= 0 && m_build_tool.kind != BuildTool::Kind::Floor && m_build_tool.kind != BuildTool::Kind::Platform) {
         gfx::ModelInstance bad{m_build_preview_bad, m_lot_world};
         bad.highlight = -1.0f;
         draw.push_back(bad);
@@ -1177,7 +1374,7 @@ void NeighborhoodView::draw_build_preview(const gfx::Mat4& vp, const gfx::Lighti
 
 bool NeighborhoodView::draw_build_overlay(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps)
 {
-    if (!build_mode() || m_build_preview_bad < 0 || m_build_tool.kind != BuildTool::Kind::Floor) return false;
+    if (!build_mode() || m_build_preview_bad < 0 || (m_build_tool.kind != BuildTool::Kind::Floor && m_build_tool.kind != BuildTool::Kind::Platform)) return false;
     gfx::ModelInstance bad{m_build_preview_bad, m_lot_world};
     bad.highlight = -1.0f;
     m_model_renderer.draw(vp, std::vector<gfx::ModelInstance>{bad}, light, lamps);
@@ -1199,10 +1396,17 @@ std::string NeighborhoodView::build_status() const
     case K::Floor: s = std::format("{}: drag to lay it, Shift-click fills a room, Ctrl takes floor up", t.name); break;
     case K::WallCovering: s = std::format("{}: click a wall, Shift-click does the room, Ctrl-click strips it", t.name); break;
     case K::Fence: s = std::format("{}: drag to build a fence, Ctrl-drag to take fences down", t.name); break;
+    case K::Platform:
+        s = t.value == "pool" ? std::format("{}: drag out a pool over open ground (it levels it), Ctrl-drag fills it in", t.name)
+                              : std::format("{}: drag it out over open ground, Ctrl-drag takes it off", t.name);
+        break;
     case K::Roof: s = std::format("{}: drag it out over the walls, Ctrl-drag takes roofs away", t.name); break;
+    case K::Paint: s = std::format("{}: drag to paint the ground, Ctrl-drag rubs paint off", t.name); break;
     case K::Terrain:
-        s = t.value == "level" ? std::format("{}: drag over the ground to level it to where the drag starts", t.name)
-                               : std::format("{}: drag over the ground to {} it a step, Ctrl the other way", t.name, t.value);
+        s = t.value == "level"    ? std::format("{}: drag over the ground to level it to where the drag starts", t.name)
+            : t.value == "smooth" ? std::format("{}: drag over the ground to smooth out its bumps", t.name)
+            : t.value == "water"  ? std::format("{}: click a dip in the ground to fill it with a pond, Ctrl-click drains one", t.name)
+                                  : std::format("{}: drag over the ground to {} it a step, Ctrl the other way", t.name, t.value);
         break;
     }
     if (m_build_dragging && m_build_preview_count > 0) {
@@ -1227,10 +1431,42 @@ std::string lower_name(std::string_view s)
     return out;
 }
 
-// Content levels at or above this aren't shown (sold, held, put away).
-constexpr int kHiddenLevel = 1 << 20;
 
 bool two_tile(std::string_view resource) { return lower_name(resource).find("twotile") != std::string::npos; }
+
+// The modular steps that stand in for each straight staircase where it climbs
+// only to a foundation or deck, matched by look.
+std::string modular_stair_style(const std::string& straight)
+{
+    static const std::pair<const char*, const char*> styles[] = {
+        {"value", "deck"}, {"quaint", "deckquaint"}, {"designer", "balustrade"},
+        {"loft", "loftglass"}, {"club", "loft"}, {"artnouveau", "artnouveau"},
+    };
+    const std::string n = lower_name(straight);
+    for (const auto& [mine, modular] : styles) {
+        if (n == std::string("staircasestraight") + mine) return modular;
+    }
+    return "deck";
+}
+
+// The way up a straight staircase (its +y, turned by its yaw) and the tile its
+// foot stands on.
+struct StairFrame {
+    int x = 0, y = 0, dx = 0, dy = 1;
+};
+StairFrame stair_frame(float x, float y, float yaw)
+{
+    return {static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::lround(-std::sin(yaw))),
+        static_cast<int>(std::lround(std::cos(yaw)))};
+}
+
+// Where short step k stands, in the staircase's own space: the pieces face
+// back down the flight and reach a quarter tile back from where they stand.
+gfx::Mat4 short_step(int k)
+{
+    return gfx::Mat4::translation(0, -0.5f + 0.25f * static_cast<float>(k), lot_edit::kStepRise * static_cast<float>(k)) *
+           gfx::Mat4::rotation_z(3.14159265f);
+}
 
 } // namespace
 
@@ -1243,7 +1479,8 @@ std::vector<NeighborhoodView::OpeningSpot> NeighborhoodView::opening_spots() con
     auto levels = m_lot_levels.find(lot_id);
     if (pickables == m_lot_pickables.end()) return out;
     for (const Pickable& p : pickables->second) {
-        if (!is_opening_name(p.resource) || is_gate_name(p.resource)) continue;
+        // Gates too: they cut no wall, but Sims walk through them.
+        if (!is_opening_name(p.resource)) continue;
         if (levels != m_lot_levels.end() && p.offset < levels->second.content_level.size() &&
             levels->second.content_level[p.offset] >= kHiddenLevel) {
             continue;
@@ -1311,6 +1548,105 @@ bool NeighborhoodView::opening_ok(const BuyHeld& h, std::string& why) const
     return true;
 }
 
+GroundPaint NeighborhoodView::own_ground_paint(const LotRecord& lot) const
+{
+    GroundPaint out;
+    std::string error;
+    if (!lot.package) return out;
+    if (auto ground = LotGround::load(*lot.package, error)) {
+        out.textures = ground->textures.paints;
+        out.mask_width = ground->mask_width;
+        out.mask_height = ground->mask_height;
+        out.masks = std::move(ground->masks);
+    }
+    return out;
+}
+
+std::vector<float> NeighborhoodView::own_ground_water(const LotRecord& lot) const
+{
+    if (auto it = m_own_water.find(lot.id); it != m_own_water.end()) return it->second;
+    std::vector<float> out;
+    std::string error;
+    if (lot.package) {
+        if (auto ground = LotGround::load(*lot.package, error); ground && ground->water.element_size == 4) {
+            fit_new_lot_ground(lot.id, *ground);
+            out.resize(ground->water.data.size() / 4);
+            std::memcpy(out.data(), ground->water.data.data(), out.size() * 4);
+        }
+    }
+    return m_own_water[lot.id] = out;
+}
+
+void NeighborhoodView::preview_paint_stroke()
+{
+    if (m_selected < 0 || m_paint_stroke.empty()) return;
+    const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
+    std::string error;
+    auto trial = lot_architecture(lot, error);
+    if (!trial) return;
+    lot_edit::paint_ground(*trial, trial->painted ? *trial->painted : own_ground_paint(lot), m_build_tool.value, m_paint_stroke, m_build_erasing,
+        m_brush_radius);
+    const GroundPaint& g = *trial->painted;
+    // Only the coverage changes, unless the stroke brings a paint the ground hadn't.
+    if (!m_lot_terrain.update_masks(g.mask_width, g.mask_height, g.masks)) load_lot_ground(lot, &g);
+}
+
+bool NeighborhoodView::is_pool_part(const std::string& resource)
+{
+    const std::string n = lower_name(resource);
+    return n.starts_with("poolladder") || n.starts_with("pooldivingboard");
+}
+
+bool NeighborhoodView::pool_part_ok(const BuyHeld& h, std::string& why) const
+{
+    if (m_selected < 0) return false;
+    std::string error;
+    const auto arch = lot_architecture(m_lots[static_cast<size_t>(m_selected)], error);
+    if (!arch) return false;
+    // Its front (+y, turned by its yaw) reaches out over the water.
+    const StairFrame f = stair_frame(h.x, h.y, static_cast<float>(h.quarter) * 3.14159265f / 2);
+    const int reach = lower_name(h.resource).starts_with("pooldivingboard") ? 2 : 1;
+    if (h.level != std::max(0, -arch->base_floor) || lot_edit::pool_tile(*arch, f.x, f.y)) {
+        why = "it goes on the ground by a pool's edge";
+        return false;
+    }
+    for (int k = 1; k <= reach; ++k) {
+        if (!lot_edit::pool_tile(*arch, f.x + k * f.dx, f.y + k * f.dy)) {
+            why = reach > 1 ? "it needs two tiles of pool in front of it (turn it to face the water)"
+                            : "it needs the pool in front of it (turn it to face the water)";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NeighborhoodView::held_stairs_short(const BuyHeld& h) const
+{
+    if (m_selected < 0) return false;
+    std::string error;
+    const auto arch = lot_architecture(m_lots[static_cast<size_t>(m_selected)], error);
+    const StairFrame f = stair_frame(h.x, h.y, static_cast<float>(h.quarter) * 3.14159265f / 2);
+    return arch && lot_edit::short_stairs_at(*arch, h.level, f.x, f.y, f.dx, f.dy);
+}
+
+int NeighborhoodView::short_stairs_model(const std::string& resource)
+{
+    const std::string style = modular_stair_style(resource);
+    if (auto it = m_short_stair_models.find(style); it != m_short_stair_models.end()) return it->second;
+    // One tile wide, so railed both sides: the bottom step, two between and the top.
+    const std::string base = "staircasemodular" + style + "railing";
+    const char* pieces[lot_edit::kShortSteps] = {"end", "", "", "top"};
+    std::vector<gfx::ModelInstance> steps;
+    for (int k = 0; k < lot_edit::kShortSteps; ++k) {
+        const int id = model_id(base + pieces[k] + "_cres");
+        if (id >= 0) steps.push_back({id, short_step(k)});
+    }
+    const int id = steps.size() == static_cast<size_t>(lot_edit::kShortSteps) ? m_model_renderer.add_merged(steps) : -1;
+    if (id < 0) log::warn("Build mode: no short steps for {} ({})", resource, base);
+    m_short_stair_models[style] = id;
+    return id;
+}
+
 bool NeighborhoodView::stairs_ok(const BuyHeld& h, std::string& why) const
 {
     // A straight flight climbs four tiles along its own +y (turned by its
@@ -1319,6 +1655,27 @@ bool NeighborhoodView::stairs_ok(const BuyHeld& h, std::string& why) const
     const int dx = static_cast<int>(std::lround(-std::sin(yaw))), dy = static_cast<int>(std::lround(std::cos(yaw)));
     const int x0 = static_cast<int>(std::floor(h.x)), y0 = static_cast<int>(std::floor(h.y));
     const int up = h.level + 1;
+    if (held_stairs_short(h)) {
+        // Up to a foundation or deck: one tile of steps.
+        auto inside = [&](int x, int y) { return x >= 0 && y >= 0 && x < m_buy_floor.width() && y < m_buy_floor.height(); };
+        if (!inside(x0 - dx, y0 - dy) || !m_buy_floor.walkable(h.level, x0 - dx, y0 - dy)) {
+            why = "the bottom step needs floor in front of it";
+            return false;
+        }
+        if (m_buy_floor.wall_between(h.level, x0 - dx, y0 - dy, dx, dy)) {
+            why = "a wall is in the way of the steps";
+            return false;
+        }
+        if (up >= m_buy_floor.levels() || !m_buy_floor.walkable(up, x0 + dx, y0 + dy)) {
+            why = "the top step needs floor on the foundation or deck";
+            return false;
+        }
+        if (m_buy_floor.wall_between(up, x0, y0, dx, dy)) {
+            why = "a wall on the foundation or deck is in the way at the top";
+            return false;
+        }
+        return true;
+    }
     if (up >= m_buy_floor.levels()) {
         why = "there's no floor above for it to reach (Page Up adds a level)";
         return false;
@@ -1450,6 +1807,8 @@ void NeighborhoodView::sync_stairs()
         LotWalkMap::StairPiece piece;
         int level = 0;
     };
+    std::string arch_error;
+    const auto arch = lot_architecture(lot, arch_error);
     std::vector<Placed> now;
     for (const Pickable& p : pickables->second) {
         const std::string name = lower_name(p.resource);
@@ -1457,7 +1816,25 @@ void NeighborhoodView::sync_stairs()
         const int level = p.offset < levels->second.content_level.size() ? levels->second.content_level[p.offset] : 0;
         if (level >= kHiddenLevel) continue;
         const bool straight = name.find("staircasestraight") != std::string::npos;
-        now.push_back({{p.local.m[12], p.local.m[13], p.local.m[14], straight, straight ? std::atan2(p.local.m[1], p.local.m[0]) : 0.0f}, level});
+        const float yaw = straight ? std::atan2(p.local.m[1], p.local.m[0]) : 0.0f;
+        if (straight) {
+            // Up to a foundation or deck it's a short flight of modular
+            // steps, climbed as the game's own are.
+            const StairFrame f = stair_frame(p.local.m[12], p.local.m[13], yaw);
+            const bool short_flight = arch && lot_edit::short_stairs_at(*arch, level, f.x, f.y, f.dx, f.dy);
+            const int model = short_flight ? short_stairs_model(p.resource) : model_id(p.resource + "_cres");
+            if (auto c = m_lot_contents.find(lot.id); c != m_lot_contents.end() && p.offset < c->second.size()) c->second[p.offset].model = model;
+            if (m_lot_contents_start + p.offset < m_instances.size()) m_instances[m_lot_contents_start + p.offset].model = model;
+            if (short_flight) {
+                for (int k = 0; k < lot_edit::kShortSteps; ++k) {
+                    const float along = -0.5f + 0.25f * static_cast<float>(k);
+                    now.push_back({{f.x + 0.5f + f.dx * along, f.y + 0.5f + f.dy * along, p.local.m[14] + lot_edit::kStepRise * static_cast<float>(k), false, 0.0f},
+                        level});
+                }
+                continue;
+            }
+        }
+        now.push_back({{p.local.m[12], p.local.m[13], p.local.m[14], straight, yaw}, level});
     }
     auto same = [](const LotWalkMap::StairPiece& a, const LotWalkMap::StairPiece& b) {
         return a.straight == b.straight && std::abs(a.x - b.x) < 0.01f && std::abs(a.y - b.y) < 0.01f && std::abs(a.z - b.z) < 0.01f &&
@@ -1478,18 +1855,18 @@ void NeighborhoodView::sync_stairs()
     // climb through it.
     size_t cut = 0;
     std::string error;
-    if (auto arch = lot_architecture(lot, error)) {
+    if (auto edited = lot_architecture(lot, error)) {
         for (const Placed& p : came) {
             if (!p.piece.straight) continue;
             const int dx = static_cast<int>(std::lround(-std::sin(p.piece.yaw))), dy = static_cast<int>(std::lround(std::cos(p.piece.yaw)));
             const int x0 = static_cast<int>(std::floor(p.piece.x)), y0 = static_cast<int>(std::floor(p.piece.y));
-            if (p.level + 1 >= arch->floor_patterns.depth) continue;
+            if (p.level + 1 >= edited->floor_patterns.depth) continue;
             for (int k = 0; k < 4; ++k) {
                 const int x = x0 + k * dx, y = y0 + k * dy;
-                cut += lot_edit::paint_floor(*arch, p.level + 1, x, y, x, y, "");
+                cut += lot_edit::paint_floor(*edited, p.level + 1, x, y, x, y, "");
             }
         }
-        if (cut > 0) m_edited_arch[lot.id] = std::move(*arch);
+        if (cut > 0) m_edited_arch[lot.id] = std::move(*edited);
     }
     log::info("Lot {}: {} flights of stairs ({} new); {} floor tiles over them cut away", lot.id, stairs.size(), came.size(), cut);
     rebuild_architecture(nullptr);
@@ -1518,6 +1895,7 @@ void NeighborhoodView::sync_openings()
 
     auto holes_of = [&](const OpeningSpot& o) {
         std::vector<WallOpening> out;
+        if (is_gate_name(o.resource)) return out; // in a fence, not a wall
         const std::string key = lower_name(o.resource);
         auto it = m_opening_shapes.find(key);
         if (it == m_opening_shapes.end()) {
@@ -1534,7 +1912,7 @@ void NeighborhoodView::sync_openings()
         add_openings(object, SIZE_MAX, *it->second, out);
         return out;
     };
-    // A door joins the tile it stands on to the one across its wall.
+    // A door or gate joins the tile it stands on to the one across its wall.
     auto doorways_of = [&](const OpeningSpot& o) {
         std::vector<LotWalkMap::Passage> out;
         if (lower_name(o.resource).starts_with("window")) return out;
@@ -1563,6 +1941,23 @@ void NeighborhoodView::sync_openings()
     for (const OpeningSpot& o : came) {
         for (const WallOpening& hole : holes_of(o)) openings.push_back(hole);
         for (const auto& p : doorways_of(o)) passages.push_back(p);
+    }
+    // Doors swing open as Sims come through, as the lot's own do.
+    auto& doors = m_lot_doors[lot.id];
+    for (const OpeningSpot& o : gone) {
+        std::erase_if(doors, [&](const Door& d) {
+            return d.resource == o.resource && std::abs(d.x - o.x) < 0.01f && std::abs(d.y - o.y) < 0.01f && std::abs(d.z - o.z) < 0.01f;
+        });
+    }
+    if (auto pickables = m_lot_pickables.find(lot.id); pickables != m_lot_pickables.end()) {
+        for (const OpeningSpot& o : came) {
+            if (!swings_open(o.resource)) continue;
+            for (const Pickable& p : pickables->second) {
+                if (p.resource != o.resource || std::abs(p.local.m[12] - o.x) > 0.01f || std::abs(p.local.m[13] - o.y) > 0.01f) continue;
+                doors.push_back({p.offset, o.resource, o.x, o.y, o.z, o.yaw, two_tile(o.resource), 0});
+                break;
+            }
+        }
     }
     log::info("Lot {}: {} doors and windows gone, {} put in; walls cut again", lot.id, gone.size(), came.size());
     rebuild_architecture(nullptr);

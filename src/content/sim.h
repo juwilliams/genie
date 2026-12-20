@@ -5,8 +5,10 @@
 #include "content/scenegraph.h"
 #include "content/sim_animation.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,6 +23,7 @@ inline constexpr uint32_t SimAppearance = 0xAC598EAC;   // property set: age, ge
 inline constexpr uint32_t ResourceKeyList = 0xAC506764; // 3IDR: keys that property sets point into by index
 inline constexpr uint32_t SkinEntry = 0xEBCF3E27;       // GZPS: one outfit or body part (shape + material overrides)
 inline constexpr uint32_t MeshOverlay = 0x0C1FE246;     // XMOL: glasses, beards and other meshes worn over the face
+inline constexpr uint32_t TextureOverlay = 0x2C1FD8A1;  // TXOL: eyebrows, makeup, stubble painted onto the face
 inline constexpr uint32_t ObjectDefinition = 0x4F424A44; // OBJD: a Sim's object, with its GUID
 } // namespace type_ids
 
@@ -49,6 +52,9 @@ struct SimSkeleton {
         SimTransform world;   // rest pose
     };
     std::vector<Bone> bones;
+    // A teen's: its size against the shared skeleton, which the adults'
+    // animations (that teens play too) place their targets for.
+    float scale = 1;
 
     int find(std::string_view name) const;
     static SimSkeleton from(const sg::Collection& cres);
@@ -81,7 +87,22 @@ struct SimRig {
 // animation does not key keep their rest pose; legs (and arms the animation
 // leaves to hand targets) are bent by two-bone IK to reach the targets the
 // animation keys.
-std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick);
+// `which` picks whose channels move it: an object's skeleton shares node
+// names ("root_rot") with the Sim's in the same a2o animation.
+// Where a node of the animation's IK object (the espresso machine's
+// steamer lever, by its name's hash) is in the animation's space, for hand
+// targets keyed from it; none when the object or node isn't known.
+using IkObjectFrame = std::function<std::optional<SimTransform>(uint32_t node_hash)>;
+// What a limb's IK was asked for and what it reached, in the animation's
+// space (for the animation lab's overlay): the end bone, its goal, the
+// pole its middle joint bent toward (when keyed) and where the end got to.
+struct IkTrace {
+    std::string end;
+    std::array<float, 3> goal{}, pole{}, reached{};
+    bool has_pole = false;
+};
+std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Animation& animation, float tick,
+    Animation::Skeletons which = Animation::Skeletons::Any, const IkObjectFrame* ik_object = nullptr, std::vector<IkTrace>* ik_trace = nullptr);
 
 // The posed bones (from pose_skeleton) by skeleton bone id, the ids skinned
 // vertices refer to.
@@ -102,7 +123,29 @@ struct RootPlacement {
 };
 RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& animation, float tick);
 
-std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick);
+// The game plays some animations mirrored, left for right (getting into a
+// chair from its left side with the animation made for its right): the
+// skeleton's own counterpart of a bone ("l_hand" for "r_hand"; the bone
+// itself in the middle), the posed bones (from pose_skeleton) mirrored
+// across the Sim's own left-right axis (X: the skeleton is symmetric about
+// it), and where such an animation has the Sim's root.
+std::string mirrored_bone(std::string_view name);
+void mirror_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world);
+inline RootPlacement mirrored(RootPlacement r)
+{
+    r.x = -r.x;
+    r.yaw = -r.yaw;
+    return r;
+}
+
+// An upper-body animation (eating) laid over a pose whose root leans (a
+// seated Sim's, tipped back): the animation keys the spine from an upright
+// root, so the root is stood up, facing as it was, and what hangs from it
+// that the animation leaves to the pose (the hips) is turned back to where
+// it was. `layered` is `top` over the pose (Animation::over).
+void stand_root_up(const SimSkeleton& skeleton, const Animation& top, Animation& layered);
+
+std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick, bool mirrored = false);
 
 // Moves an object mesh's parts: each vertex of `rest` (as the model library
 // built it, in the rest pose) follows its joint (ModelMesh::joints) by

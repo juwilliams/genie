@@ -58,12 +58,22 @@ It reads game data from your own install at runtime. No game data is stored in t
   status line says why), and a room built there is a room like one downstairs; one closed in upstairs gets a plain floor
   by itself. The catalog's staircases climb to the floor above: the top step needs a floor to land on (red otherwise),
   the floor over the steps is cut away, and Sims climb them. Miscellaneous has the Fence Tool's fences (dragged like
-  walls, Ctrl-drag takes them down), Terrain has the Raise, Lower and Level tools (the ground under walls, fences and
+  walls, Ctrl-drag takes them down), Terrain has the Raise, Lower, Level and Smooth tools (the ground under walls, fences and
   floors, by the street and at the lot's edge stays put), and Roofing has the six roof types, dragged out over the
   walls with gables under them (Ctrl-drag takes a roof away), and the roof patterns, which cover every roof on the lot.
-  Undo and Redo also take back doors, windows, stairs and the other objects placed, moved or sold in Build mode. Edits
-  last until genie closes; foundations, decks, pools, water, ground cover, dormers, auto roofs, connecting stairs and
-  railings are still to come.
+  Foundations & Decks has the Foundation and the Latticed Deck, dragged out over open ground: the floor goes up three
+  quarters of a level with a brick or lattice skirt round it (none where two meet), and walls and rooms go on top of it
+  from the floor above (Ctrl-drag takes it off where nothing stands on it). A staircase put down facing a foundation or
+  deck's edge becomes a short flight of four steps on one tile, in the matching modular style, and Sims climb it. Undo
+  and Redo also take back doors, windows, stairs and the other objects placed, moved or sold in Build mode. Edits last
+  until genie closes. The Swimming Pool Tool (also in Foundations & Decks) digs a pool a level down into the ground,
+  levelling the ground for it, with the pool's blue lip round it and water in it; pools dug side by side join, and
+  Ctrl-drag fills one in. Miscellaneous's pool ladder and diving board go only on the ground at a pool's edge, facing
+  the water (the diving board over two tiles of it). Terrain's Ground Cover has the game's eight terrain paints (grasses, soil, sand, rocks and bark), brushed onto the
+  ground where you drag over whatever paint was there; Ctrl-drag rubs paint off down to the lot's own ground. The
+  small, medium and large brush buttons set how wide the paint goes on. Terrain's Water Tool fills a dip in the ground
+  with a pond, up to where the water would spill over, with posts showing where it will reach; Ctrl-click drains one.
+  Column decks, dormers, auto roofs, connecting stairs and railings are still to come.
 * Create a Sim (in progress): opened from the Families bin's Create New Family, or with `--cas`. It is the game's own CAS
   screen from its UI files, in the game's CAS studio: the CAS lot's room, walls, window and objects, the podium room's own
   dressing (picture frames, standing mirror, chair, wall lights and the floor medallion) and the game's own camera marks.

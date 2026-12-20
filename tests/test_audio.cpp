@@ -269,3 +269,24 @@ TEST_CASE("an object's part follows its joint from the rest pose")
     pose_object_mesh(frame, end, still);
     CHECK(still.vertices == frame.vertices);
 }
+
+TEST_CASE("audio quality caps how many sounds play at once")
+{
+    AudioMixer mixer;
+    auto clip = std::make_shared<PcmSound>();
+    clip->rate = AudioMixer::kRate;
+    clip->channels = 1;
+    clip->samples.assign(1000, 1000);
+    mixer.set_quality(1);
+    CHECK(mixer.quality() == 1);
+    int started = 0;
+    for (int i = 0; i < 40; ++i) started += mixer.play(clip, AudioMixer::Bus::Effects) != 0;
+    CHECK(started == AudioMixer::voice_limit(1));
+    // Music and ambience aren't counted.
+    CHECK(mixer.play(clip, AudioMixer::Bus::Ambience) != 0);
+    CHECK(mixer.play(clip, AudioMixer::Bus::Music) != 0);
+    mixer.set_quality(3);
+    CHECK(mixer.play(clip, AudioMixer::Bus::Effects) != 0);
+    mixer.set_quality(9);
+    CHECK(mixer.quality() == 3);
+}

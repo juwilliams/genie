@@ -1,0 +1,124 @@
+diff -ru a/src/app/application.cpp b/src/app/application.cpp
+--- a/src/app/application.cpp	2026-12-18 23:33:11.207291107 +0000
++++ b/src/app/application.cpp	2026-12-18 23:33:11.351638399 +0000
+@@ -812,7 +812,8 @@
+             float lx = 0, ly = 0;
+             if (m_screen == Screen::CreateASim && cas_event(ev)) continue;
+             // While a neighborhood loads, only closing the window counts.
+-            if (m_screen == Screen::Loading && ev.type != SDL_EVENT_QUIT && ev.type != SDL_EVENT_WINDOW_RESIZED) continue;
++            if (m_screen == Screen::Loading && ev.type != SDL_EVENT_QUIT && ev.type != SDL_EVENT_WINDOW_RESIZED
++                && ev.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) continue;
+             if (m_screen == Screen::Neighborhood && m_hood_view) {
+                 if (pie_event(ev)) continue;
+                 if (hud_event(ev)) continue;
+@@ -840,6 +841,15 @@
+                 break;
+             case SDL_EVENT_WINDOW_RESIZED:
+                 m_window.on_resized(ev.window.data1, ev.window.data2);
++                // The loading screen's thread lays itself out again at the new size.
++                if (m_screen == Screen::Loading && m_loading) {
++                    int pw = 0, ph = 0;
++                    m_window.drawable_size(pw, ph);
++                    m_loading->set_size(pw, ph);
++                }
++                break;
++            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
++                if (m_screen == Screen::Loading && m_loading) m_loading->set_size(ev.window.data1, ev.window.data2);
+                 break;
+             case SDL_EVENT_MOUSE_MOTION:
+                 to_layout(ev.motion.x, ev.motion.y, lx, ly);
+diff -ru a/src/app/menu_screens.cpp b/src/app/menu_screens.cpp
+--- a/src/app/menu_screens.cpp	2026-12-18 23:33:11.205862109 +0000
++++ b/src/app/menu_screens.cpp	2026-12-18 23:33:11.351053087 +0000
+@@ -262,6 +262,7 @@
+     }
+     SDL_GL_MakeCurrent(window, main);
+     m_stop = false;
++    set_size(width, height);
+     m_thread = std::thread([this, window, width, height] { run(window, m_context, width, height); });
+     return true;
+ }
+@@ -305,6 +306,13 @@
+                 if (frames++ > 0) longest = std::max(longest, dt);
+                 time += dt;
+                 painter.video->update(dt);
++                // The window may have been resized since the last frame.
++                const int nw = m_width.load(), nh = m_height.load();
++                if (nw > 0 && nh > 0 && (nw != width || nh != height)) {
++                    width = nw;
++                    height = nh;
++                    renderer.set_logical_size(static_cast<float>(width), static_cast<float>(height));
++                }
+                 gl::Viewport(0, 0, width, height);
+                 gl::ClearColor(0.0f, 33.0f / 255, 61.0f / 255, 1);
+                 gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+@@ -353,15 +361,39 @@
+         renderer->fill_rect({px + inset * 1.33f, py + inset, pw - 2 * inset * 1.33f, ph - 2 * inset},
+             {static_cast<uint8_t>(10 + t * 20), static_cast<uint8_t>(60 + c / 2), static_cast<uint8_t>(120 + c), i == 0 ? uint8_t{255} : uint8_t{40}});
+     }
+-    // A faint grid of tiles across the panel, brighter toward the middle.
++    // A grid of tiles across the panel, brighter toward the middle, kept moving
++    // while the neighborhood loads: a soft band of light sweeps across it, and
++    // now and then a tile lights up on its own and fades.
+     const float side = std::floor(ph * 0.42f);
+     const float cell = std::floor(side / 3.2f), gap = std::floor(cell * 0.18f);
+     const float cx = px + pw / 2, cy = py + ph * 0.2f + side / 2;
+-    for (float ty = py + gap; ty + cell <= py + ph; ty += cell + gap) {
+-        for (float tx = px + gap; tx + cell <= px + pw; tx += cell + gap) {
++    const float t = static_cast<float>(time);
++    int row = 0;
++    for (float ty = py + gap; ty + cell <= py + ph; ty += cell + gap, ++row) {
++        int col = 0;
++        for (float tx = px + gap; tx + cell <= px + pw; tx += cell + gap, ++col) {
+             const float d = std::hypot((tx + cell / 2 - cx) / pw, (ty + cell / 2 - cy) / ph);
+-            const auto a = static_cast<uint8_t>(std::clamp(46.0f - d * 70.0f, 8.0f, 46.0f));
+-            renderer->fill_rect({tx, ty, cell, cell}, {150, 220, 255, a});
++            float a = std::clamp(46.0f - d * 70.0f, 8.0f, 46.0f);
++            // The sweep: a band moving down and across every few seconds.
++            const float u = (tx - px) / pw + (ty - py) / ph;
++            const float band = std::fmod(t * 0.35f, 2.6f) - 0.3f;
++            const float sweep = std::max(0.0f, 1.0f - std::abs(u - band) * 4.0f);
++            // Each tile's own flash, at its own time (a hash of its place).
++            const uint32_t seed = static_cast<uint32_t>(row * 73856093) ^ static_cast<uint32_t>(col * 19349663);
++            const float period = 3.0f + static_cast<float>(seed % 1000) / 250.0f;  // 3 to 7 s
++            const float phase = std::fmod(t + static_cast<float>((seed >> 10) % 1000) / 100.0f, period);
++            const float flash = phase < 0.9f ? std::sin(phase / 0.9f * 3.14159f) : 0.0f;
++            a += sweep * 40.0f + flash * 70.0f;
++            const auto alpha = static_cast<uint8_t>(std::clamp(a, 0.0f, 200.0f));
++            // Lit tiles warm slightly toward white.
++            const auto lift = static_cast<uint8_t>(std::clamp(150.0f + flash * 90.0f, 0.0f, 255.0f));
++            renderer->fill_rect({tx, ty, cell, cell}, {lift, 220, 255, alpha});
++            if (flash > 0.05f) {
++                // A thin glow around a lit tile.
++                const float g = std::floor(cell * 0.06f) + 1;
++                renderer->fill_rect({tx - g, ty - g, cell + 2 * g, cell + 2 * g},
++                    {170, 240, 255, static_cast<uint8_t>(flash * 40.0f)});
++            }
+         }
+     }
+     // The neighborhood's video in a glowing square, pulsing gently.
+diff -ru a/src/app/menu_screens.h b/src/app/menu_screens.h
+--- a/src/app/menu_screens.h	2026-12-18 23:33:11.204112838 +0000
++++ b/src/app/menu_screens.h	2026-12-18 23:33:11.350105781 +0000
+@@ -114,6 +114,13 @@
+     bool threaded() const { return m_thread.joinable(); }
+ 
+     void set_progress(float progress) { m_progress.store(progress); }
++    // The window's new size in pixels (from the main thread, when it changes):
++    // the screen's own thread lays itself out again at that size.
++    void set_size(int width, int height)
++    {
++        m_width.store(width);
++        m_height.store(height);
++    }
+     // Without a thread: moves the video on and draws with the main renderer.
+     void update(double dt);
+     void draw(int width, int height);
+@@ -137,6 +144,7 @@
+     size_t m_message = 0;
+     double m_time = 0;
+     std::atomic<float> m_progress{0};
++    std::atomic<int> m_width{0}, m_height{0};
+     std::atomic<bool> m_stop{false};
+     std::thread m_thread;
+     SDL_GLContextState* m_context = nullptr;

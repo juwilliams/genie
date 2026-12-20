@@ -19,6 +19,7 @@ namespace genie {
 NeighborhoodView::~NeighborhoodView()
 {
     if (m_thumb_fbo) gl::DeleteFramebuffers(1, &m_thumb_fbo);
+    release_lot_mirror();
     if (m_thumb_color) gl::DeleteTextures(1, &m_thumb_color);
     if (m_thumb_depth) gl::DeleteRenderbuffers(1, &m_thumb_depth);
 }

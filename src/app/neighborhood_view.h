@@ -1,5 +1,9 @@
 #pragma once
 
+#include "content/neighborhood_households.h"
+#include "content/empty_lots.h"
+#include "content/neighborhood_catalog.h"
+#include "content/family_ties.h"
 #include "content/buy_catalog.h"
 #include "content/lot_editing.h"
 #include "content/lot_fences.h"
@@ -15,6 +19,7 @@
 #include "content/sim.h"
 #include "content/string_table.h"
 #include "content/terrain.h"
+#include "content/wants.h"
 #include "app/ambience.h"
 #include "app/camera_rig.h"
 #include "app/cursors.h"
@@ -27,7 +32,10 @@
 #include "gfx/terrain_renderer.h"
 
 #include <array>
+#include <deque>
 #include <filesystem>
+#include <fstream>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <set>
@@ -41,6 +49,9 @@
 union SDL_Event;
 
 namespace genie {
+
+struct LotGround;
+struct HoodEffects;
 
 // 3D view of one neighborhood: terrain, water, roads, trees, props, bridges
 // and lot buildings, with an orbit camera.
@@ -58,6 +69,8 @@ public:
     // meshes under objects and Sims are drawn.
     void set_edge_scrolling(bool on) { m_edge_scrolling = on; }
     void set_shadows(bool on) { m_model_renderer.set_show_shadows(on); }
+    // The options' Reflections: mirrors on the open lot show the room.
+    void set_reflections(bool on) { m_reflections = on; }
     ~NeighborhoodView();
     NeighborhoodView(const NeighborhoodView&) = delete;
     NeighborhoodView& operator=(const NeighborhoodView&) = delete;
@@ -84,15 +97,73 @@ public:
     int32_t hovered_lot_id() const { return m_hovered >= 0 && m_selected < 0 ? m_lots[static_cast<size_t>(m_hovered)].id : 0; }
     bool open_lot(int32_t id);
     void set_lot_click_handler(std::function<void(int32_t lot)> handler) { m_lot_click = std::move(handler); }
+    // Called now and then (at most every 100 ms) during long work such as
+    // building a big lot, so the window can keep answering the system.
+    void set_busy_handler(std::function<void()> handler) { m_busy = std::move(handler); }
     // The lots a family lives on: each shows a green plumbob floating over it
     // in the neighborhood, as in the game.
     void set_family_lots(std::vector<int32_t> lots) { m_family_lots = std::move(lots); }
+
+    // The animation lab (animation_lab.cpp): one Sim doing one interaction
+    // with one object, with what the animation system is fed and does drawn
+    // over the lot. F9 shows it in any lot, F10 pauses the game, F11 steps
+    // a frame, F12 plays at a quarter of the speed.
+    struct LabRequest {
+        std::string object;      // part of the object's model name ("chairDining"; "chairDining#1" for the second); empty: watch whatever the Sims do
+        std::string interaction; // its pie menu name ("Sit")
+        int sim = -1;            // which of the lot's Sims; -1: the family's first adult
+        std::filesystem::path log_path; // what the lab records, a JSON line each; empty: not written
+    };
+    // Starts the interaction once the open lot (--lot) is ready.
+    void start_lab(LabRequest request);
+    // What the lab draws over the lot, in window pixels.
+    struct LabOverlay {
+        struct Mark {
+            float x = 0, y = 0, size = 6;
+            std::array<uint8_t, 4> color{};
+            std::string label;
+        };
+        struct Line {
+            float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            std::array<uint8_t, 4> color{};
+            bool dotted = false;
+        };
+        std::vector<Mark> marks;
+        std::vector<Line> lines;
+        std::vector<std::string> text; // the numbers panel
+    };
+    LabOverlay lab_overlay(int width, int height);
     // A family moving onto a lot from the Families bin: their Sims (by
-    // character file) stand on the front walk by the mailbox when the lot
-    // opens, as the game brings a new family in, and can be picked and played.
-    // Call before open_lot(); once per lot (later calls are ignored). Returns
-    // how many Sims were placed (those without a body to build are left out).
-    size_t move_in_family(int32_t lot, const std::vector<std::filesystem::path>& characters);
+    // character file, or with the body Create a Sim made) stand on the front
+    // walk by the mailbox when the lot opens, as the game brings a new family
+    // in, and can be picked and played. Call before open_lot(); once per lot
+    // (later calls are ignored). Returns how many Sims were placed (those
+    // without a body are left out).
+    size_t move_in_family(int32_t lot, const std::vector<MovingSim>& sims);
+    // A new empty lot from the Lots & Houses bin (lot_placement.cpp): while
+    // an `a` x `b` lot (as the bin names it; 0 x 0 for none) is carried, its
+    // footprint follows the mouse over the neighborhood, green where it can
+    // go and red where it can't. A click where it can go holds it there and
+    // calls the placed handler (the interface asks its name); create_lot()
+    // then makes it a lot of the neighborhood and returns its id (0 if it
+    // couldn't be made), or cancel_lot_placement() lets it follow the mouse again.
+    void set_lot_placement(int a, int b);
+    void set_lot_placed_handler(std::function<void()> handler) { m_lot_placed = std::move(handler); }
+    int32_t create_lot(const std::string& name, bool community);
+    void cancel_lot_placement();
+    bool placing_lot() const { return m_placing.has_value() && m_selected < 0; }
+    bool lot_held() const { return m_site_held; }
+    // Decorating the neighborhood from the Decorations panel
+    // (hood_decorations.cpp): a decoration from the catalog to put down
+    // (`guid`), the Hand or the Eyedropper, or none. Kept for the session.
+    void set_decoration_tool(DecorationTool tool, uint32_t guid = 0);
+    DecorationTool decoration_tool() const { return m_deco_tool; }
+    uint32_t decoration_held() const; // what follows the mouse (0: nothing)
+    void set_decoration_hidden(bool hidden); // the mouse is over a panel
+    bool undo_decoration();
+    bool redo_decoration();
+    bool can_undo_decoration() const;
+    bool can_redo_decoration() const;
     // Loading: builds the next lot not yet drawn in full (whatever its distance),
     // so nothing is left to build once the neighborhood is shown. False when all are built.
     bool load_next_lot_preview();
@@ -111,6 +182,7 @@ public:
         // offered by name (a food on the fridge's menu) is about one thing.
         std::vector<std::vector<int16_t>> args;
         size_t object = 0; // in the open lot's pickable objects
+        uint16_t sim = 0;  // a Sim's socials instead: its id on the lot (socials.cpp)
     };
     const PieMenu* pie_menu() const { return m_pie ? &*m_pie : nullptr; }
     // Does pie menu item `item` (the picked Sim walks over and does it), or
@@ -143,13 +215,18 @@ public:
         std::array<float, 16> motives{};  // by the game's motive numbers, -100 to 100
         std::array<float, 16> motive_rates{}; // how fast each is changing now, a game hour
         std::filesystem::path character;  // the picked Sim's character file (its portrait)
+        std::shared_ptr<const std::vector<uint8_t>> portrait; // or a new Sim's head shot, as for Member
         bool roofs = true;
+        int wall_mode = 1;                // the Wall Display button's mode: 0 down, 1 cutaway, 2 up, 3 roof
         // The household, for the family portraits by the puck.
         struct Member {
             std::filesystem::path character;
             float mood = 0;
             bool selected = false;
             int walker = -1;
+            // A new Sim with no character file yet: its head shot (64x64
+            // RGBA), with character a name standing for it.
+            std::shared_ptr<const std::vector<uint8_t>> portrait;
         };
         std::vector<Member> family;
         // The picked Sim's person data, by the game's numbers (2 nice, 3 active,
@@ -171,10 +248,55 @@ public:
             int daily = 0, lifetime = 0;
             uint32_t flags = 0;      // the game's state bits (see Relationship)
             bool household = false;  // lives with the picked Sim
+            int family = 0;          // how they're related (see Relationship::family), 0 if not
         };
         std::vector<Relation> relations;
+        // The picked Sim's action queue, as the game shows it in the top left
+        // corner: what it's doing now first, then what it will do in turn.
+        struct Action {
+            std::string name;                // the interaction ("Sit", "Go Here")
+            std::string model;               // the object's model (a CRES name without "_cres"), for its picture
+            std::filesystem::path character; // or the Sim it's with, for its portrait
+            bool walk = false;               // Go Here: to a spot on the floor
+            bool autonomous = false;         // the Sim's own idea (free will), not the player's
+            bool active = false;             // being done now
+            bool cancelled = false;          // cancelled, winding down
+        };
+        std::vector<Action> queue;
+        // The picked Sim's Wants and Fears panel (sim_wants.cpp): four wants,
+        // then three fears, as the game rolled them.
+        struct Want {
+            bool fear = false;
+            bool empty = true;
+            uint32_t want = 0;            // the want's GUID
+            uint32_t serial = 0;          // changes whenever the slot's content does
+            bool fulfilled = false;       // emptied because it came true
+            bool locked = false;
+            uint32_t primary_icon = 0, secondary_icon = 0; // ui.package images (group 0x499DB772)
+            uint32_t string_set = 0;      // its text (Text/Wants.package)
+            std::string name;             // the designers' name, should the text be missing
+            int points = 0;               // aspiration points (negative for a fear)
+            bool power = false;           // a big one: drawn on the yellow burst
+            std::filesystem::path sim;    // the Sim it's about ($Neighbor), its character file
+            std::string object_model;     // the object it's about, pictured where the want has no icon of its own
+            uint32_t category = 0;        // the buy category it's about ($ObjectType)
+            std::string object;           // the object, skill or career it's about ($Object, $Skill, $CareerTrack)
+            int number = 0;               // its number ($Money, $Level)
+        };
+        std::vector<Want> wants;
+        uint32_t wants_owner = 0;         // the GUID of the Sim they're for
+        bool female = false;
     };
     HudInfo hud_info() const;
+    // The lot's neighbourhood's family trees, for the family tree popup.
+    const FamilyGraph& family_graph() const { return m_family_graph; }
+    // Picks the lot's first Sim when none is picked (--family-tree). False
+    // when the lot has no Sims yet.
+    bool pick_first_sim_if_none();
+    // The Wants and Fears panel's right-click: holds a want or fear of the
+    // picked Sim so it doesn't change (or lets it go). False when it can't
+    // (every hold in use, an empty slot).
+    bool toggle_want_lock(bool fear, size_t slot);
     // A catalog picture of a model (a CRES name without "_cres"): the object
     // from the front left and a little above, as Buy mode shows it, on a
     // see-through background. `size` x `size` RGBA, top row first. Call
@@ -214,8 +336,10 @@ public:
     bool build_undo();
     bool build_redo();
     std::string build_status() const;
-    enum class HudCommand { Pause, Speed1, Speed2, Speed3, RotateLeft, RotateRight, ZoomIn, ZoomOut, WallsDown, WallsCutaway, WallsUp, Roof, FloorUp, FloorDown, SelectSim };
-    // `sim` is the household member's walker for SelectSim.
+    enum class HudCommand { Pause, Speed1, Speed2, Speed3, RotateLeft, RotateRight, ZoomIn, ZoomOut, WallsDown, WallsCutaway, WallsUp, Roof, FloorUp, FloorDown, SelectSim, CancelAction,
+        BrushSmall, BrushMedium, BrushLarge };
+    // `sim` is the household member's walker for SelectSim, and the place in
+    // the picked Sim's action queue for CancelAction (0: what it's doing now).
     void hud_command(HudCommand command, int sim = -1);
 
 private:
@@ -245,6 +369,9 @@ private:
         gfx::Mat4 world; // lot space -> game world space
         const DbpfPackage* package = nullptr;
         float top = 0;   // the top of its imposter, game world height
+        // The GUIDs of the household living there (its family record's
+        // members): its Sims are the ones the player picks and plays.
+        std::vector<uint32_t> household;
     };
     void load_lot_contents(const LotRecord& lot);
     // Floors, walls (with holes for `openings`) and roofs, as models for each
@@ -281,7 +408,19 @@ private:
     void unload_lot_contents();
     // The open lot's own painted ground and its water, replacing the
     // imposter's low-detail ground.
-    void load_lot_ground(const LotRecord& lot);
+    // `paint`: the ground's paints to show instead (a stroke being made).
+    void load_lot_ground(const LotRecord& lot, const GroundPaint* paint = nullptr);
+    // Terrain paints (build_mode.cpp): the stroke being dragged (lot space),
+    // the lot's own paints before any, and the stroke shown on the ground.
+    std::vector<std::array<float, 2>> m_paint_stroke;
+    GroundPaint own_ground_paint(const LotRecord& lot) const;
+    // The lot's own water levels (lot_edit::lot_water), read once.
+    std::vector<float> own_ground_water(const LotRecord& lot) const;
+    mutable std::unordered_map<int32_t, std::vector<float>> m_own_water;
+    // The terrain brush's radius (tiles), as the Terrain panel's brush sizes set it.
+    float m_brush_radius = lot_edit::kPaintRadius;
+    void preview_paint_stroke();
+    std::unordered_map<std::string, gfx::LotTerrainRenderer::Image> m_ground_images; // ground textures, by name
     gfx::LotTerrainRenderer m_lot_terrain;
     gfx::Mat4 m_lot_world;          // lot space -> scene, for the lot's ground and water
     size_t m_hidden_imposter = SIZE_MAX; // instance hidden while its lot is open
@@ -306,10 +445,11 @@ private:
     // `lamps` are all the scene's lamps: each lot is lit by those nearest it.
     void draw_lot_previews(const gfx::Mat4& vp, const std::vector<gfx::PointLight>& lamps, bool water);
     size_t m_lot_contents_start = 0; // first instance belonging to the open lot
+    std::vector<bool> m_cut_hidden;  // open lot's contents hidden only by a cut wall
 
     // Build mode (build_mode.cpp).
     struct BuildTool {
-        enum class Kind { None, Wall, Room, Floor, WallCovering, Fence, Terrain, Roof } kind = Kind::None;
+        enum class Kind { None, Wall, Room, Floor, WallCovering, Fence, Terrain, Roof, Platform, Paint } kind = Kind::None;
         std::string name;
         uint32_t guid = 0; // a fence's style
         std::string value; // the covering (floor or wall map value)
@@ -407,6 +547,13 @@ private:
         float height = 1.7f;                   // top of the head (hair included), standing
         float phase = 0; // seconds, so Sims don't breathe in step
         float posed_top = 1.7f; // top of the posed body, for the plumbob over a sitting Sim
+        // What it's posed by, with its carry pose on (made again when either changes).
+        std::shared_ptr<const Animation> carried_base, carried_pose, carried;
+        // Its limbs' IK at the last pose (for the animation lab), in the
+        // space of `ik_space` (its animation's, mirrored when `ik_mirrored`).
+        std::vector<IkTrace> ik_trace;
+        gfx::Mat4 ik_space;
+        bool ik_mirrored = false;
     };
     std::unordered_map<int, AnimatedSim> m_animated_sims;
     std::unordered_map<std::string, std::shared_ptr<const Animation>> m_animations; // by name; null when missing
@@ -456,11 +603,13 @@ private:
     BehaviorLibrary m_behaviors{m_resources};
     ObjectDefinitions m_definitions{m_resources};
     std::unordered_map<int16_t, VmObject> m_vm_objects;
+    double m_lockout_ticks = 0; // game ticks not yet taken off objects' lockout counts
     std::map<std::filesystem::path, std::unordered_map<uint32_t, std::vector<int16_t>>> m_person_data; // by neighbourhood folder
     // The open lot's neighbourhood: Sims' neighbor ids by GUID, their relationships, and character files by GUID.
     std::unordered_map<uint32_t, uint16_t> m_neighbor_ids;
     std::unordered_map<uint16_t, std::vector<std::pair<uint16_t, Relationship>>> m_relationships;
     std::unordered_map<uint32_t, std::filesystem::path> m_hood_characters;
+    FamilyGraph m_family_graph;
     // A career's job at one level, by (career GUID << 8 | level).
     std::optional<HudInfo::Job> job(uint32_t career, int level, bool female) const;
     mutable std::unordered_map<uint64_t, std::optional<HudInfo::Job>> m_jobs;
@@ -472,6 +621,7 @@ private:
         return it == m_vm_objects.end() ? nullptr : &it->second;
     }};
     void load_vm_objects(const LotRecord& lot);
+    void start_live_mode(const LotRecord& lot);
     // Models' bounds in their own space, leaving out shadows and glows, by renderer model id.
     std::unordered_map<int, std::array<float, 6>> m_model_bounds;
     void note_bounds(int id, const Model& model);
@@ -534,16 +684,27 @@ private:
     // (a floor level above, floor to step on at its foot and its head, no
     // wall across its steps).
     bool stairs_ok(const BuyHeld& h, std::string& why) const;
+    // Pool ladders and diving boards (build_mode.cpp): they stand on the tile
+    // by a pool's edge, facing the water (a diving board over two tiles of it).
+    static bool is_pool_part(const std::string& resource);
+    bool pool_part_ok(const BuyHeld& h, std::string& why) const;
     // After an edit: the open lot's fence rails and posts, from its wall
     // graph's fence lines (build_mode.cpp).
     void rebuild_fences(const LotRecord& lot, LotLevels& levels, std::vector<gfx::ModelInstance>& contents, const gfx::Mat4& world);
     // After stairs are placed, moved or sold: the flights Sims climb follow,
     // and the floor over new steps is cut away (sync_openings calls it).
     void sync_stairs();
+    // A straight staircase whose head is a foundation or deck's edge is a
+    // short flight of the matching modular steps: whether the one `h` holds
+    // would be, and the steps' model (one per staircase style).
+    bool held_stairs_short(const BuyHeld& h) const;
+    int short_stairs_model(const std::string& resource);
+    std::unordered_map<std::string, int> m_short_stair_models;
     bool m_buy_mode = false;
     int m_buy_resume_speed = 1;
     bool m_buy_rotating = false;
     std::array<float, 2> m_buy_anchor{};
+    std::array<float, 2> m_buy_cursor{}; // where on the floor the mouse last was, holding something
     int m_buy_hover = -1;              // pickable under the hand
     int m_buy_grid_ok = -1, m_buy_grid_bad = -1; // the tile marks under what's held (renderer ids)
     int buy_grid_model(bool ok);
@@ -617,17 +778,42 @@ private:
         bool looping = false; // the last step of a plan that was cut off repeats
         bool holding = false; // the last step ends in a pose to stay in (sitting, lying down)
         bool placed = false;
-        gfx::Mat4 anchor;     // where the Sim's animations are played from
+        bool mirrored = false; // the Sim's animation plays left for right
+        // One played over the pose another left (start_sim_animation): the
+        // bones it moves, and whether it plays left for right itself.
+        std::unordered_set<std::string> layer_bones;
+        bool layer_mirrored = false;
+        int16_t ik_object = 0; // the object the animation's hand targets may be keyed from
+        bool on_spot = false; // routed to a spot the object's model marks
+        std::string animation_name; // the Sim's animation's (the lab shows it)
+        int16_t animating = 0; // the object the Sim's current step is with (a chair it gets into), 0: the activity's
+        gfx::Mat4 anchor;     // where the Sim's current animation is played from (its logical place when it started)
+        // A social: the other Sim (its id on the lot), and, for a pair of
+        // animations made together, the one place both are played from.
+        uint16_t with_sim = 0;
+        std::optional<gfx::Mat4> shared_anchor;
     };
 
     // Sims on the open lot that can be sent walking.
     struct Walker {
         size_t instance = 0; // in m_instances
         int model = -1;
-        float x = 0, y = 0, z = 0, yaw = 0; // lot space; yaw turns the Sim's +Y (its front)
+        // Where the Sim is as the game sees it (lot space; yaw turns the
+        // Sim's +Y, its front). Its animations are played from here: routing
+        // and the scripts' Snap and Snap Into put it where an animation with
+        // an object expects to start (a seat for a get-in, the routing slot
+        // for a get-out), and an animation that turns the Sim round (getting
+        // into a chair) turns it by the end.
+        float x = 0, y = 0, z = 0, yaw = 0;
+        int16_t seated_in = 0; // the object the Sim is snapped into (a seat, a bed), 0: none
+        std::optional<std::array<float, 3>> got_in_from; // where it stood (x, y, yaw) before it was snapped in
+        float pending_turn = 0; // the turn the animation playing ends with (its heading offset), not yet taken
         int level = 0;
         uint16_t object_id = 0; // the Sim's id on the lot
         bool household = true;  // one of the lot's family, so it can be picked
+        // How it holds what it carries (a plate held out flat): an arm pose
+        // a script set, kept on the Sim's walk and stance while it holds something.
+        std::shared_ptr<const Animation> carry;
         std::filesystem::path character; // its character file
         bool motives_known = false;
         std::array<float, 16> motives{};
@@ -653,8 +839,16 @@ private:
             std::vector<int16_t> args;
             int level = 0;
             float x = 0, y = 0;
+            bool autonomous = false; // free will (or a script's) rather than the player's
+            uint16_t sim = 0;        // a social with this Sim (its id on the lot), `action` naming it
         };
         std::optional<Queued> queued;
+        // The rest of the action queue (action_queue.cpp): done in turn once
+        // the Sim has nothing else to do.
+        std::deque<Queued> later;
+        bool autonomous = false; // what it's doing now was its own idea
+        bool cancelling = false; // what it's doing now was cancelled: winding down
+        uint16_t social_with = 0; // on its way to a social (`action`) with this Sim
     };
     LotWalkMap m_walk_map;
     std::vector<Walker> m_walkers;
@@ -666,6 +860,17 @@ private:
     // The Sim under the cursor (an index in m_walkers), or -1.
     int walker_at(float nx, float ny) const;
     void hover_sim(int index);
+    // Socials (socials.cpp): the pie menu for another Sim, walking up to
+    // it, and doing the social once there.
+    bool open_social_menu(int other, float nx, float ny);
+    void approach_sim(Walker& w, uint16_t other, const std::string& name);
+    void start_social(Walker& w);
+    void adjust_motive(Walker& w, size_t motive, float change);
+    Walker* walker_by_id(uint16_t id);
+    char walker_age(const Walker& w) const;
+    uint32_t walker_guid(const Walker& w) const;
+    Relationship* relationship(uint32_t from, uint32_t to, bool create);
+    std::set<std::pair<uint32_t, uint32_t>> m_kissed; // pairs of Sims (GUIDs) who have kissed
     int m_hovered_sim = -1;
     // The object last asked about for the cursor, and whether it has a pie menu.
     int m_cursor_object = -1;
@@ -682,6 +887,19 @@ private:
     void end_activity(Walker& w);
     // Asks a live interaction to wind down, then do `next`; false when it can't be asked.
     bool interrupt_activity(Walker& w, Walker::Queued next);
+    // The action queue (action_queue.cpp). A Sim given something to do while
+    // busy adds it to its queue; what it's doing winds down at its next
+    // chance (an idle, the end of a loop) and the queue is done in turn.
+    void queue_action(Walker& w, Walker::Queued action);
+    bool busy(const Walker& w) const;
+    void start_queued(Walker& w, Walker::Queued action);
+    // Asks what the Sim is doing to wind down because something waits.
+    void wind_down(Walker& w);
+    // Starts the next queued action of each Sim that's free; once a frame.
+    void run_action_queues();
+    // Cancels the picked Sim's queued action `index` (0: what it's doing now).
+    void cancel_action(size_t index);
+    std::vector<HudInfo::Action> action_queue(const Walker& w) const;
     // A Sim left seated (or lying down) by its script gets up: the get-in's
     // way back. False when there's no such animation.
     bool get_up(Walker& w);
@@ -706,11 +924,16 @@ private:
     // While an animation's event runs its script: the bone the event names
     // for what it snaps ("r_hand_grip"), empty if none.
     std::string m_event_bone;
+    std::string m_event_pose; // the pose the event gives what it snaps ("o2a-espresso-Cup-carry")
+    std::set<int16_t> m_script_held_posed; // held objects posed that way, to undo when put down
     // Runs the script events of the animation a Sim's script waits on,
     // between two times (seconds) of it.
     void run_script_events(Walker& w, const Animation& animation, double from, double to);
     // Moves held objects to their holder's bones, as the Sim is posed.
     void place_held_objects(const Walker& w, const SimSkeleton& skeleton, const std::vector<SimTransform>& pose);
+    // Moves what sits in an object's slots (food on a platter) along with it,
+    // the object now at `local` (in the lot's space).
+    void place_contents(int16_t id, const gfx::Mat4& local, int level, int depth = 0);
     // Parts of multi-tile objects the lot didn't save, made up for scripts: the saved part each goes with.
     std::unordered_map<int16_t, int16_t> m_virtual_parts;
     bool place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot = 0);
@@ -720,13 +943,44 @@ private:
     std::string script_object_model(const VmObject& o);
     int16_t m_next_script_object = 32000;
     const Pickable* pickable_of(int16_t object_id) const;
-    // How a Sim's animation with an object sits in the object's space.
-    gfx::Mat4 animation_anchor(const Walker& w, const Animation& animation, const std::string& name);
+    // Where a container slot of an object is on the lot (its model's bone
+    // for the slot, else the object's own place); nullopt if it isn't on show.
+    std::optional<std::array<float, 2>> slot_place(int16_t object, int slot);
+    // A slot's place and facing on the lot (x, y, yaw), as the object is posed now.
+    std::optional<std::array<float, 3>> slot_seat(int16_t object, int slot);
+    // Snap Into: the Sim's logical place moves into `object`'s container
+    // slot (its seat), keeping the way it faces; false if it can't.
+    bool snap_into(Walker& w, int16_t object, int slot);
+    // Takes the turn the Sim's last animation ended with into its heading.
+    void settle_heading(Walker& w);
+    // The spots a routing slot of an object puts a Sim (the bones its
+    // model marks, its offset, or round it at its distance), each with the
+    // way to face there; `marked` says whether they are the model's bones.
+    struct SlotSpot {
+        float x = 0, y = 0;
+        std::optional<float> yaw;
+        int index = -1; // which of the slot's marked spots (its bones), -1: not one
+    };
+    std::vector<SlotSpot> slot_spots(const Pickable& p, const BehaviorLibrary::RoutingSlot& slot, bool* marked = nullptr);
+    // Records the routing slot (and spot) a Sim goes to, where scripts read it.
+    void note_route_slot(const Walker& w, int slot, int index);
+    // Where on `holder` (whose model is `resource`) its slot `k` puts things,
+    // from the model's own bone; identity for a slot with no bone.
+    std::optional<gfx::Mat4> container_slot(const VmObject& holder, const std::string& resource, size_t k);
     // Where the Sim's root is now (lot-world space), its animation's pose included.
     gfx::Mat4 sim_root_world(const Walker& w) const;
     // Where to play the Sim's next animation from, so it starts where the
     // Sim is (call before the activity's animation is changed).
-    gfx::Mat4 place_animation(Walker& w, const Animation& next, const std::string& name);
+    // Starts the Sim's animation for a step: placed (place_animation), or,
+    // for one that moves only part of the body, over the last one's pose.
+    void start_sim_animation(Walker& w, std::shared_ptr<const Animation> next, const std::string& name, bool mirrored = false,
+        int16_t ik_object = 0);
+    // Where a node of an object's model is in a Sim's animation's space
+    // (`anchor`: where the animation is played from), by the node name's hash.
+    std::optional<SimTransform> object_node(int16_t object, uint32_t node_hash, const gfx::Mat4& anchor, bool mirrored);
+    // `root_before`: where the last animation left the Sim's root (world),
+    // when this one follows it with no walk between; it starts there.
+    gfx::Mat4 place_animation(Walker& w, const Animation& next, const std::string& name, const gfx::Mat4* root_before = nullptr);
     void advance_activities(double dt, double game_hours = 0);
     // A plan from the object's own animation list (STR# 0x81) by the
     // interaction's name: its get-in or start, then its loop. Empty if none fit.
@@ -736,8 +990,11 @@ private:
     bool m_animation_list_groups_found = false;
     const std::vector<std::pair<uint32_t, std::vector<std::string>>>& animation_lists();
     std::vector<std::string> text_list(uint32_t group, uint16_t table); // a whole STR#
-    // Swaps a plan's get-in for the object's one that starts at its front.
-    void prefer_front_get_in(const Walker& w, SimAntics::Plan& plan);
+    // Swaps a plan's get-ins for the object's ones made for where the Sim
+    // stands (each starts at one of the object's routing slots, played from
+    // its seat turned the way the Sim faces), as the game picks them.
+    // `object`: the one gotten into when a step doesn't say.
+    void match_get_in(const Walker& w, SimAntics::Plan& plan, int16_t object);
     // An entry of a text list (STR#), cached; empty when there's none.
     std::string text_entry(uint32_t group, uint16_t table, uint16_t index);
     std::map<uint64_t, std::optional<StringTable>> m_text_lists;
@@ -754,12 +1011,42 @@ private:
         double time = 0;
         bool loop = false;
         bool settled = true; // the pose shown is the animation's last
+        bool mirrored = false; // played left for right
+        std::string name;      // the animation's
     };
     std::unordered_map<uint64_t, AnimatedObject> m_animated_objects; // by lot id << 32 | offset
     // Starts an object (by its offset in the open lot's contents) playing an
     // animation; false when the object can't move that way.
-    bool play_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop = false);
+    bool play_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop = false, bool mirrored = false);
+    bool start_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop, bool mirrored);
+    // Which object an object animation is for: the one named when the
+    // animation moves its skeleton, else one the Sim holds that it does move
+    // (putting a bag into a trash can moves the bag, not the can).
+    const Pickable* animated_object(const Pickable* named, const std::string& animation, const Walker& w);
+    // An object model's skeleton name (its root node), "" if it has none.
+    const std::string& skeleton_name(const std::string& resource);
+    std::unordered_map<std::string, std::string> m_skeleton_names;
     void reset_object_pose(size_t offset);
+
+    // The animation lab's state and records (animation_lab.cpp).
+    std::optional<LabRequest> m_lab_request; // waiting for the lot and its Sims
+    int m_lab_wait = 0;
+    bool m_lab_shown = false, m_lab_paused = false, m_lab_slow = false;
+    bool m_lab_follow = false;             // keep the lab's Sim's floor in view
+    int m_lab_steps = 0;                   // frames to step while paused
+    std::vector<std::string> m_lab_events; // the latest, newest last
+    std::ofstream m_lab_log;
+    gfx::Mat4 m_lab_vp; // the last frame's view and projection
+    void lab_update();
+    double lab_time_step(double sim_dt);
+    bool lab_key(uint32_t key); // an SDL keycode
+    void lab_note(const std::string& kind, const std::string& json_fields, const std::string& text);
+    // An interaction a Sim starts (the player's or the lab's), with what to
+    // pass --lab to run it again.
+    void lab_interaction_started(const Walker& w, const Pickable& p, const std::string& action);
+    void lab_animation_started(const Walker& w, const std::string& name, const gfx::Mat4& root_before, bool layered);
+    void lab_snapped(const Walker& w, int16_t object, int slot, float from_x, float from_y, float from_yaw);
+    void lab_object_animation(size_t offset, const std::string& resource, const std::string& name, bool played, bool loop, bool mirrored);
     void animate_objects(double dt);
     // Doors on a lot, opened as Sims come through.
     struct Door {
@@ -771,6 +1058,10 @@ private:
     };
     std::unordered_map<int32_t, std::vector<Door>> m_lot_doors;
     void update_doors();
+    // Arches are listed with doors ("door..."), but have no door: Sims walk
+    // through without one opening or its sound. Read from the catalog once.
+    bool is_archway(const std::string& resource);
+    std::optional<std::unordered_set<std::string>> m_archway_models;
     SoundPlayer m_sound_player;
     // Plays the sound events of `animation` between two times (seconds; a
     // smaller `to` means it looped), heard from `where` (an instance's world position).
@@ -787,6 +1078,28 @@ private:
     // id); models without any are absent.
     std::unordered_map<int, std::vector<gfx::Vec3>> m_glow_points;
     void note_glows(int id, const Model& model);
+    // Mirrors (lot_mirrors.cpp): each mirror model's glass, by renderer model
+    // id, in the model's own space: its triangles (xyz per corner), middle,
+    // facing (either way) and bounds (min xyz, max xyz).
+    struct MirrorGlass {
+        std::vector<float> triangles;
+        gfx::Vec3 center, normal;
+        std::array<float, 6> bounds{};
+    };
+    std::unordered_map<int, MirrorGlass> m_mirror_glass;
+    void note_mirror(int id, const Model& model);
+    // The picture a mirror's reflection is drawn in (one, reused by each mirror).
+    struct LotMirrorPass {
+        unsigned framebuffer = 0, color = 0, depth = 0, program = 0, vao = 0, vbo = 0;
+        int width = 0, height = 0;
+        bool failed = false;
+    } m_lot_mirror;
+    bool m_reflections = true;
+    bool prepare_lot_mirror(int width, int height);
+    void release_lot_mirror();
+    // Draws the open lot's mirrors (those in view, nearest first) with what
+    // they reflect, over their glass. After the scene, before water.
+    void draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const std::vector<gfx::PointLight>& all_lamps);
     std::vector<gfx::PointLight> lamps_near_camera() const;
     // Every lamp lit at night (none by day): the neighborhood's own (street
     // lamps), the open lot's and those of lots drawn in full. Scene space.
@@ -808,9 +1121,98 @@ private:
     // The neighborhood's plumbobs, one over each lot a family lives on, as
     // the game shows them (lot_plumbobs.cpp).
     std::vector<int32_t> m_family_lots;
-    // Sims who moved in from the bin, by lot: their character files (see lot_residents.cpp).
-    std::unordered_map<int32_t, std::vector<std::filesystem::path>> m_lot_residents;
+    // Sims who moved in from the bin, by lot: where they are among the lot's contents (see lot_residents.cpp).
+    std::unordered_map<int32_t, std::vector<size_t>> m_lot_residents;
+    // Each moved-in Sim as it came, by lot and its place in the lot's contents.
+    std::unordered_map<int32_t, std::unordered_map<size_t, MovingSim>> m_resident_sims;
+    // A new Sim's stand-in for a character file, and its head shot.
+    std::filesystem::path resident_key(const Walker& w) const;
+    const MovingSim* resident_sim(const Walker& w) const;
+    // A Sim's model, animated from its rig: added once by `key`.
+    int add_sim_model(const std::string& key, const Model& model, SimRig rig);
     std::vector<gfx::ModelInstance> m_lot_plumbobs;
+    // Placing a new empty lot (lot_placement.cpp).
+    struct CreatedLot {
+        int32_t id = 0;
+        std::string name;
+        bool community = false;
+        int a = 0, b = 0; // its size, as the bin names it
+        LotSite site;
+    };
+    std::optional<EmptyLotShape> m_placing;  // the lot being carried
+    std::pair<int, int> m_placing_size{};    // as the bin names it
+    LotSite m_lot_site;                      // where it would go now
+    bool m_site_known = false;               // the mouse is over the ground
+    bool m_site_held = false;                // clicked down: waiting for its name
+    std::pair<float, float> m_site_mouse{-1, -1};
+    std::function<void()> m_lot_placed;
+    std::map<std::tuple<int, int, bool>, int> m_lot_ghost_models; // by size and whether it can go (model id + 1)
+    std::vector<gfx::ModelInstance> m_lot_ghost;
+    // The neighborhood's decorations (its own, then those put down), and the
+    // changes made to them this session, by neighborhood folder.
+    struct HoodDecoration {
+        uint32_t guid = 0;
+        float x = 0, y = 0, z = 0, rotation = 0; // rotation in degrees about up
+        size_t instance = SIZE_MAX;               // in m_instances (SIZE_MAX: no model)
+        bool removed = false;
+    };
+    struct DecorationEdit {
+        enum Kind { Add, Remove, Move } kind = Add;
+        size_t index = 0; // the decoration, in m_hood_decos
+        HoodDecoration before, after;
+    };
+    std::vector<HoodDecoration> m_hood_decos;
+    std::map<std::filesystem::path, std::vector<DecorationEdit>> m_deco_edits, m_deco_undone;
+    std::vector<DecorationItem> m_deco_items; // every kind, hidden ones too
+    DecorationTool m_deco_tool = DecorationTool::None;
+    uint32_t m_deco_guid = 0;        // the kind being put down
+    size_t m_deco_moving = SIZE_MAX; // the decoration the hand holds
+    size_t m_deco_hover = SIZE_MAX;  // the one the hand or eyedropper is over
+    float m_deco_rotation = 0;
+    bool m_deco_hidden = false;
+    std::pair<float, float> m_deco_mouse{-1.0f, -1.0f};
+    float m_deco_x = 0, m_deco_y = 0;
+    bool m_deco_spot = false, m_deco_ok = false;
+    std::vector<gfx::ModelInstance> m_deco_ghost;
+    const DecorationItem* deco_item(uint32_t guid);
+    bool decoration_event(const SDL_Event& ev);
+    void update_decoration_spot();
+    void decoration_click();
+    size_t decoration_at(float nx, float ny) const;
+    void set_decoration_hover(size_t index);
+    void apply_decoration_edit(const DecorationEdit& e, bool forward);
+    // Swarm effects (hood_effects.cpp): what Effects decorations play
+    // (clouds, rainbows, boats, surf, flower beds), started and stopped as
+    // they're put down, moved and taken away.
+    std::shared_ptr<HoodEffects> m_hood_fx;
+    void update_hood_effects(double dt);
+    void draw_hood_effects(const gfx::Mat4& vp, bool particles);
+    // The model to show for a decoration under the mouse: an effect's
+    // marker (its own meshes are left out where it's placed).
+    int decoration_ghost_model(const std::string& cres_name);
+    void do_decoration_edit(DecorationEdit e);
+    void restore_decoration_edits();
+    bool on_lot_footprint(float x, float y) const;
+    LotSiteMap m_site_map;                   // the neighborhood's ground, streets and lots, by cell
+    NeighborhoodTerrain m_site_terrain;      // its ground, levelled under new lots
+    bool m_terrain_dirty = false;
+    std::vector<RoadDecoration> m_site_roads; // its streets, laid again over new lots
+    size_t m_roads_instance = SIZE_MAX;      // the streets' model among m_instances
+    size_t m_decorations_end = 0;            // trees, props and bridges come before it in m_instances
+    std::filesystem::path m_hood_folder;
+    std::map<std::filesystem::path, std::vector<CreatedLot>> m_created_lots; // this session's, by neighborhood folder
+    void index_lot_sites(const NeighborhoodTerrain& terrain, const std::vector<RoadDecoration>& roads);
+    void fit_new_lot_ground(int32_t lot, LotGround& ground) const;
+    const LotRecord* lot_at_point(int x, int y, const LotSite& s) const;
+    void meet_neighbor_lots(LotSite& s) const;
+    bool ground_under(float nx, float ny, float& gx, float& gy) const;
+    void update_lot_site(float nx, float ny);
+    void show_lot_site();
+    void place_lot_click();
+    bool add_created_lot(const CreatedLot& lot, bool relay = true);
+    void level_ground_for(const LotSite& site);
+    void relay_roads();
+    void restore_created_lots();
     float m_lot_plumbob_spin = 0;
     void update_lot_plumbobs(double dt);
     std::unordered_map<std::string, std::optional<OpeningShape>> m_opening_shapes; // door/window name -> measured shape
@@ -848,6 +1250,46 @@ private:
         std::vector<uint8_t> water;
     } m_lot_ambience;
     std::function<void(int32_t)> m_lot_click;
+    std::function<void()> m_busy;
+    mutable std::chrono::steady_clock::time_point m_busy_last{};
+    // Gives the busy handler a turn if 100 ms have passed since its last one.
+    void keep_responsive() const
+    {
+        if (!m_busy) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - m_busy_last < std::chrono::milliseconds(100)) return;
+        m_busy_last = now;
+        m_busy();
+    }
+
+    // Wants and fears (sim_wants.cpp): the game's want trees roll each Sim's
+    // wants and fears by its age, aspiration and personality; what happens
+    // (the scripts' Want Satisfy, purchases, money, skills, needs, sleep)
+    // fulfils them for aspiration points and opens up what follows. Kept for
+    // every Sim while genie runs, by GUID.
+    WantLibrary m_want_library;
+    bool m_wants_tried = false;
+    std::unordered_map<uint32_t, SimWants> m_sim_wants;
+    mutable std::unordered_map<uint32_t, std::string> m_want_object_models; // an object's model, by GUID, for the panel
+    // What each Sim was last seen as, to notice what changed.
+    struct WantWatch {
+        int32_t lot = -1;             // the lot it was last seen on
+        std::array<int, 10> skill_points{}; // person data 9..18, in whole points
+        std::array<float, 16> motives{};
+        bool sleeping = false;
+        int rolled_day = -1;          // the day of the last morning roll
+        double six_hours = 0;         // when "six hours" last went by
+    };
+    std::unordered_map<uint32_t, WantWatch> m_want_watch;
+    std::optional<int64_t> m_want_funds; // the funds as last seen
+    double m_want_hours = 0;           // game hours since genie started (never goes back)
+    void update_wants(double game_hours);
+    WantProfile want_profile(const VmObject& sim, char age, float mood) const;
+    // Something happened to the Sim `sim` (a GUID); fulfilled wants pay out.
+    void want_event(uint32_t sim, const WantEvent& event);
+    // An object bought from the catalog, for "Buy a ..." wants.
+    void want_bought(uint32_t guid, int price);
+    void fill_hud_wants(HudInfo& h, const VmObject& sim) const;
 };
 
 } // namespace genie

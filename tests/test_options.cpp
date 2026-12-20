@@ -1,6 +1,8 @@
 #include "test_framework.h"
 
 #include "app/options_pages.h"
+#include "content/audio.h"
+#include "content/music_titles.h"
 #include "content/resource_index.h"
 #include "core/config.h"
 #include "ui/ui_view.h"
@@ -118,4 +120,121 @@ TEST_CASE("options: settings are saved into the config file, keeping the rest")
     CHECK(again->option("graphics.Lighting", 2) == 0 && again->option("edgeScrolling", 1) == 0);
     CHECK(std::abs(again->volume.music - 0.3f) < 1e-4f);
     std::filesystem::remove(path);
+}
+
+namespace {
+
+// The Audio page's music part, as the game lays it out (trimmed): the five
+// music buttons, the station column with its one button, the list and its
+// bar, and where the list goes for the screens' music.
+constexpr const char* kMusicPage = R"(
+<LEGACY clsid=0x49495e7f iid=IGZWinGen area=(0,0,452,429) >
+<CHILDREN>
+   <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x00000999 area=(31,214,134,398) caption="WingenPlacement" style=standard >
+   <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x00000d06 area=(34,166,76,205) caption="stereo" style=toggle >
+   <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x00000d02 area=(74,166,116,205) caption="buy" style=toggle >
+   <LEGACY clsid=GZWinFlatRect iid=IGZWinFlatRect area=(29,43,57,130) caption="EnableDisableButtons" style=nofill >
+   <CHILDREN>
+      <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x00000010 area=(4,8,24,22) caption="voice" style=radiocheck >
+   </CHILDREN>
+   <LEGACY clsid=GZWinFlatRect iid=IGZWinFlatRect id=0x00000100 area=(21,204,347,414) style=nofill winflag_visible=no >
+   <LEGACY clsid=GZWinFlatRect iid=IGZWinFlatRect id=0x00000200 area=(12,204,408,414) style=nofill >
+   <LEGACY clsid=GZWinGen iid=IGZWinGen id=0x0cc3ba9b area=(134,214,400,398) >
+   <CHILDREN>
+      <LEGACY clsid=GZWinScrollbar2 iid=IGZWinScrollbar2 id=0x00000299 area=(247,0,259,184) orientation=vertical minvalue=0 maxvalue=256 visiblerange=24 value=0 >
+      <LEGACY clsid=GZWinFlatRect iid=IGZWinFlatRect id=0x00000297 area=(5,4,238,58) style=nofill >
+   </CHILDREN>
+   <LEGACY clsid=GZWinFlatRect iid=IGZWinFlatRect id=0x00000400 area=(30,224,138,408) style=nofill >
+   <CHILDREN>
+      <LEGACY clsid=GZWinBtn iid=IGZWinBtn id=0x00000201 area=(0,0,110,20) style=toggle showcaption=yes >
+   </CHILDREN>
+   <LEGACY clsid=GZWinScrollbar2 iid=IGZWinScrollbar2 id=0x00000b11 area=(72,135,278,147) orientation=horizontal minvalue=1 maxvalue=4 visiblerange=1 value=1 >
+</CHILDREN>
+)";
+
+ResourceKey song(uint32_t n) { return {type_ids::Audio, 0xff000000, 0x100 + n, 0xabc}; }
+
+} // namespace
+
+TEST_CASE("options: a playlist names its list, then its songs, by instance pairs")
+{
+    const uint8_t data[] = {3, 0, 0, 0, 0xdd, 0x0c, 0x84, 0xff, 0x57, 0x53, 0xed, 0xb6, 0, 0, 0, 0, 0, 0, 0, 0, 0x9e, 0xad, 0x82, 0xff, 0xf5, 0xe7, 0xbf, 0xde,
+        1, 2}; // a cut-off fourth pair is left out
+    const auto pairs = parse_music_playlist(data);
+    CHECK(pairs.size() == 3);
+    CHECK(pairs[0].first == 0xff840cdd && pairs[0].second == 0xb6ed5357);
+    CHECK(pairs[1].first == 0 && pairs[1].second == 0);
+    CHECK(pairs[2].first == 0xff82ad9e && pairs[2].second == 0xdebfe7f5);
+    CHECK(music_lists::is_station(0x0cdd));
+    CHECK(!music_lists::is_station(music_lists::kBuy) && !music_lists::is_station(music_lists::kSplash));
+}
+
+TEST_CASE("options: the Audio page lists the stations' and screens' songs, each with a tick")
+{
+    std::vector<MusicList> lists;
+    lists.push_back({music_lists::kBuy, "Buy", {{"First Volley", song(1)}, {"Sim Heaven", song(2)}}});
+    lists.push_back({0x6dce, "Salsa", {{"Bonito", song(3)}, {"Cherry ChaCha", song(4)}, {"Dance the Dawn", song(5)}, {"Heat of the Heart", song(6)}}});
+    lists.push_back({0x0cdd, "Techno", {{"Banana Blaster", song(7)}}});
+    std::vector<ResourceKey> played;
+    options_pages::set_music(&lists, [&](const ResourceKey& k) { played.push_back(k); });
+
+    ResourceIndex resources;
+    ui::View page(nullptr, resources);
+    std::string error;
+    CHECK(page.load_text(kMusicPage, error));
+    Config config;
+    options_pages::show(page, kAudio, config);
+
+    // The stereo's first: a button for each station, the first picked.
+    CHECK(page.find(0x400)->children.size() == 2);
+    const ui::Element* salsa = page.find(0x400)->children[0].get();
+    const ui::Element* techno = page.find(0x400)->children[1].get();
+    CHECK(page.caption(*salsa) == "Salsa" && page.caption(*techno) == "Techno");
+    CHECK(techno->area.y > salsa->area.y);
+    // Three rows fit; Salsa's first three songs, all ticked.
+    CHECK(page.find(0x3102) && !page.find(0x3103));
+    CHECK(page.caption(*page.find(0x3200)) == "Bonito");
+    CHECK(page.find(0x3100)->get_bool("winflag_visible", true));
+    CHECK(page.find(0x0cc3ba9b)->area.x == 134);
+    CHECK(!page.find(0x999)->get_bool("winflag_visible", true));
+
+    // Turning a song off and on.
+    CHECK(options_pages::click(page, kAudio, *page.find(0x3101), config));
+    CHECK(!options_pages::track_enabled(config, 0x6dce, song(4)));
+    CHECK(options_pages::track_enabled(config, 0x6dce, song(3)));
+    CHECK(options_pages::click(page, kAudio, *page.find(0x3101), config));
+    CHECK(options_pages::track_enabled(config, 0x6dce, song(4)));
+    CHECK(!options_pages::click(page, kAudio, *page.find(0x3101), config) == false);
+
+    // Scrolling the list to its end shows the fourth song.
+    page.set_scroll_fraction(page.find(0x299), 1.0f);
+    CHECK(!options_pages::click(page, kAudio, *page.find(0x299), config));
+    CHECK(page.caption(*page.find(0x3202)) == "Heat of the Heart");
+
+    // A name plays the song.
+    CHECK(!options_pages::click(page, kAudio, *page.find(0x3202), config));
+    CHECK(played.size() == 1 && played[0] == song(6));
+
+    // Another station; then Buy mode's music, where the list moves over.
+    CHECK(!options_pages::click(page, kAudio, *techno, config));
+    CHECK(page.caption(*page.find(0x3200)) == "Banana Blaster");
+    CHECK(!page.find(0x3101)->get_bool("winflag_visible", true));
+    CHECK(!options_pages::click(page, kAudio, *page.find(0xd02), config));
+    CHECK(page.caption(*page.find(0x3201)) == "Sim Heaven");
+    CHECK(page.find(0x0cc3ba9b)->area.x == 31);
+    CHECK(!page.find(0x400)->get_bool("winflag_visible", true));
+    CHECK(page.find(0x100)->get_bool("winflag_visible", true));
+    CHECK(options_pages::click(page, kAudio, *page.find(0x3100), config));
+    CHECK(!options_pages::track_enabled(config, music_lists::kBuy, song(1)));
+
+    // Audio Quality has three steps; an old percentage still reads.
+    page.set_scroll_value(page.find(0xb11), 1.2f);
+    CHECK(options_pages::click(page, kAudio, *page.find(0xb11), config));
+    CHECK(options_pages::audio_quality(config) == 1);
+    config.options[options_pages::kAudioQuality] = 100;
+    CHECK(options_pages::audio_quality(config) == 3);
+    config.options.erase(options_pages::kAudioQuality);
+    CHECK(options_pages::audio_quality(config) == 3);
+
+    options_pages::set_music(nullptr, {});
 }

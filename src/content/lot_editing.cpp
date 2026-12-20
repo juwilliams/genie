@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <array>
 #include <unordered_map>
@@ -302,6 +303,14 @@ BuildableTiles buildable_tiles(const LotArchitecture& arch, int level)
             else if (a->second->x == b->second->x) hold(x0 - 1, y0), hold(x0, y0);
             else hold(x0, y0);
         }
+        // Over the ground, foundations and decks hold up what's on them.
+        if (level == ground + 1) {
+            for (int y = 0; y < out.height; ++y) {
+                for (int x = 0; x < out.width; ++x) {
+                    if (platform_tile(arch, x, y)) hold(x, y);
+                }
+            }
+        }
         for (size_t i = 0; i < out.ok.size(); ++i) out.ok[i] = out.ok[i] && held[i];
         return out;
     }
@@ -353,6 +362,14 @@ BuildableTiles buildable_tiles(const LotArchitecture& arch, int level)
     }
     out.ok.resize(n);
     for (size_t i = 0; i < n; ++i) out.ok[i] = best >= 0 && part[i] == best;
+    // Nothing is built over a pool's water (floor can always come up).
+    if (ground > 0 && level == ground) {
+        for (int y = 0; y < out.height; ++y) {
+            for (int x = 0; x < out.width; ++x) {
+                if (pool_tile(arch, x, y)) out.ok[at(x, y)] = false;
+            }
+        }
+    }
     return out;
 }
 
@@ -648,6 +665,457 @@ std::vector<GridPoint> tile_corners(int x0, int y0, int x1, int y1)
 
 float corner_height(const LotArchitecture& arch, int level, GridPoint p) { return arch.elevation.f32(level, p.x, p.y); }
 
+namespace {
+
+bool is_platform_wall(int32_t type)
+{
+    return type == WallLayer::Foundation || type == WallLayer::Deck || type == WallLayer::DeckInvis || type == WallLayer::Deck2 || type == WallLayer::Deck3;
+}
+
+void set_corner(Array3D& e, int level, int x, int y, float h)
+{
+    const size_t offset = ((static_cast<size_t>(level) * static_cast<size_t>(e.width) + static_cast<size_t>(x)) * static_cast<size_t>(e.height) +
+                              static_cast<size_t>(y)) * e.element_size;
+    if (offset + 4 <= e.data.size()) std::memcpy(e.data.data() + offset, &h, 4);
+}
+
+// The lines of the wall graph on a level, by the tile edge they run along.
+int platform_line(const LotArchitecture& arch, int level, GridPoint a, GridPoint b)
+{
+    const int line = find_wall(arch, level, a, b);
+    return line >= 0 && is_platform_wall(wall_line_type(arch, static_cast<size_t>(line))) ? line : -1;
+}
+
+// Every layer over the ground at a corner: the floor a platform's height
+// up (or a wall's, with none), and a wall's height between the rest.
+void lift_corner(Array3D& e, int ground, int x, int y, float base, bool platform)
+{
+    float h = base + (platform ? kPlatformHeight : kWallHeight);
+    for (int l = ground + 1; l < e.depth; ++l) {
+        set_corner(e, l, x, y, h);
+        h += kWallHeight;
+    }
+}
+
+// The four edges of a tile: its corners, and the tile across each.
+struct TileEdge {
+    GridPoint a, b;
+    int nx, ny;
+};
+std::array<TileEdge, 4> tile_edges(int x, int y)
+{
+    return {TileEdge{{x, y}, {x + 1, y}, x, y - 1}, TileEdge{{x + 1, y}, {x + 1, y + 1}, x + 1, y},
+        TileEdge{{x, y + 1}, {x + 1, y + 1}, x, y + 1}, TileEdge{{x, y}, {x, y + 1}, x - 1, y}};
+}
+
+void remove_line(LotArchitecture& arch, int line)
+{
+    WallGraph& g = arch.wall_graph;
+    arch.wall_layer.walls.erase(g.lines[static_cast<size_t>(line)].layer);
+    g.lines.erase(g.lines.begin() + line);
+    std::unordered_map<int32_t, int> used;
+    for (const auto& l : g.lines) {
+        ++used[l.from];
+        ++used[l.to];
+    }
+    std::erase_if(g.positions, [&](const WallGraph::Position& p) { return !used.contains(p.id); });
+}
+
+void add_skirt(LotArchitecture& arch, int ground, GridPoint a, GridPoint b, int32_t type, std::string_view covering)
+{
+    if (find_wall(arch, ground, a, b) >= 0) return;
+    const int pa = corner_position(arch, ground, a);
+    const int pb = corner_position(arch, ground, b);
+    WallGraph::Line line;
+    line.layer = next_layer_id(arch);
+    line.from = arch.wall_graph.positions[static_cast<size_t>(pa)].id;
+    line.to = arch.wall_graph.positions[static_cast<size_t>(pb)].id;
+    arch.wall_graph.lines.push_back(line);
+    WallLayer::Entry w;
+    w.id = line.layer;
+    w.type = type;
+    w.pattern1 = w.pattern2 = intern(arch.wall_map, covering);
+    arch.wall_layer.walls[w.id] = w;
+}
+
+} // namespace
+
+bool platform_tile(const LotArchitecture& arch, int x, int y)
+{
+    const Array3D& e = arch.elevation;
+    const int ground = std::max(0, -arch.base_floor);
+    if (ground + 1 >= e.depth || x < 0 || y < 0 || x + 1 >= e.width || y + 1 >= e.height) return false;
+    for (int cx = x; cx <= x + 1; ++cx) {
+        for (int cy = y; cy <= y + 1; ++cy) {
+            if (e.f32(ground + 1, cx, cy) - e.f32(ground, cx, cy) > kWallHeight / 2) return false;
+        }
+    }
+    return true;
+}
+
+size_t add_platform(LotArchitecture& arch, int x0, int y0, int x1, int y1, const PlatformStyle& style, std::string* why)
+{
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    const int ground = std::max(0, -arch.base_floor);
+    auto fail = [&](const char* reason) {
+        if (why) *why = reason;
+        return size_t{0};
+    };
+    const BuildableTiles tiles = buildable_tiles(arch, ground);
+    if (x0 < 0 || y0 < 0 || x1 >= tiles.width || y1 >= tiles.height) return fail("it's off the lot");
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            if (platform_tile(arch, x, y)) return fail("there's a foundation or deck there already");
+            if (!tiles.tile(x, y)) return fail("it can't go on the street or sidewalk");
+            if (!floor_at(arch, ground, x, y).empty()) return fail("there's floor there");
+        }
+    }
+    // No wall (other than another platform's skirt) on or in it.
+    const WallGraph& g = arch.wall_graph;
+    std::unordered_map<int32_t, const WallGraph::Position*> at;
+    for (const auto& p : g.positions) at[p.id] = &p;
+    for (size_t i = 0; i < g.lines.size(); ++i) {
+        const int level = wall_line_level(arch, i);
+        if (level != ground && level != ground + 1) continue;
+        if (level == ground && is_platform_wall(wall_line_type(arch, i))) continue;
+        auto a = at.find(g.lines[i].from), b = at.find(g.lines[i].to);
+        if (a == at.end() || b == at.end()) continue;
+        for (const auto* p : {a->second, b->second}) {
+            if (p->x >= static_cast<float>(x0) && p->x <= static_cast<float>(x1 + 1) && p->y >= static_cast<float>(y0) &&
+                p->y <= static_cast<float>(y1 + 1)) {
+                return fail("walls are in the way");
+            }
+        }
+    }
+    // The level it lifts the floor to.
+    while (arch.elevation.depth <= ground + 1) {
+        if (add_level(arch) < 0) return fail("the lot can't take another level");
+    }
+    Array3D& e = arch.elevation;
+    float base = -1e9f;
+    for (int x = x0; x <= x1 + 1; ++x) {
+        for (int y = y0; y <= y1 + 1; ++y) base = std::max(base, e.f32(ground, x, y));
+    }
+    // Next to another platform, the same height as it.
+    for (int x = x0 - 1; x <= x1 + 1; ++x) {
+        for (int y = y0 - 1; y <= y1 + 1; ++y) {
+            if ((x >= x0 && x <= x1 && y >= y0 && y <= y1) || !platform_tile(arch, x, y)) continue;
+            base = e.f32(ground + 1, x, y) - kPlatformHeight;
+        }
+    }
+    for (int x = x0; x <= x1 + 1; ++x) {
+        for (int y = y0; y <= y1 + 1; ++y) lift_corner(e, ground, x, y, base, true);
+    }
+    // The skirt round its edge, none where it meets another platform.
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            for (const TileEdge& edge : tile_edges(x, y)) {
+                const bool inside = edge.nx >= x0 && edge.nx <= x1 && edge.ny >= y0 && edge.ny <= y1;
+                if (inside) continue;
+                if (platform_tile(arch, edge.nx, edge.ny)) {
+                    const int line = platform_line(arch, ground, edge.a, edge.b);
+                    if (line >= 0) remove_line(arch, line);
+                } else {
+                    add_skirt(arch, ground, edge.a, edge.b, style.wall_type, style.wall);
+                }
+            }
+        }
+    }
+    paint_floor(arch, ground + 1, x0, y0, x1, y1, style.floor);
+    arch.walls_error.clear();
+    return static_cast<size_t>((x1 - x0 + 1) * (y1 - y0 + 1));
+}
+
+bool short_stairs_at(const LotArchitecture& arch, int level, int x, int y, int dx, int dy)
+{
+    return level == std::max(0, -arch.base_floor) && platform_tile(arch, x + dx, y + dy) && !platform_tile(arch, x, y);
+}
+
+bool pool_tile(const LotArchitecture& arch, int x, int y)
+{
+    const int ground = std::max(0, -arch.base_floor);
+    return ground > 0 && floor_at(arch, ground - 1, x, y) == kPoolFloor;
+}
+
+void add_basement(LotArchitecture& arch)
+{
+    Array3D& e = arch.elevation;
+    Array3D& pat = arch.floor_patterns;
+    if (e.depth <= 0 || e.element_size != 4) return;
+    const size_t layer = static_cast<size_t>(e.width) * static_cast<size_t>(e.height) * e.element_size;
+    // A wall's height under the lowest floor.
+    std::vector<uint8_t> below(e.data.begin(), e.data.begin() + static_cast<std::ptrdiff_t>(layer));
+    for (size_t i = 0; i + 4 <= below.size(); i += 4) {
+        float h = 0;
+        std::memcpy(&h, &below[i], 4);
+        h -= kWallHeight;
+        std::memcpy(&below[i], &h, 4);
+    }
+    e.data.insert(e.data.begin(), below.begin(), below.end());
+    ++e.depth;
+    if (pat.depth > 0) {
+        const size_t floor_layer = static_cast<size_t>(pat.width) * static_cast<size_t>(pat.height) * pat.element_size;
+        pat.data.insert(pat.data.begin(), floor_layer, 0);
+        ++pat.depth;
+    }
+    --arch.base_floor;
+    --arch.wall_graph.base_floor;
+    arch.wall_graph.floors = std::max(arch.wall_graph.floors, e.depth);
+}
+
+namespace {
+
+// The pool walls round every pool tile, made again: on the level under the
+// ground, along each edge between pool and not.
+void wall_pools(LotArchitecture& arch)
+{
+    const int ground = std::max(0, -arch.base_floor);
+    if (ground == 0) return;
+    for (int i = static_cast<int>(arch.wall_graph.lines.size()) - 1; i >= 0; --i) {
+        if (wall_line_type(arch, static_cast<size_t>(i)) == WallLayer::Pool && wall_line_level(arch, static_cast<size_t>(i)) == ground - 1) {
+            remove_line(arch, i);
+        }
+    }
+    const Array3D& pat = arch.floor_patterns;
+    for (int x = 0; x < pat.width; ++x) {
+        for (int y = 0; y < pat.height; ++y) {
+            if (!pool_tile(arch, x, y)) continue;
+            for (const TileEdge& edge : tile_edges(x, y)) {
+                if (!pool_tile(arch, edge.nx, edge.ny)) add_skirt(arch, ground - 1, edge.a, edge.b, WallLayer::Pool, kPoolWall);
+            }
+        }
+    }
+}
+
+} // namespace
+
+size_t add_pool(LotArchitecture& arch, int x0, int y0, int x1, int y1, std::string* why)
+{
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    auto fail = [&](const char* reason) {
+        if (why) *why = reason;
+        return size_t{0};
+    };
+    int ground = std::max(0, -arch.base_floor);
+    const BuildableTiles tiles = buildable_tiles(arch, ground);
+    if (x0 < 0 || y0 < 0 || x1 >= tiles.width || y1 >= tiles.height) return fail("it's off the lot");
+    size_t dug = 0;
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            if (pool_tile(arch, x, y)) continue;
+            ++dug;
+            if (platform_tile(arch, x, y)) return fail("there's a foundation or deck there");
+            if (!tiles.tile(x, y)) return fail("it can't go on the street or sidewalk");
+            if (!floor_at(arch, ground, x, y).empty()) return fail("there's floor there");
+            if (ground > 0 && !floor_at(arch, ground - 1, x, y).empty()) return fail("there's a basement under it");
+        }
+    }
+    if (dug == 0) return fail("it's pool already");
+    // The ground round it is levelled, as the game does, unless something
+    // holds it (walls and floors at its corners, the lot's edge).
+    const float h = corner_height(arch, ground, {x0, y0});
+    std::vector<GridPoint> uneven;
+    for (int x = x0; x <= x1 + 1; ++x) {
+        for (int y = y0; y <= y1 + 1; ++y) {
+            if (std::abs(corner_height(arch, ground, {x, y}) - h) > 0.01f) uneven.push_back({x, y});
+        }
+    }
+    if (!uneven.empty()) {
+        const auto free = sculptable_corners(arch, {x0, y0}, {x1 + 1, y1 + 1});
+        for (const GridPoint& c : uneven) {
+            if (std::none_of(free.begin(), free.end(), [&](const GridPoint& f) { return f.x == c.x && f.y == c.y; })) {
+                return fail("the ground there is held up by what's built round it");
+            }
+        }
+    }
+    // Nothing built across it on the ground.
+    const WallGraph& g = arch.wall_graph;
+    std::unordered_map<int32_t, const WallGraph::Position*> at;
+    for (const auto& p : g.positions) at[p.id] = &p;
+    for (size_t i = 0; i < g.lines.size(); ++i) {
+        if (wall_line_level(arch, i) != ground) continue;
+        const auto a = at.find(g.lines[i].from), b = at.find(g.lines[i].to);
+        if (a == at.end() || b == at.end()) continue;
+        // A line crossing the rectangle's inside (not just its rim).
+        const float mx = (a->second->x + b->second->x) / 2, my = (a->second->y + b->second->y) / 2;
+        const bool inside_x = mx > static_cast<float>(x0) && mx < static_cast<float>(x1 + 1);
+        const bool inside_y = my > static_cast<float>(y0) && my < static_cast<float>(y1 + 1);
+        const bool on_x = mx >= static_cast<float>(x0) && mx <= static_cast<float>(x1 + 1);
+        const bool on_y = my >= static_cast<float>(y0) && my <= static_cast<float>(y1 + 1);
+        if ((inside_x && on_y) || (inside_y && on_x)) return fail("walls or fences are in the way");
+    }
+    if (!uneven.empty()) flatten(arch, ground, uneven, h);
+    if (ground == 0) {
+        add_basement(arch);
+        ground = 1;
+    }
+    paint_floor(arch, ground - 1, x0, y0, x1, y1, kPoolFloor);
+    wall_pools(arch);
+    return dug;
+}
+
+size_t remove_pool(LotArchitecture& arch, int x0, int y0, int x1, int y1)
+{
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    const int ground = std::max(0, -arch.base_floor);
+    size_t filled = 0;
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            if (!pool_tile(arch, x, y)) continue;
+            filled += paint_floor(arch, ground - 1, x, y, x, y, "");
+        }
+    }
+    if (filled > 0) wall_pools(arch);
+    return filled;
+}
+
+size_t paint_ground(LotArchitecture& arch, const GroundPaint& own, std::string_view texture, const std::vector<std::array<float, 2>>& points,
+    bool erase, float radius)
+{
+    if (!arch.painted) arch.painted = own;
+    GroundPaint& g = *arch.painted;
+    if (g.mask_width <= 0 || g.mask_height <= 0 || points.empty()) return 0;
+    const size_t size = static_cast<size_t>(g.mask_width) * static_cast<size_t>(g.mask_height);
+    for (auto& m : g.masks) m.resize(size, 0);
+    g.masks.resize(g.textures.size(), std::vector<uint8_t>(size, 0));
+    // The paint's own mask, added after the others (so it shows over them)
+    // the first time it's used.
+    size_t mine = g.textures.size();
+    if (!erase) {
+        for (size_t i = 0; i < g.textures.size(); ++i) {
+            if (g.textures[i] == texture) mine = i;
+        }
+        if (mine == g.textures.size()) {
+            g.textures.emplace_back(texture);
+            g.masks.emplace_back(size, 0);
+        }
+    }
+    // How far each coverage point is from the stroke, in tiles.
+    auto distance = [&](float px, float py) {
+        float best = 1e9f;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto& a = points[i];
+            const auto& b = i + 1 < points.size() ? points[i + 1] : points[i];
+            const float dx = b[0] - a[0], dy = b[1] - a[1];
+            const float len2 = dx * dx + dy * dy;
+            const float t = len2 > 0 ? std::clamp(((px - a[0]) * dx + (py - a[1]) * dy) / len2, 0.0f, 1.0f) : 0.0f;
+            const float ex = a[0] + t * dx - px, ey = a[1] + t * dy - py;
+            best = std::min(best, std::sqrt(ex * ex + ey * ey));
+        }
+        return best;
+    };
+    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+    for (const auto& p : points) {
+        for (int a = 0; a < 2; ++a) lo[a] = std::min(lo[a], p[a]), hi[a] = std::max(hi[a], p[a]);
+    }
+    const float reach = radius + kPaintFade;
+    const int mx0 = std::max(0, static_cast<int>(std::floor((lo[0] - reach) * 4))), mx1 = std::min(g.mask_width - 1, static_cast<int>(std::ceil((hi[0] + reach) * 4)));
+    const int my0 = std::max(0, static_cast<int>(std::floor((lo[1] - reach) * 4))), my1 = std::min(g.mask_height - 1, static_cast<int>(std::ceil((hi[1] + reach) * 4)));
+    size_t changed = 0;
+    for (int my = my0; my <= my1; ++my) {
+        for (int mx = mx0; mx <= mx1; ++mx) {
+            const float d = distance(static_cast<float>(mx) / 4, static_cast<float>(my) / 4);
+            if (d >= reach) continue;
+            const float a = d <= radius ? 1.0f : 1.0f - (d - radius) / kPaintFade;
+            const size_t at = static_cast<size_t>(my) * static_cast<size_t>(g.mask_width) + static_cast<size_t>(mx);
+            bool any = false;
+            for (size_t i = 0; i < g.masks.size(); ++i) {
+                uint8_t& v = g.masks[i][at];
+                const uint8_t was = v;
+                if (i == mine) v = std::max(v, static_cast<uint8_t>(std::lround(a * 255)));
+                else v = static_cast<uint8_t>(std::lround(static_cast<float>(v) * (1.0f - a)));
+                any = any || v != was;
+            }
+            changed += any ? 1 : 0;
+        }
+    }
+    return changed;
+}
+
+size_t remove_platform(LotArchitecture& arch, int x0, int y0, int x1, int y1, std::string* why)
+{
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    const int ground = std::max(0, -arch.base_floor);
+    // What stands on it stays up: walls on the platform's level keep it.
+    std::set<std::pair<int, int>> built;
+    const WallGraph& g = arch.wall_graph;
+    std::unordered_map<int32_t, const WallGraph::Position*> at;
+    for (const auto& p : g.positions) at[p.id] = &p;
+    for (size_t i = 0; i < g.lines.size(); ++i) {
+        if (wall_line_level(arch, i) != ground + 1) continue;
+        for (int32_t id : {g.lines[i].from, g.lines[i].to}) {
+            auto p = at.find(id);
+            if (p == at.end()) continue;
+            const int cx = static_cast<int>(std::lround(p->second->x)), cy = static_cast<int>(std::lround(p->second->y));
+            for (int dx = -1; dx <= 0; ++dx) {
+                for (int dy = -1; dy <= 0; ++dy) built.insert({cx + dx, cy + dy});
+            }
+        }
+    }
+    std::vector<std::pair<int, int>> gone;
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            if (!platform_tile(arch, x, y)) continue;
+            if (built.contains({x, y})) {
+                if (why) *why = "walls stand on it";
+                continue;
+            }
+            gone.push_back({x, y});
+        }
+    }
+    if (gone.empty()) return 0;
+    std::set<std::pair<int, int>> going(gone.begin(), gone.end());
+    auto stays = [&](int x, int y) { return !going.contains({x, y}) && platform_tile(arch, x, y); };
+    // Each tile's skirt type, from the lines round it, for the edges a
+    // neighbour left standing now needs.
+    auto type_round = [&](int x, int y) {
+        for (const TileEdge& edge : tile_edges(x, y)) {
+            const int line = platform_line(arch, ground, edge.a, edge.b);
+            if (line >= 0) return wall_line_type(arch, static_cast<size_t>(line));
+        }
+        return static_cast<int32_t>(WallLayer::Foundation);
+    };
+    struct Need {
+        GridPoint a, b;
+        int32_t type;
+        std::string covering;
+    };
+    std::vector<Need> needs;
+    std::vector<std::pair<GridPoint, GridPoint>> drops;
+    for (const auto& [x, y] : gone) {
+        for (const TileEdge& edge : tile_edges(x, y)) {
+            if (stays(edge.nx, edge.ny)) {
+                const int32_t type = type_round(edge.nx, edge.ny);
+                needs.push_back({edge.a, edge.b, type, type == WallLayer::Foundation ? std::string(kFoundation.wall) : std::string(kDeck.wall)});
+            } else {
+                drops.push_back({edge.a, edge.b});
+            }
+        }
+    }
+    for (const auto& [a, b] : drops) {
+        const int line = platform_line(arch, ground, a, b);
+        if (line >= 0) remove_line(arch, line);
+    }
+    for (const Need& n : needs) add_skirt(arch, ground, n.a, n.b, n.type, n.covering);
+    // Corners no platform holds up any more go back down.
+    Array3D& e = arch.elevation;
+    for (const auto& [x, y] : gone) {
+        for (int cx = x; cx <= x + 1; ++cx) {
+            for (int cy = y; cy <= y + 1; ++cy) {
+                if (stays(cx - 1, cy - 1) || stays(cx, cy - 1) || stays(cx - 1, cy) || stays(cx, cy)) continue;
+                lift_corner(e, ground, cx, cy, e.f32(ground, cx, cy), false);
+            }
+        }
+    }
+    for (const auto& [x, y] : gone) paint_floor(arch, ground + 1, x, y, x, y, "");
+    arch.walls_error.clear();
+    return gone.size();
+}
+
 bool add_roof(LotArchitecture& arch, int level, GridPoint a, GridPoint b, int32_t type, uint32_t pattern, float angle)
 {
     if (a.x == b.x || a.y == b.y || !on_lot(arch, level, a) || !on_lot(arch, level, b)) return false;
@@ -796,7 +1264,8 @@ std::vector<GridPoint> sculptable_corners(const LotArchitecture& arch, GridPoint
     for (int x = x0; x <= x1; ++x) {
         for (int y = y0; y <= y1; ++y) {
             if (held.contains({x, y})) continue;
-            bool ok = true;
+            bool ok = !platform_tile(arch, x - 1, y - 1) && !platform_tile(arch, x, y - 1) && !platform_tile(arch, x - 1, y) && !platform_tile(arch, x, y);
+            ok = ok && !pool_tile(arch, x - 1, y - 1) && !pool_tile(arch, x, y - 1) && !pool_tile(arch, x - 1, y) && !pool_tile(arch, x, y);
             for (int tx = x - 1; tx <= x && ok; ++tx) {
                 for (int ty = y - 1; ty <= y && ok; ++ty) {
                     if (!tiles.tile(tx, ty) || !floor_at(arch, ground, tx, ty).empty()) ok = false;
@@ -817,6 +1286,195 @@ size_t raise_ground(LotArchitecture& arch, const std::vector<GridPoint>& corners
         moved += flatten(arch, ground, {p}, arch.elevation.f32(ground, p.x, p.y) + delta);
     }
     return moved;
+}
+
+size_t smooth_ground(LotArchitecture& arch, const std::vector<GridPoint>& corners)
+{
+    const int ground = std::max(0, -arch.base_floor);
+    const Array3D& e = arch.elevation;
+    if (ground >= e.depth) return 0;
+    auto at = [&](int x, int y) {
+        return e.f32(ground, std::clamp(x, 0, e.width - 1), std::clamp(y, 0, e.height - 1));
+    };
+    // From the heights before any of them moves.
+    std::vector<float> to;
+    for (const GridPoint& p : corners) {
+        to.push_back((at(p.x, p.y) + at(p.x - 1, p.y) + at(p.x + 1, p.y) + at(p.x, p.y - 1) + at(p.x, p.y + 1)) / 5);
+    }
+    size_t moved = 0;
+    for (size_t i = 0; i < corners.size(); ++i) {
+        const GridPoint& p = corners[i];
+        if (p.x < 0 || p.y < 0 || p.x >= e.width || p.y >= e.height) continue;
+        if (std::abs(to[i] - at(p.x, p.y)) < 0.01f) continue; // smooth already
+        moved += flatten(arch, ground, {p}, to[i]);
+    }
+    return moved;
+}
+
+std::vector<float> lot_water(const LotArchitecture& arch, const std::vector<float>& own)
+{
+    const size_t size = static_cast<size_t>(std::max(0, arch.elevation.width)) * static_cast<size_t>(std::max(0, arch.elevation.height));
+    if (arch.water && arch.water->size() == size) return *arch.water;
+    if (own.size() == size) return own;
+    return std::vector<float>(size, kNoWater);
+}
+
+std::vector<GridPoint> pond_corners(const LotArchitecture& arch, GridPoint at, float* level, std::string* why)
+{
+    const Array3D& e = arch.elevation;
+    const int ground = std::max(0, -arch.base_floor);
+    const int w = e.width, h = e.height;
+    auto fail = [&](const char* reason) {
+        if (why) *why = reason;
+        return std::vector<GridPoint>{};
+    };
+    if (ground >= e.depth || at.x < 0 || at.y < 0 || at.x >= w || at.y >= h) return fail("off the lot");
+    auto index = [&](int x, int y) { return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x); };
+    // Water may stand where the terrain tools may work; anywhere else it spills.
+    std::vector<bool> open(static_cast<size_t>(w) * static_cast<size_t>(h), false);
+    for (const GridPoint& c : sculptable_corners(arch, {0, 0}, {w - 1, h - 1})) open[index(c.x, c.y)] = true;
+    if (!open[index(at.x, at.y)]) return fail("the ground there is built on");
+    auto height = [&](int x, int y) { return e.f32(ground, x, y); };
+    // Flood up from `at`, lowest corner first: the first corner reached
+    // that can't hold water sets the level.
+    using Item = std::pair<float, std::pair<int, int>>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> next;
+    std::vector<bool> seen(open.size(), false);
+    next.push({height(at.x, at.y), {at.x, at.y}});
+    seen[index(at.x, at.y)] = true;
+    float top = -1e30f, spill = -1e30f;
+    while (!next.empty()) {
+        const auto [ht, xy] = next.top();
+        next.pop();
+        const auto [x, y] = xy;
+        if (!open[index(x, y)]) {
+            spill = std::max(top, ht);
+            break;
+        }
+        top = std::max(top, ht);
+        for (const auto& [dx, dy] : {std::pair{1, 0}, std::pair{-1, 0}, std::pair{0, 1}, std::pair{0, -1}}) {
+            const int nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || seen[index(nx, ny)]) continue;
+            seen[index(nx, ny)] = true;
+            next.push({height(nx, ny), {nx, ny}});
+        }
+    }
+    // Shallower than this is just wet ground.
+    constexpr float kMinDepth = 0.05f;
+    if (spill < height(at.x, at.y) + kMinDepth) return fail("the ground there doesn't dip to hold water (lower it first)");
+    // The corners under the water, joined to `at`.
+    std::vector<GridPoint> out;
+    std::vector<bool> in(open.size(), false);
+    std::vector<GridPoint> stack{at};
+    in[index(at.x, at.y)] = true;
+    while (!stack.empty()) {
+        const GridPoint c = stack.back();
+        stack.pop_back();
+        out.push_back(c);
+        for (const auto& [dx, dy] : {std::pair{1, 0}, std::pair{-1, 0}, std::pair{0, 1}, std::pair{0, -1}}) {
+            const int nx = c.x + dx, ny = c.y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || in[index(nx, ny)]) continue;
+            if (!open[index(nx, ny)] || height(nx, ny) >= spill) continue;
+            in[index(nx, ny)] = true;
+            stack.push_back({nx, ny});
+        }
+    }
+    if (level) *level = spill;
+    return out;
+}
+
+size_t fill_pond(LotArchitecture& arch, const std::vector<float>& own, GridPoint at, std::string* why)
+{
+    float level = 0;
+    const auto corners = pond_corners(arch, at, &level, why);
+    if (corners.empty()) return 0;
+    const Array3D& e = arch.elevation;
+    const int ground = std::max(0, -arch.base_floor);
+    std::vector<float> water = lot_water(arch, own);
+    auto index = [&](int x, int y) { return static_cast<size_t>(y) * static_cast<size_t>(e.width) + static_cast<size_t>(x); };
+    size_t filled = 0;
+    for (const GridPoint& c : corners) {
+        float& v = water[index(c.x, c.y)];
+        if (v <= e.f32(ground, c.x, c.y)) ++filled;
+        v = std::max(v, level);
+    }
+    // The shore round it at the same level, under the ground there, so the
+    // water lies flat out to where it meets the ground.
+    for (const GridPoint& c : corners) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int x = c.x + dx, y = c.y + dy;
+                if (x < 0 || y < 0 || x >= e.width || y >= e.height) continue;
+                float& s = water[index(x, y)];
+                s = std::max(s, std::min(level, e.f32(ground, x, y)));
+            }
+        }
+    }
+    if (filled == 0) {
+        if (why) *why = "there's a pond there already";
+        return 0;
+    }
+    arch.water = std::move(water);
+    return filled;
+}
+
+std::vector<GridPoint> pond_at(const LotArchitecture& arch, const std::vector<float>& own, GridPoint at)
+{
+    std::vector<GridPoint> out;
+    const Array3D& e = arch.elevation;
+    const int ground = std::max(0, -arch.base_floor);
+    if (ground >= e.depth) return out;
+    const std::vector<float> water = lot_water(arch, own);
+    auto index = [&](int x, int y) { return static_cast<size_t>(y) * static_cast<size_t>(e.width) + static_cast<size_t>(x); };
+    auto wet = [&](int x, int y) {
+        return x >= 0 && y >= 0 && x < e.width && y < e.height && water[index(x, y)] > e.f32(ground, x, y) + 1e-4f;
+    };
+    // The wet corner at `at`, or else one beside it.
+    GridPoint start{-1, -1};
+    for (int r = 0; r <= 1 && start.x < 0; ++r) {
+        for (int dx = -r; dx <= r && start.x < 0; ++dx) {
+            for (int dy = -r; dy <= r && start.x < 0; ++dy) {
+                if (wet(at.x + dx, at.y + dy)) start = {at.x + dx, at.y + dy};
+            }
+        }
+    }
+    if (start.x < 0) return out;
+    std::vector<bool> in(water.size(), false);
+    std::vector<GridPoint> stack{start};
+    in[index(start.x, start.y)] = true;
+    while (!stack.empty()) {
+        const GridPoint c = stack.back();
+        stack.pop_back();
+        out.push_back(c);
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int x = c.x + dx, y = c.y + dy;
+                if (!wet(x, y) || in[index(x, y)]) continue;
+                in[index(x, y)] = true;
+                stack.push_back({x, y});
+            }
+        }
+    }
+    return out;
+}
+
+size_t drain_pond(LotArchitecture& arch, const std::vector<float>& own, GridPoint at)
+{
+    const auto corners = pond_at(arch, own, at);
+    if (corners.empty()) return 0;
+    const Array3D& e = arch.elevation;
+    std::vector<float> water = lot_water(arch, own);
+    auto index = [&](int x, int y) { return static_cast<size_t>(y) * static_cast<size_t>(e.width) + static_cast<size_t>(x); };
+    for (const GridPoint& c : corners) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int x = c.x + dx, y = c.y + dy;
+                if (x >= 0 && y >= 0 && x < e.width && y < e.height) water[index(x, y)] = kNoWater;
+            }
+        }
+    }
+    arch.water = std::move(water);
+    return corners.size();
 }
 
 uint16_t intern(StringMap& map, std::string_view value)

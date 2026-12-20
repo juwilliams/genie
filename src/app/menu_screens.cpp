@@ -368,11 +368,19 @@ void LoadingScreen::paint(Painter& painter, int width, int height, double time)
     const float cell = std::floor(side / 3.2f), gap = std::floor(cell * 0.18f);
     const float cx = px + pw / 2, cy = py + ph * 0.2f + side / 2;
     const float t = static_cast<float>(time);
-    int row = 0;
-    for (float ty = py + gap; ty + cell <= py + ph; ty += cell + gap, ++row) {
-        int col = 0;
-        for (float tx = px + gap; tx + cell <= px + pw; tx += cell + gap, ++col) {
-            const float d = std::hypot((tx + cell / 2 - cx) / pw, (ty + cell / 2 - cy) / ph);
+    // As many tiles as fit at about `cell` across, then stretched a little so the
+    // grid fills the panel edge to edge, with the same gap all round.
+    const int cols = std::max(1, static_cast<int>(std::lround((pw - gap) / (cell + gap))));
+    const int rows = std::max(1, static_cast<int>(std::lround((ph - gap) / (cell + gap))));
+    const float tile_w = (pw - gap * static_cast<float>(cols + 1)) / static_cast<float>(cols);
+    const float tile_h = (ph - gap * static_cast<float>(rows + 1)) / static_cast<float>(rows);
+    for (int row = 0; row < rows; ++row) {
+        const float ty = std::floor(py + gap + static_cast<float>(row) * (tile_h + gap));
+        const float th = std::floor(py + gap + static_cast<float>(row) * (tile_h + gap) + tile_h) - ty;
+        for (int col = 0; col < cols; ++col) {
+            const float tx = std::floor(px + gap + static_cast<float>(col) * (tile_w + gap));
+            const float tw = std::floor(px + gap + static_cast<float>(col) * (tile_w + gap) + tile_w) - tx;
+            const float d = std::hypot((tx + tw / 2 - cx) / pw, (ty + th / 2 - cy) / ph);
             float a = std::clamp(46.0f - d * 70.0f, 8.0f, 46.0f);
             // The sweep: a band moving down and across every few seconds.
             const float u = (tx - px) / pw + (ty - py) / ph;
@@ -387,11 +395,11 @@ void LoadingScreen::paint(Painter& painter, int width, int height, double time)
             const auto alpha = static_cast<uint8_t>(std::clamp(a, 0.0f, 200.0f));
             // Lit tiles warm slightly toward white.
             const auto lift = static_cast<uint8_t>(std::clamp(150.0f + flash * 90.0f, 0.0f, 255.0f));
-            renderer->fill_rect({tx, ty, cell, cell}, {lift, 220, 255, alpha});
+            renderer->fill_rect({tx, ty, tw, th}, {lift, 220, 255, alpha});
             if (flash > 0.05f) {
                 // A thin glow around a lit tile.
-                const float g = std::floor(cell * 0.06f) + 1;
-                renderer->fill_rect({tx - g, ty - g, cell + 2 * g, cell + 2 * g},
+                const float g = std::floor(std::min(tw, th) * 0.06f) + 1;
+                renderer->fill_rect({tx - g, ty - g, tw + 2 * g, th + 2 * g},
                     {170, 240, 255, static_cast<uint8_t>(flash * 40.0f)});
             }
         }

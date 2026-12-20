@@ -225,6 +225,11 @@ std::shared_ptr<const Model> ModelLibrary::load_with(const DbpfPackage* local, c
     auto model = std::make_shared<Model>();
     model->name = cres_name;
     model->cutout = cutout_mask(*data);
+    for (const auto& b : c->blocks) {
+        if (b.type == sg::block::DataListExtension && b.name == "EffectsList") {
+            model->effects.insert(model->effects.end(), b.properties.begin(), b.properties.end());
+        }
+    }
     std::string shape_error;
     add_collection(*model, *c, group, Affine{}, 0, shape_error);
     if (model->meshes.empty()) {
@@ -281,6 +286,12 @@ void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Blo
         case sg::block::ShapeRefNode: {
             // A shape node can be a joint too (a door's leaf hung on one).
             const int own = child.bone_id >= 0 && child.bone_id < 1024 ? child.bone_id : joint;
+            // Named, it's a place animations can key from too (a hand on
+            // the espresso machine's steamer lever).
+            if (!child.name.empty()) {
+                model.nodes.try_emplace(lower(child.name), m.transform());
+                model.node_hashes.try_emplace(crc32_mpeg2(child.name), lower(child.name));
+            }
             for (const sg::Ref& shape : child.shapes) {
                 if (const auto key = c.link(shape, group); key && key->type == type_ids::ScenegraphShpe) {
                     std::string e;
@@ -291,7 +302,10 @@ void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Blo
             break;
         }
         case sg::block::TransformNode:
-            if (!child.name.empty()) model.nodes.emplace(lower(child.name), m.transform());
+            if (!child.name.empty()) {
+                model.nodes.emplace(lower(child.name), m.transform());
+                model.node_hashes.emplace(crc32_mpeg2(child.name), lower(child.name));
+            }
             // Shapes under a joint move with it (a door's leaf under its hinge).
             add_tree(model, c, child, group, m, depth + 1, error, child.bone_id >= 0 && child.bone_id < 1024 ? child.bone_id : joint);
             break;

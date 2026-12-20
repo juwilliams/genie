@@ -159,10 +159,17 @@ std::optional<ResourceKey> Element::get_image(std::string_view key) const
     if (!v) return std::nullopt;
     auto parts = split_list(*v);
     if (parts.size() < 2) return std::nullopt;
-    auto g = parse_hex(parts[0]);
-    auto i = parse_hex(parts[1]);
+    // {group,instance}, or with the type first: {type,group,instance} (the
+    // scroll bars' container and thumb pictures are written that way).
+    const size_t at = parts.size() >= 3 ? 1 : 0;
+    auto g = parse_hex(parts[at]);
+    auto i = parse_hex(parts[at + 1]);
     if (!g || !i || (*g == 0 && *i == 0)) return std::nullopt;
-    return ResourceKey{type_ids::Image, *g, *i, 0};
+    uint32_t type = type_ids::Image;
+    if (at == 1) {
+        if (auto t = parse_hex(parts[0])) type = *t;
+    }
+    return ResourceKey{type, *g, *i, 0};
 }
 
 std::optional<StringRef> Element::get_string_ref(std::string_view key) const

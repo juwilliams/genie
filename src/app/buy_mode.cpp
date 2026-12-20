@@ -210,6 +210,9 @@ bool NeighborhoodView::object_in_use(size_t pickable) const
         if (w.activity && w.activity->object == pickable) return true;
         if (w.pending_tree && w.pending_object == pickable) return true;
         if (w.queued && !w.queued->walk && w.queued->object == pickable) return true;
+        for (const Walker::Queued& q : w.later) {
+            if (!q.walk && q.object == pickable) return true;
+        }
     }
     return false;
 }
@@ -242,6 +245,63 @@ int NeighborhoodView::cursor_floor(float nx, float ny, int level, float& x, floa
     const gfx::Vec3 b = to_lot.project(m_inverse_vp.project({cx, cy, 1}));
     if (std::abs(b.z - a.z) < 1e-6f || m_buy_floor.levels() == 0) return -1;
     level = std::clamp(level, m_buy_floor.ground_level(), m_buy_floor.levels() - 1);
+    // Where the ray first passes down through the floor: walked across the
+    // lot in short steps, each crossing narrowed down. (Solving for one floor
+    // height at a time jumps about where heights change, on hills or at a
+    // foundation's edge, and can end up in the air.) Upstairs, open air
+    // counts only when the ray meets no real floor, so a foundation's top is
+    // found under the level's empty plane in front of it.
+    const bool upstairs = level > m_buy_floor.ground_level();
+    auto under = [&](float s) {
+        const float qx = a.x + (b.x - a.x) * s, qy = a.y + (b.y - a.y) * s;
+        return a.z + (b.z - a.z) * s <= m_buy_floor.floor_height(level, qx, qy);
+    };
+    float lo = 0, hi = 1; // the part of the ray over the lot
+    const float bounds[2][2] = {{0, static_cast<float>(m_buy_floor.width())}, {0, static_cast<float>(m_buy_floor.height())}};
+    const float from[2] = {a.x, a.y}, step[2] = {b.x - a.x, b.y - a.y};
+    for (int axis = 0; axis < 2; ++axis) {
+        if (std::abs(step[axis]) < 1e-9f) {
+            if (from[axis] < bounds[axis][0] || from[axis] > bounds[axis][1]) hi = -1;
+            continue;
+        }
+        float t0 = (bounds[axis][0] - from[axis]) / step[axis], t1 = (bounds[axis][1] - from[axis]) / step[axis];
+        if (t0 > t1) std::swap(t0, t1);
+        lo = std::max(lo, t0);
+        hi = std::min(hi, t1);
+    }
+    if (lo < hi) {
+        const float flat = std::hypot(step[0], step[1]) * (hi - lo);
+        const int samples = std::clamp(static_cast<int>(std::ceil(flat / 0.05f)), 1, 20000);
+        std::optional<float> first; // the first crossing, wherever it is
+        float prev = lo;
+        bool was_under = under(lo);
+        if (was_under) first = lo;
+        for (int i = 1; i <= samples; ++i) {
+            const float s = lo + (hi - lo) * static_cast<float>(i) / static_cast<float>(samples);
+            const bool now_under = under(s);
+            if (now_under && !was_under) {
+                float above = prev, in = s;
+                for (int k = 0; k < 20; ++k) {
+                    const float mid = (above + in) / 2;
+                    (under(mid) ? in : above) = mid;
+                }
+                if (!first) first = in;
+                const float hx = a.x + (b.x - a.x) * in, hy = a.y + (b.y - a.y) * in;
+                const bool real = m_buy_floor.walkable(level, static_cast<int>(std::floor(hx)), static_cast<int>(std::floor(hy)));
+                if (!upstairs || real) {
+                    first = in;
+                    break;
+                }
+            }
+            was_under = now_under;
+            prev = s;
+        }
+        if (first) {
+            x = a.x + (b.x - a.x) * *first;
+            y = a.y + (b.y - a.y) * *first;
+            return level;
+        }
+    }
     float px = (a.x + b.x) / 2, py = (a.y + b.y) / 2, t = -1;
     for (int k = 0; k < 3; ++k) {
         const float z = m_buy_floor.floor_height(level, px, py);
@@ -321,8 +381,12 @@ void NeighborhoodView::update_purchase()
         h.on_lot = false;
         return;
     }
-    // Dragging with the button held turns it to face the cursor, where it stays.
-    // (What goes on a wall faces out from it, so it isn't turned that way.)
+    // Dragging with the button held turns it to face the way the mouse
+    // went from where the button went down, where it stays. (Measured from
+    // the object's own middle instead, a click a little off it, or on the
+    // far end of a bed, turned it round as it was put down.) What goes on a
+    // wall faces out from it, so it isn't turned that way.
+    if (!m_buy_rotating) m_buy_cursor = {px, py};
     if (m_buy_rotating && !h.on_wall) {
         const float dx = px - m_buy_anchor[0], dy = py - m_buy_anchor[1];
         if (dx * dx + dy * dy > 0.25f) {
@@ -353,6 +417,9 @@ void NeighborhoodView::update_purchase()
     const gfx::Mat4 at = placement(h.x, h.y, h.z, h.quarter);
     std::copy(at.m, at.m + 16, f.transform);
     h.tiles = LotWalkMap::covered_tiles(f);
+    if (lower(h.resource).find("staircasestraight") != std::string::npos && held_stairs_short(h)) {
+        h.tiles = {{static_cast<int>(std::floor(h.x)), static_cast<int>(std::floor(h.y))}};
+    }
 }
 
 bool NeighborhoodView::placement_ok(const BuyHeld& h, std::string& why) const
@@ -363,7 +430,11 @@ bool NeighborhoodView::placement_ok(const BuyHeld& h, std::string& why) const
     f.min[0] = h.outline[0], f.min[1] = h.outline[1], f.max[0] = h.outline[2], f.max[1] = h.outline[3];
     const gfx::Mat4 local = placement(h.x, h.y, h.z, h.quarter);
     std::copy(local.m, local.m + 16, f.transform);
-    const auto tiles = LotWalkMap::covered_tiles(f);
+    auto tiles = LotWalkMap::covered_tiles(f);
+    // Short steps up to a foundation or deck take only their own tile.
+    if (lower(h.resource).find("staircasestraight") != std::string::npos && held_stairs_short(h)) {
+        tiles = {{static_cast<int>(std::floor(h.x)), static_cast<int>(std::floor(h.y))}};
+    }
     std::set<std::pair<int, int>> mine;
     for (const auto& t : tiles) {
         if (t[0] < 0 || t[1] < 0 || t[0] >= m_buy_floor.width() || t[1] >= m_buy_floor.height()) {
@@ -379,6 +450,7 @@ bool NeighborhoodView::placement_ok(const BuyHeld& h, std::string& why) const
     }
     if (h.on_wall && is_opening_name(h.resource)) return opening_ok(h, why);
     if (lower(h.resource).find("staircasestraight") != std::string::npos && !stairs_ok(h, why)) return false;
+    if (is_pool_part(h.resource) && !pool_part_ok(h, why)) return false;
     if (h.on_wall) {
         // Hung on the wall behind it: half a tile back from its middle.
         const float yaw = static_cast<float>(h.quarter) * kPi / 2;
@@ -524,11 +596,16 @@ bool NeighborhoodView::place_purchase()
         for (const auto& [id, o] : m_vm_objects) object_id = std::max<int16_t>(object_id, static_cast<int16_t>(id + 1));
         for (const auto& b : m_lot_bought[lot.id]) object_id = std::max<int16_t>(object_id, static_cast<int16_t>(b.object_id + 1));
         pickables.push_back({offset, h.resource, local, static_cast<uint16_t>(object_id)});
-        // Stairs are walked over (sync_stairs), not around.
-        if (h.footprint && lower(h.resource).find("staircase") == std::string::npos) walk.objects.push_back(footprint_for(local));
+        // Stairs are walked over (sync_stairs), not around; doors and gates
+        // through (sync_openings gives them their way across the wall), and
+        // windows stand in a wall, as the lot's own do.
+        if (h.footprint && lower(h.resource).find("staircase") == std::string::npos && !is_opening_name(h.resource)) {
+            walk.objects.push_back(footprint_for(local));
+        }
         m_lot_bought[lot.id].push_back({offset, h.guid, object_id});
         add_bought_vm_object(h.guid, object_id);
         if (m_lot_funds) *m_lot_funds -= h.price;
+        want_bought(h.guid, h.price);
         buy_sound("ui_object_buy");
         m_buy_session.insert(pickables.size() - 1);
         log::info("Bought {} for §{} at ({:.1f}, {:.1f}) on level {}{}", h.name, h.price, h.x, h.y, h.level,
@@ -741,7 +818,7 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
         if (m_buy_held && m_buy_held->on_lot) {
             // Holding the button down and dragging turns it before it's put down.
             m_buy_rotating = true;
-            m_buy_anchor = {m_buy_held->x, m_buy_held->y};
+            m_buy_anchor = m_buy_cursor;
         }
         m_drag = 0;
         m_rotating = true;
@@ -771,7 +848,9 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
             h.pickable = *k;
             h.resource = p.resource;
             h.name = p.resource;
-            h.model = instance < m_instances.size() ? m_instances[instance].model : model_id(p.resource + "_cres");
+            // Stairs are picked up whole, whatever length they were.
+            const bool stairs = lower(p.resource).find("staircasestraight") != std::string::npos;
+            h.model = instance < m_instances.size() && !stairs ? m_instances[instance].model : model_id(p.resource + "_cres");
             h.quarter = quarter_of(std::atan2(p.local.m[1], p.local.m[0]));
             h.x = p.local.m[12];
             h.y = p.local.m[13];
@@ -810,7 +889,12 @@ void NeighborhoodView::draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& l
         }
     }
     // The object itself: lit where it can go, red where it can't.
-    gfx::ModelInstance ghost{h.model, m_lot_world * placement(h.x, h.y, h.z, h.quarter)};
+    // Stairs held against a foundation or deck show as the short steps they'd be.
+    int model = h.model;
+    if (lower(h.resource).find("staircasestraight") != std::string::npos && held_stairs_short(h)) {
+        model = short_stairs_model(h.resource);
+    }
+    gfx::ModelInstance ghost{model, m_lot_world * placement(h.x, h.y, h.z, h.quarter)};
     ghost.highlight = h.valid ? 0.35f : -0.8f;
     draw.push_back(ghost);
     m_model_renderer.draw(vp, draw, light, lamps);

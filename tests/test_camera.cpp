@@ -390,3 +390,118 @@ TEST_CASE("a camera shot glides from its start to its end, then hands back to th
     rig.update(0.1f, none);
     CHECK(!rig.in_shot() && std::abs(rig.camera().distance - d) < 0.5f);
 }
+
+TEST_CASE("a standing wall's end over a cut one's corner shows its outside covering")
+{
+    // Paper outside the room, plaster in it; the y = 1 wall cut down, the
+    // x = 1 wall standing: the standing wall's square end, over the corner
+    // where the cut wall's outside face runs on, is papered like outside.
+    LotArchitecture arch = room_lot();
+    arch.wall_map.entries = {{1, "outside"}, {2, "inside"}};
+    arch.wall_layer.walls[7] = WallLayer::Entry{7, WallLayer::Normal, 1, 2};
+    const auto meshes = build_walls(arch, [](const std::string& v) { return v; }, {}, nullptr, [](size_t l) {
+        if (l == 0) return WallHeights{kWallStubHeight, kWallStubHeight};
+        return l == 3 ? WallHeights{} : WallHeights{0, 0};
+    });
+    size_t inside = 0, outside = 0;
+    for (const auto& g : meshes) {
+        for (size_t v = 0; v + 8 <= g.vertices.size(); v += 8) {
+            const float* p = &g.vertices[v];
+            // The end: facing along y, across the corner at y = 1 - thickness, above the cut wall.
+            if (std::abs(p[4]) < 0.9f || std::abs(p[1] - (1 - kWallThickness)) > 1e-3f || p[2] < kWallStubHeight + 0.01f) continue;
+            if (p[0] < 1 - kWallThickness - 1e-3f || p[0] > 1 + kWallThickness + 1e-3f) continue;
+            if (g.material == "inside") ++inside;
+            if (g.material == "outside") ++outside;
+        }
+    }
+    CHECK(outside > 0);
+    CHECK(inside == 0);
+}
+
+TEST_CASE("a cut wall meets a standing one in a square corner, its slope falling alike on both faces")
+{
+    // Line 0 (y = 1, from x = 1 to 3) slopes from full height at its start
+    // down to the stub; it meets the x = 1 and x = 3 walls in mitred corners.
+    const LotArchitecture arch = room_lot();
+    auto name = [](const std::string& v) { return v; };
+    const auto meshes = build_walls(arch, name, {}, nullptr, [](size_t l) {
+        if (l == 0) return WallHeights{kWallHeight, kWallStubHeight};
+        return l == 3 ? WallHeights{} : WallHeights{0, 0};
+    });
+    // The slope runs between the inner faces' ends: 1.15 to 2.85.
+    auto expected = [](float x) {
+        const float t = std::clamp((x - (1 + kWallThickness)) / (2 - 2 * kWallThickness), 0.0f, 1.0f);
+        return kWallHeight + (kWallStubHeight - kWallHeight) * t;
+    };
+    size_t checked = 0;
+    bool all_match = true;
+    for (const auto& g : meshes) {
+        if (g.material == kWallTopMaterial) continue;
+        for (size_t v = 0; v + 8 <= g.vertices.size(); v += 8) {
+            const float* p = &g.vertices[v];
+            if (std::abs(p[4]) < 0.9f || std::abs(std::abs(p[1] - 1) - kWallThickness) > 1e-3f || p[2] < 0.01f) continue;
+            ++checked;
+            if (std::abs(p[2] - expected(p[0])) > 1e-3f) all_match = false;
+        }
+    }
+    CHECK(checked >= 6);
+    CHECK(all_match);
+    // The corner at (1, 1) is square: the standing x = 1 wall reaches over
+    // the whole corner, both its faces out to y = 1 - thickness, and both
+    // faces of the cut wall start at its face, x = 1 + thickness.
+    // (Built with the cut wall flat, so its top corners stand apart from the
+    // standing wall's end, which runs the full height.)
+    const auto flat = build_walls(arch, name, {}, nullptr, [](size_t l) {
+        if (l == 0) return WallHeights{kWallStubHeight, kWallStubHeight};
+        return l == 3 ? WallHeights{} : WallHeights{0, 0};
+    });
+    float stand_min[2] = {9, 9}, cut_min[2] = {9, 9};
+    for (const auto& g : flat) {
+        if (g.material == kWallTopMaterial) continue;
+        for (size_t v = 0; v + 8 <= g.vertices.size(); v += 8) {
+            const float* p = &g.vertices[v];
+            if (std::abs(p[3]) > 0.9f && std::abs(p[0] - 1) < 0.2f) {
+                const int side = p[0] < 1 ? 0 : 1;
+                stand_min[side] = std::min(stand_min[side], p[1]);
+            }
+            if (std::abs(p[4]) > 0.9f && std::abs(p[1] - 1) < 0.2f && p[2] > 0.01f && p[2] < kWallStubHeight + 0.01f) {
+                const int side = p[1] < 1 ? 0 : 1;
+                cut_min[side] = std::min(cut_min[side], p[0]);
+            }
+        }
+    }
+    CHECK(std::abs(stand_min[0] - (1 - kWallThickness)) < 1e-4f && std::abs(stand_min[1] - (1 - kWallThickness)) < 1e-4f);
+    CHECK(std::abs(cut_min[0] - (1 + kWallThickness)) < 1e-4f && std::abs(cut_min[1] - (1 + kWallThickness)) < 1e-4f);
+}
+
+TEST_CASE("cutaway drops the walls between the camera and each room's middle, keeping the back walls")
+{
+    LotArchitecture arch = room_lot();
+    // The room (id 1) lies right of every line, outdoors (0) on the left.
+    for (auto& line : arch.wall_graph.lines) line.room1 = 0, line.room2 = 1;
+    // Looking straight along y: only the wall nearest the camera drops; the
+    // side walls run along the view and stay, with the back wall.
+    std::vector<bool> cut = cutaway_walls(arch, 0, 1);
+    CHECK(cut.size() == 4);
+    CHECK(!cut[0] && !cut[1] && cut[2] && !cut[3]);
+    // From a diagonal, the two walls in front of the room.
+    cut = cutaway_walls(arch, 0.7071f, 0.7071f);
+    CHECK(!cut[0] && cut[1] && cut[2] && !cut[3]);
+
+    // Two rooms side by side, split by a wall at x = 3: each room drops the
+    // walls on its camera side, so the shared wall drops for the left room.
+    LotArchitecture two = room_lot(6);
+    for (int x = 1; x < 5; ++x) {
+        for (int y = 1; y < 3; ++y) {
+            for (int k = 0; k < 4; ++k) two.floor_patterns.data[((static_cast<size_t>(x) * 6 + y) * 8) + k * 2] = 1;
+        }
+    }
+    two.wall_graph.positions = {{1, 1, 1, 0}, {2, 3, 1, 0}, {3, 5, 1, 0}, {4, 5, 3, 0}, {5, 3, 3, 0}, {6, 1, 3, 0}};
+    two.wall_graph.lines = {{7, 1, 0, 2, 1}, {7, 2, 0, 3, 2}, {7, 3, 0, 4, 2}, {7, 4, 0, 5, 2}, {7, 5, 0, 6, 1},
+                            {7, 6, 0, 1, 1}, {7, 2, 2, 5, 1}};
+    cut = cutaway_walls(two, 1, 0);
+    CHECK(cut.size() == 7);
+    CHECK(cut[2] && cut[6]);              // the front wall and the shared one
+    CHECK(!cut[5]);                       // the back wall
+    CHECK(!cut[0] && !cut[1] && !cut[3] && !cut[4]); // walls along the view
+}

@@ -65,6 +65,10 @@ struct CreatedFamily {
         int aspiration = 0, zodiac = 0;
         std::array<int, 5> personality{};
         std::vector<uint8_t> portrait; // 64x64 RGBA head shot, see-through around it
+        // The Sim as Create a Sim built it (face shaped, dressed), with the
+        // rig that poses it: the body it moves onto a lot with.
+        std::shared_ptr<const Model> body;
+        std::shared_ptr<const SimRig> rig;
     };
     std::vector<Member> members;
     struct Relation {
@@ -81,6 +85,8 @@ public:
 
     void set_sound_handler(ui::View::SoundHandler handler) { m_sound = std::move(handler); }
     bool load(std::string& error);
+    // The options' Reflections; off, the mirror is plain glass.
+    void set_reflections(bool on) { m_reflections = on; }
     bool loaded() const { return m_loaded; }
 
     // Starts a new household with one new Sim.
@@ -166,22 +172,33 @@ private:
     std::vector<FaceArchetype> m_face_archetypes;
     void load_face_archetypes();
     void set_face(const std::string& face);
-    // Step 4: what's worn over the face. Glasses and facial hair are meshes
-    // (the game's mesh overlays); makeup, eyebrows and stubble are painted
-    // onto the face's texture, which genie doesn't do yet.
+    // Step 4: what's worn over the face. Glasses and some facial hair are
+    // meshes (the game's mesh overlays); eyebrows, makeup, stubble and the
+    // rest of the facial hair are painted onto the face's texture (texture
+    // overlays). Each is worn in a category, one at a time ("brows",
+    // "lipstick", ...); each category also has an entry with no key: none.
     struct Overlay {
         std::string name;
         ResourceKey key;
         uint32_t ages = 0, genders = 0, subtype = 0;
         int hair_tone = 0; // 0 for any
+        std::string category;
     };
     std::vector<Overlay> m_overlays;
     void load_overlays();
-    int m_cosmetics_tab = 1; // the step 4 tab: its button's id less 0x6c6e0000 (1 glasses, 5 facial hair)
+    int no_overlay(const std::string& category) const; // its none entry, -1 if none
+    // Fits the Sim's painted and worn face overlays to it: eyebrows always,
+    // in the hair's tone (and stubble and facial hair too), and none it's
+    // too young or old for.
+    void fit_overlays(CasSim& s) const;
+    bool overlay_fits(const Overlay& o, const CasSim& s) const;
+    int m_cosmetics_tab = 1; // the step 4 tab: its button's id less 0x6c6e0000 (0 eyebrows, 1 glasses, 2 makeup, 3 costume, 4 stubble, 5 facial hair)
     Grid m_overlay_grid;
+    // The makeup tab's rows: eyeshadow, eyeliner, blush and lipstick.
+    std::array<Grid, 4> m_makeup_grids;
+    std::array<ui::Element*, 4> m_makeup_rows{};
     void fill_overlay_grid();
     void wear_overlay(int overlay);
-    static const char* overlay_category(uint32_t subtype) { return subtype == 0 ? "facialhair" : "glasses"; }
     void fill_clothing_grid();
     void draw_grid(Grid& grid);
     int grid_cell_at(const Grid& grid, float x, float y) const;
@@ -203,6 +220,24 @@ private:
     std::string m_face_thumbs_for; // the Sim they show
     const gfx::Texture* face_thumbnail(const std::string& face);
     std::unique_ptr<gfx::ModelRenderer> m_thumb_renderer;
+    // The pictures' models are put together on a thread of their own (from
+    // its own copies of the parts' caches), so the studio keeps moving while
+    // a bin fills; only the picture itself is drawn here, a few a frame.
+    struct ThumbJob {
+        SimLook look;
+        ResourceKey part;     // a part's picture, or
+        std::string face;     // a face or makeup picture (by m_face_thumbs' key)
+        uint64_t generation = 0; // the Sim the face pictures were for
+        std::shared_ptr<const Animation> idle; // stood in its first frame, as the Sim stands
+        bool head = false;
+        int tall = 0;
+    };
+    struct ThumbWorker;
+    std::unique_ptr<ThumbWorker> m_thumb_worker;
+    std::deque<std::pair<ThumbJob, std::shared_ptr<const Model>>> m_thumb_built; // waiting to be drawn
+    uint64_t m_face_generation = 0;
+    void submit_thumb(ThumbJob job);
+    void finish_thumb(const ThumbJob& job, const Model* model);
 
     void load_studio();
     void load_cameras();
@@ -262,6 +297,7 @@ private:
         bool failed = false;
     } m_mirror;
     bool prepare_mirror(int width, int height);
+    bool m_reflections = true; // the options' Reflections: the mirror shows the Sim
     void release_mirror();
     void draw_mirror_glass(const gfx::Mat4& vp, int width, int height);
     // `eye` is the camera, in the space instances are drawn in.
@@ -289,10 +325,30 @@ private:
         // the face layout, for shaping the face again.
         std::map<size_t, std::vector<float>> plain_positions, plain_normals;
         std::map<size_t, std::vector<int32_t>> face_layout;
+        // The things its idles hold (a teddy bear, a book, juggling
+        // balls), each its own posed copy, by the object's resource name.
+        struct Prop {
+            int model = -1;
+            Model posed;
+        };
+        std::map<std::string, Prop> props;
     };
     std::vector<Visual> m_visuals; // by household member
     void build_visual(size_t member);
     void pose(size_t member, float yaw, const gfx::Vec3& at, float time, std::vector<gfx::ModelInstance>& out);
+    // An object an idle shows: its model in the rest pose and its skeleton,
+    // by resource name ("teddyBear"); null when the game has none.
+    struct PropSource {
+        std::shared_ptr<const Model> rest;
+        SimSkeleton skeleton;
+    };
+    std::unordered_map<std::string, std::shared_ptr<const PropSource>> m_prop_sources;
+    const PropSource* prop_source(const std::string& resource);
+    // Shows what the playing idle holds at `tick`, as its events snap the
+    // objects to the Sim's hand or body and their own animations move them.
+    void show_props(Visual& v, float tick, const std::vector<SimTransform>& world, const gfx::Mat4& placed,
+        std::vector<gfx::ModelInstance>& out);
+    void drop_props(Visual& v);
     // A Create a Sim animation for the rig's age and gender: `stem` as in
     // "idle-neat" for "a-cas-idle-neat-f_anim". Null when the age has none.
     std::shared_ptr<const Animation> cas_animation(const SimRig& rig, std::string_view stem);

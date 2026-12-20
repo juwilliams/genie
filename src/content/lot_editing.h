@@ -3,6 +3,7 @@
 #include "content/lot_architecture.h"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -140,6 +141,63 @@ int wall_side_facing(const LotArchitecture& arch, size_t line, float x, float y)
 // Levels the ground for what's built on it, as the game does: the corners
 // (tile corners on `level`) are set to `height`. Returns how many changed.
 size_t flatten(LotArchitecture& arch, int level, const std::vector<GridPoint>& corners, float height);
+// Foundations and decks: platforms that lift the floor over the ground
+// (deckfoundations.txt). The floor on them is the level over the ground,
+// its corners kPlatformHeight up (the levels above follow), with their skirt
+// (walls of type WallLayer::Foundation or WallLayer::Deck on the ground) round them.
+inline constexpr float kPlatformHeight = 0.75f;
+struct PlatformStyle {
+    int32_t wall_type;      // the skirt's WallLayer type
+    std::string_view wall;  // its covering
+    std::string_view floor; // the floor on top
+};
+inline constexpr PlatformStyle kFoundation{WallLayer::Foundation, "foundationbrick", "plywoodFoundation"};
+inline constexpr PlatformStyle kDeck{WallLayer::Deck, "deckredwood", "deckDarkRedwood"};
+// Whether a tile stands on a foundation or deck.
+bool platform_tile(const LotArchitecture& arch, int x, int y);
+// Raises a foundation or deck over a rectangle of tiles (inclusive): every
+// tile buildable ground with no wall on or in it and no platform yet. Its
+// top is flat, kPlatformHeight over the highest ground under it; joined to
+// platforms beside it, with no skirt between. Returns how many tiles it
+// covers (0: nothing, or `why` says what's in the way).
+size_t add_platform(LotArchitecture& arch, int x0, int y0, int x1, int y1, const PlatformStyle& style, std::string* why = nullptr);
+// Takes the foundation or deck off the tiles of a rectangle that have
+// nothing built on them; returns how many tiles came down.
+size_t remove_platform(LotArchitecture& arch, int x0, int y0, int x1, int y1, std::string* why = nullptr);
+
+// Steps up to a foundation or deck. A straight staircase on the ground at
+// (x, y), climbing toward (dx, dy), whose next tile that way is a platform
+// climbs only to it, as the game builds it: four steps, each kStepRise high,
+// on its one tile.
+inline constexpr float kStepRise = 0.1875f;
+inline constexpr int kShortSteps = 4;
+bool short_stairs_at(const LotArchitecture& arch, int level, int x, int y, int dx, int dy);
+
+// Pools: tiles dug a level down into the ground, as the game keeps them: the
+// pool's own floor on the level under the ground (a basement level is added
+// when the lot has none), pool walls round it there, and no ground over it.
+inline constexpr std::string_view kPoolFloor = "floor_poolroundedlipblue";
+inline constexpr std::string_view kPoolWall = "wall_poolroundedlipblue";
+bool pool_tile(const LotArchitecture& arch, int x, int y);
+// Adds a level under all the others (the lot's levels keep their heights;
+// their indices go up by one).
+void add_basement(LotArchitecture& arch);
+// Digs out the tiles x0..x1, y0..y1 (open, flat ground) as pool, joining
+// any pool beside them. Returns the tiles dug, or 0 with `why`.
+size_t add_pool(LotArchitecture& arch, int x0, int y0, int x1, int y1, std::string* why = nullptr);
+// Fills in the pool tiles among them. Returns the tiles filled.
+size_t remove_pool(LotArchitecture& arch, int x0, int y0, int x1, int y1);
+
+// Terrain paints: a brush stroke through `points` (lot space, tiles) lays
+// `texture` over the ground, full inside kPaintRadius of the line and fading
+// out past it, over any other paint there; `erase` rubs every paint off
+// instead, down to the lot's base ground. The first stroke starts from the
+// lot's own paints (`own`). Returns the coverage points changed.
+// `radius` is the brush's: kPaintRadius is the medium one.
+inline constexpr float kPaintRadius = 1.0f, kPaintFade = 0.5f;
+size_t paint_ground(LotArchitecture& arch, const GroundPaint& own, std::string_view texture, const std::vector<std::array<float, 2>>& points,
+    bool erase, float radius = kPaintRadius);
+
 // Roofs. The pitch new roofs get (RoofEntry::angle: rise per half tile).
 inline constexpr float kRoofAngle = 0.5f;
 // Puts a roof of `type` (RoofEntry::Type) over the rectangle between two
@@ -162,6 +220,24 @@ inline constexpr float kTerrainStep = 0.25f;
 std::vector<GridPoint> sculptable_corners(const LotArchitecture& arch, GridPoint a, GridPoint b);
 // Moves the ground's corners up (or down) by `delta`. Returns how many moved.
 size_t raise_ground(LotArchitecture& arch, const std::vector<GridPoint>& corners, float delta);
+// Smooths the ground at the corners: each comes to the mean of itself and
+// the four corners beside it. Returns how many moved.
+size_t smooth_ground(LotArchitecture& arch, const std::vector<GridPoint>& corners);
+
+// Ponds (the Water Tool). The lot's water levels as they now are: Build
+// mode's, or else the lot's own (`own`, from LotGround; empty if it has none).
+inline constexpr float kNoWater = -1000.0f;
+std::vector<float> lot_water(const LotArchitecture& arch, const std::vector<float>& own);
+// The pond the ground around `at` would hold: the corners it would cover,
+// up to `level`, the height where the water would spill out (over the lot's
+// edge, or onto something built). Empty, with `why`, when the ground there
+// is built on or doesn't dip.
+std::vector<GridPoint> pond_corners(const LotArchitecture& arch, GridPoint at, float* level = nullptr, std::string* why = nullptr);
+// Fills that pond. Returns the corners it covers that were dry.
+size_t fill_pond(LotArchitecture& arch, const std::vector<float>& own, GridPoint at, std::string* why = nullptr);
+// The corners of the pond at `at` (or beside it), and drains it. Returns how many.
+std::vector<GridPoint> pond_at(const LotArchitecture& arch, const std::vector<float>& own, GridPoint at);
+size_t drain_pond(LotArchitecture& arch, const std::vector<float>& own, GridPoint at);
 // The corners a run of walls, or a rectangle of floor tiles (inclusive), stands on.
 std::vector<GridPoint> run_corners(GridPoint a, GridPoint b);
 std::vector<GridPoint> tile_corners(int x0, int y0, int x1, int y1);

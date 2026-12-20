@@ -1,9 +1,12 @@
 #include "test_framework.h"
+#include <cmath>
 #include <cstring>
 
 #include "content/dbpf.h"
 #include "content/lot_editing.h"
 #include "content/lot_roof.h"
+#include "content/lot_terrain.h"
+#include "content/lot_walkmap.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -442,6 +445,65 @@ TEST_CASE("build: roofs sit on the walls, with gables under them")
     for (size_t l = 0; l < arch.wall_graph.lines.size(); ++l) CHECK(wall_line_type(arch, l) != WallLayer::Roof);
 }
 
+TEST_CASE("build: a roof's edge bands face out, so the eaves are closed")
+{
+    // The renderer draws the trim and edge bands one-sided, so a band facing
+    // into the roof would leave a gap showing the roof's underside.
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    for (const auto& [a, b] : room_outline({2, 2}, {5, 8})) add_walls(arch, 0, a, b);
+    for (RoofEntry::Type type : {RoofEntry::LongGable, RoofEntry::Hip}) {
+        arch.roofs.clear();
+        CHECK(add_roof(arch, 0, {2, 2}, {5, 8}, type, 0x0CDCC049));
+        const RoofCollection roofs(arch.roofs, arch.elevation, arch.base_floor);
+        LotMesh top{"top", {}, {}}, edges{"edges", {}, {}}, trim{"trim", {}, {}}, under{"under", {}, {}};
+        roofs.build(top, edges, trim, under);
+        for (const LotMesh* m : {&edges, &trim}) {
+            CHECK(!m->indices.empty());
+            size_t outward = 0, inward = 0;
+            for (size_t i = 0; i + 2 < m->indices.size(); i += 3) {
+                float cx = 0, cy = 0;
+                for (int k = 0; k < 3; ++k) {
+                    cx += m->vertices[m->indices[i + k] * 8] / 3;
+                    cy += m->vertices[m->indices[i + k] * 8 + 1] / 3;
+                }
+                if (cx > 2 && cx < 5 && cy > 2 && cy < 8) continue; // ridges, over the room
+                const float* v = &m->vertices[m->indices[i] * 8];
+                const float d = v[3] * (cx - 3.5f) + v[4] * (cy - 5.0f);
+                if (d > 0.25f) ++outward;
+                else if (d < -0.25f) ++inward;
+            }
+            CHECK(outward > 0);
+            CHECK(inward == 0);
+        }
+    }
+}
+
+TEST_CASE("build: a cut-away wall's covering stays level where it rises to a corner")
+{
+    // Bottom-anchored wallpaper on a lowered wall: v = 1 - height / wall height
+    // at every corner of the faces, also where the cut slopes up to a corner.
+    LotArchitecture arch = empty_lot(20, 20, 2);
+    for (const auto& [a, b] : room_outline({4, 4}, {9, 12})) add_walls(arch, 0, a, b);
+    update_rooms(arch);
+    const std::vector<WallHeights> heights = cutaway_heights(arch, -30, -30);
+    size_t sloped = 0;
+    for (const WallHeights& h : heights) sloped += h.from != h.to && (h.from > 0 || h.to > 0);
+    CHECK(sloped > 0);
+    const auto meshes = build_walls(arch, [](const std::string& s) { return s; }, {}, nullptr,
+        [&](size_t l) { return l < heights.size() ? heights[l] : WallHeights{}; });
+    size_t off = 0, faces = 0;
+    for (const LotMesh& m : meshes) {
+        for (size_t i = 0; i + 8 <= m.vertices.size(); i += 8) {
+            if (std::abs(m.vertices[i + 5]) > 0.5f) continue; // tops
+            ++faces;
+            const float z = m.vertices[i + 2] - arch.elevation.f32(0, 0, 0), v = m.vertices[i + 7];
+            if (std::abs((1 - v) * kWallHeight - z) > 0.01f) ++off;
+        }
+    }
+    CHECK(faces > 0);
+    CHECK(off == 0);
+}
+
 TEST_CASE("build: a roof upstairs sits on the upper walls")
 {
     LotArchitecture arch = empty_lot(12, 12, 2);
@@ -455,4 +517,178 @@ TEST_CASE("build: a roof upstairs sits on the upper walls")
             CHECK(h >= 6.0f);
         }
     }
+}
+
+TEST_CASE("build: foundations lift the floor, with a skirt round them")
+{
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    std::string why;
+    CHECK(add_platform(arch, 2, 2, 4, 3, kFoundation, &why) == 6);
+    CHECK(arch.elevation.depth == 2);
+    CHECK(platform_tile(arch, 3, 3));
+    CHECK(!platform_tile(arch, 5, 3));
+    CHECK(std::abs(arch.elevation.f32(1, 3, 3) - kPlatformHeight) < 1e-6f);
+    CHECK(floor_at(arch, 1, 2, 2) == kFoundation.floor);
+    // Ten skirt segments round a 3 x 2 block, on the ground.
+    CHECK(arch.wall_graph.lines.size() == 10);
+    CHECK(wall_line_type(arch, 0) == WallLayer::Foundation);
+    // Building on it: walls and floor on the level it lifts.
+    CHECK(add_walls(arch, 1, {2, 2}, {4, 2}) == 2);
+    CHECK(buildable_tiles(arch, 1).tile(4, 3));
+    // Nothing goes over walls, or on it twice.
+    CHECK(add_platform(arch, 4, 3, 6, 6, kDeck, &why) == 0);
+    // A deck beside it joins it: no skirt between.
+    CHECK(add_platform(arch, 5, 2, 6, 3, kDeck, &why) == 4);
+    CHECK(find_wall(arch, 0, {5, 2}, {5, 4}) < 0);
+    CHECK(find_wall(arch, 0, {5, 2}, {5, 3}) < 0);
+    CHECK(wall_line_type(arch, static_cast<size_t>(find_wall(arch, 0, {7, 2}, {7, 3}))) == WallLayer::Deck);
+    // Taking the deck off puts the foundation's side back; under walls it stays.
+    CHECK(remove_platform(arch, 5, 2, 6, 3) == 4);
+    CHECK(find_wall(arch, 0, {5, 2}, {5, 3}) >= 0);
+    CHECK(remove_platform(arch, 2, 2, 4, 3, &why) == 3);
+    CHECK(!why.empty());
+    CHECK(platform_tile(arch, 2, 2));
+    CHECK(!platform_tile(arch, 4, 3));
+    CHECK(std::abs(arch.elevation.f32(1, 7, 3) - 3.0f) < 1e-6f);
+    // The ground under it doesn't move.
+    CHECK(sculptable_corners(arch, {3, 3}, {3, 3}).empty());
+}
+
+TEST_CASE("build: pools are dug a level down, walled round and filled with water")
+{
+    LotArchitecture arch = empty_lot(12, 12, 1);
+    CHECK(add_walls(arch, 0, {1, 1}, {1, 4}) == 3);
+    std::string why;
+    // The lot had no level under the ground: one is added, and the wall keeps its place.
+    CHECK(add_pool(arch, 3, 3, 5, 4, &why) == 6);
+    CHECK(arch.base_floor == -1);
+    CHECK(arch.elevation.depth == 2);
+    CHECK(std::abs(arch.elevation.f32(0, 4, 4) + 3.0f) < 1e-6f);
+    CHECK(find_wall(arch, 1, {1, 1}, {1, 2}) >= 0);
+    CHECK(pool_tile(arch, 3, 3) && pool_tile(arch, 5, 4) && !pool_tile(arch, 6, 4));
+    auto pool_walls = [&] {
+        size_t n = 0;
+        for (size_t i = 0; i < arch.wall_graph.lines.size(); ++i) n += wall_line_type(arch, i) == WallLayer::Pool && wall_line_level(arch, i) == 0;
+        return n;
+    };
+    CHECK(pool_walls() == 10);
+    // Dug beside it, it joins: one pool, walled round the outside.
+    CHECK(add_pool(arch, 6, 3, 6, 4) == 2);
+    CHECK(pool_walls() == 12);
+    CHECK(remove_pool(arch, 6, 0, 6, 9) == 2);
+    CHECK(pool_walls() == 10);
+    // Nothing is built over it, the ground round it holds, and it has water.
+    CHECK(!buildable_tiles(arch, 1).tile(4, 3));
+    CHECK(sculptable_corners(arch, {4, 4}, {4, 4}).empty());
+    CHECK(!build_water(arch, LotGround{}).indices.empty());
+    // Not across walls; sloping ground is levelled for it.
+    CHECK(add_pool(arch, 0, 2, 2, 2, &why) == 0);
+    CHECK(!why.empty());
+    CHECK(raise_ground(arch, {{9, 9}}, 0.5f) == 1);
+    CHECK(add_pool(arch, 8, 8, 9, 9, &why) == 4);
+    CHECK(std::abs(corner_height(arch, 1, {9, 9})) < 1e-6f);
+}
+
+TEST_CASE("build: terrain paint brushes a ground cover on, and rubs it off")
+{
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    GroundPaint own;
+    own.textures = {"terrain-grass-a-paint"};
+    own.mask_width = own.mask_height = 41;
+    own.masks.assign(1, std::vector<uint8_t>(41 * 41, 255)); // all grass
+    auto at = [&](size_t paint, float x, float y) {
+        return arch.painted->masks[paint][static_cast<size_t>(std::lround(y * 4)) * 41 + static_cast<size_t>(std::lround(x * 4))];
+    };
+    CHECK(paint_ground(arch, own, "terrain-cover-b-paint", {{{3, 5}}, {{6, 5}}}, false) > 0);
+    CHECK(arch.painted.has_value());
+    if (!arch.painted) return;
+    CHECK(arch.painted->textures.size() == 2);
+    // Dirt along the stroke, over the grass, which is gone there.
+    CHECK(at(1, 4.5f, 5) == 255 && at(0, 4.5f, 5) == 0);
+    // Faded at its edge, and none beyond.
+    CHECK(at(1, 4.5f, 6.25f) > 0 && at(1, 4.5f, 6.25f) < 255);
+    CHECK(at(1, 4.5f, 7) == 0 && at(0, 4.5f, 7) == 255);
+    // Rubbing off leaves the base ground.
+    CHECK(paint_ground(arch, own, "", {{{4.5f, 5}}}, true) > 0);
+    CHECK(at(1, 4.5f, 5) == 0 && at(0, 4.5f, 5) == 0);
+    CHECK(arch.painted->textures.size() == 2);
+}
+
+TEST_CASE("build: the terrain brush's size sets how wide paint goes on")
+{
+    LotArchitecture small = empty_lot(10, 10, 1), large = small;
+    GroundPaint own;
+    own.mask_width = own.mask_height = 41;
+    const std::vector<std::array<float, 2>> stroke{{{3, 5}}, {{6, 5}}};
+    const size_t narrow = paint_ground(small, own, "terrain-cover-b-paint", stroke, false, kPaintRadius / 2);
+    const size_t wide = paint_ground(large, own, "terrain-cover-b-paint", stroke, false, kPaintRadius * 2);
+    CHECK(narrow > 0);
+    CHECK(wide > 2 * narrow);
+    // Full two tiles out from the large brush's stroke; nothing there from the small one's.
+    CHECK(large.painted->masks[0][static_cast<size_t>(7 * 4) * 41 + 4 * 4 + 2] == 255);
+    CHECK(small.painted->masks[0][static_cast<size_t>(7 * 4) * 41 + 4 * 4 + 2] == 0);
+}
+
+TEST_CASE("build: smoothing evens out the bumps in the ground")
+{
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    CHECK(raise_ground(arch, {{5, 5}}, 1.0f) == 1);
+    CHECK(smooth_ground(arch, sculptable_corners(arch, {4, 4}, {6, 6})) == 5);
+    CHECK(std::abs(corner_height(arch, 0, {5, 5}) - 0.2f) < 1e-5f);
+    CHECK(std::abs(corner_height(arch, 0, {5, 4}) - 0.2f) < 1e-5f);
+    CHECK(corner_height(arch, 0, {4, 4}) == 0.0f);
+    // Flat ground stays as it is.
+    LotArchitecture flat = empty_lot(10, 10, 1);
+    CHECK(smooth_ground(flat, sculptable_corners(flat, {0, 0}, {10, 10})) == 0);
+}
+
+TEST_CASE("build: the Water Tool fills a dip with a pond, and drains it")
+{
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    std::string why;
+    // Flat ground holds no water.
+    CHECK(pond_corners(arch, {5, 5}, nullptr, &why).empty());
+    CHECK(!why.empty());
+    // A dip two corners wide, one deeper corner in it.
+    CHECK(raise_ground(arch, {{4, 5}, {5, 5}}, -0.5f) == 2);
+    CHECK(raise_ground(arch, {{5, 5}}, -0.25f) == 1);
+    float level = 0;
+    const auto corners = pond_corners(arch, {5, 5}, &level);
+    CHECK(corners.size() == 2);
+    CHECK(std::abs(level) < 1e-6f); // up to the ground round it
+    const std::vector<float> own; // the lot has no water of its own
+    CHECK(fill_pond(arch, own, {5, 5}) == 2);
+    CHECK(arch.water.has_value());
+    const size_t w = static_cast<size_t>(arch.elevation.width);
+    CHECK(std::abs((*arch.water)[5 * w + 5]) < 1e-6f);
+    CHECK((*arch.water)[1 * w + 1] == kNoWater);
+    // The water lies over the dip.
+    LotGround ground;
+    CHECK(!build_water(arch, ground).indices.empty());
+    // Filling it again changes nothing.
+    CHECK(fill_pond(arch, own, {4, 5}, &why) == 0);
+    CHECK(pond_at(arch, own, {4, 5}).size() == 2);
+    CHECK(drain_pond(arch, own, {5, 5}) == 2);
+    CHECK(pond_at(arch, own, {5, 5}).empty());
+    CHECK(build_water(arch, ground).indices.empty());
+}
+
+TEST_CASE("build: stairs up to a foundation are a short flight Sims climb")
+{
+    LotArchitecture arch = empty_lot(10, 10, 1);
+    CHECK(add_platform(arch, 4, 4, 6, 6, kFoundation) == 9);
+    // Climbing +x from tile (3, 5) to the foundation's edge.
+    CHECK(short_stairs_at(arch, 0, 3, 5, 1, 0));
+    CHECK(!short_stairs_at(arch, 0, 2, 5, 1, 0)); // not against it
+    CHECK(!short_stairs_at(arch, 0, 3, 5, -1, 0)); // facing away
+    CHECK(!short_stairs_at(arch, 1, 3, 5, 1, 0));  // only from the ground
+    // Four steps on that tile, as the game lays them, join the ground to it.
+    std::vector<LotWalkMap::StairPiece> steps;
+    for (int k = 0; k < kShortSteps; ++k) steps.push_back({3.0f + 0.25f * static_cast<float>(k), 5.5f, kStepRise * static_cast<float>(k), false, 0});
+    const LotWalkMap walk(arch, {}, {}, steps);
+    CHECK(walk.flights().size() == 1);
+    if (walk.flights().empty()) return;
+    const auto& f = walk.flights()[0];
+    CHECK(f.low_level == 0 && f.low_x == 2 && f.low_y == 5);
+    CHECK(f.high_level == 1 && f.high_x == 4 && f.high_y == 5);
 }

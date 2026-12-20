@@ -1,0 +1,190 @@
+diff -ru a/src/app/application.cpp b/src/app/application.cpp
+--- a/src/app/application.cpp	2026-12-19 13:11:30.488429475 +0000
++++ b/src/app/application.cpp	2026-12-19 13:11:15.047389434 +0000
+@@ -217,6 +217,14 @@
+         m_font ? font_path : std::filesystem::path());
+ 
+     m_hood_view = std::make_unique<NeighborhoodView>(m_resources);
++    // While a neighborhood loads, a big lot can take many seconds to build on
++    // this thread. Windows calls a window that doesn't take its messages for
++    // five seconds "not responding" and freezes its picture, so the messages
++    // are taken now and then (the events wait in SDL's queue until the main
++    // loop gets to them).
++    m_hood_view->set_busy_handler([this] {
++        if (m_screen == Screen::Loading) SDL_PumpEvents();
++    });
+     if (!m_hood_view->init(error)) {
+         log::error("Neighborhood view unavailable: {}", error);
+         m_hood_view.reset();
+diff -ru a/src/app/lot_previews.cpp b/src/app/lot_previews.cpp
+--- a/src/app/lot_previews.cpp	2026-12-19 13:10:19.565279696 +0000
++++ b/src/app/lot_previews.cpp	2026-12-19 13:11:15.041469299 +0000
+@@ -43,8 +43,12 @@
+     const auto started = std::chrono::steady_clock::now();
+ 
+     // What the lot view draws, with every floor, the walls up and the roofs on.
++    using Clock = std::chrono::steady_clock;
++    auto ms_since = [](Clock::time_point t) { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count(); };
+     auto cached = m_lot_contents.find(lot.id);
+     if (cached == m_lot_contents.end()) cached = m_lot_contents.emplace(lot.id, build_lot_contents(lot)).first;
++    const auto contents_ms = ms_since(started);
++    busy();
+     std::vector<gfx::ModelInstance> contents = cached->second;
+     auto levels = m_lot_levels.find(lot.id);
+     if (levels == m_lot_levels.end() || levels->second.pieces.empty()) {
+@@ -66,7 +70,10 @@
+     }
+     // Nothing in a lot drawn from the neighborhood moves, so its models are
+     // merged into a few draws, one per material, instead of one per part.
+-    preview.merged = m_model_renderer.add_merged(preview.instances);
++    const auto merge_started = Clock::now();
++    preview.merged = m_model_renderer.add_merged(preview.instances, [this] { busy(); });
++    const auto merge_ms = ms_since(merge_started);
++    const auto ground_started = Clock::now();
+     // Its lamps, which light it and what is around it at night.
+     preview.lamps.clear();
+     for (const gfx::ModelInstance& inst : preview.instances) {
+@@ -99,10 +106,12 @@
+         }
+     }
+     if (!preview.ground) log::debug("Lot {} preview keeps its imposter ground: {}", lot.id, error);
++    const auto ground_ms = ms_since(ground_started);
+     preview.state = LotPreview::State::Built;
+     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+-    log::info("Lot {} drawn in full in the neighborhood: {} models{}{}, built in {} ms", lot.id, preview.instances.size(),
+-        preview.ground ? " and its own ground" : "", preview.merged >= 0 ? ", merged" : "", ms);
++    log::info("Lot {} drawn in full in the neighborhood: {} models{}{}, built in {} ms (contents {} ms, merging {} ms, ground {} ms)", lot.id,
++        preview.instances.size(), preview.ground ? " and its own ground" : "", preview.merged >= 0 ? ", merged" : "", ms, contents_ms, merge_ms,
++        ground_ms);
+ }
+ 
+ void NeighborhoodView::update_lot_previews()
+diff -ru a/src/app/neighborhood_view.cpp b/src/app/neighborhood_view.cpp
+--- a/src/app/neighborhood_view.cpp	2026-12-19 13:11:54.640715053 +0000
++++ b/src/app/neighborhood_view.cpp	2026-12-19 13:11:15.028066823 +0000
+@@ -1644,7 +1644,15 @@
+     };
+     std::unordered_map<size_t, Hanging> hanging;
+     std::unordered_map<size_t, Hanging> opening_place; // doors and windows, by instance
++    // Tables by tile, newest instance on each, for chairs left on a table's tile.
++    std::unordered_map<TileKey, uint32_t, TileKeyHash> newest_table;
++    for (size_t j = 0; j < all.size(); ++j) {
++        if (!keep[j] || !starts_with_ci(all[j].object.resource, "table")) continue;
++        auto [it, added] = newest_table.emplace(tile_of(all[j].object.position), all[j].instance);
++        if (!added) it->second = std::max(it->second, static_cast<uint32_t>(all[j].instance));
++    }
+     for (size_t i = 0; i < all.size(); ++i) {
++        busy();
+         if (!keep[i]) continue;
+         const LotObject& o = all[i].object;
+         if (o.kind == "cPerson" && all[i].character.empty()) {
+@@ -1681,11 +1689,8 @@
+         const TileKey tile = tile_of(o.position);
+         // A chair on a table's tile, placed before the table, was left there when the table went in.
+         if (starts_with_ci(o.resource, "chair")) {
+-            bool under = false;
+-            for (size_t j = 0; j < all.size() && !under; ++j) {
+-                under = keep[j] && starts_with_ci(all[j].object.resource, "table") && tile_of(all[j].object.position) == tile &&
+-                    all[j].instance > all[i].instance;
+-            }
++            const auto table = newest_table.find(tile);
++            const bool under = table != newest_table.end() && table->second > static_cast<uint32_t>(all[i].instance);
+             if (under) {
+                 ++ghosts;
+                 continue;
+@@ -1933,6 +1938,7 @@
+     levels.center_y = static_cast<float>(elev.height - 1) / 2;
+     levels.floor_height.clear();
+     for (int level = 0; level < elev.depth; ++level) {
++        busy();
+         levels.floor_height.push_back(elev.width > 0 && elev.height > 0 ? elev.f32(level, elev.width / 2, elev.height / 2) : 0.0f);
+     }
+     levels.line_level.resize(lines);
+@@ -1949,6 +1955,7 @@
+     }
+ 
+     for (int level = 0; level < elev.depth; ++level) {
++        busy();
+         // The street and sidewalk the lot comes with are left to the
+         // neighborhood's roads, which run on past the lot.
+         const bool ground = level == levels.ground;
+@@ -2005,6 +2012,7 @@
+         if (lowerable) view(levels.down, LotLevels::Piece::WallsDown, 0, std::format("walls{}_down", level));
+         else view(std::vector<WallHeights>(lines), LotLevels::Piece::WallsDown, 0, "");
+         for (int d = 0; d < LotLevels::kDirections; ++d) {
++            busy();
+             view(levels.cutaway[static_cast<size_t>(d)], LotLevels::Piece::WallsCut, d, std::format("walls{}_cut{}", level, d));
+         }
+     }
+diff -ru a/src/app/neighborhood_view.h b/src/app/neighborhood_view.h
+--- a/src/app/neighborhood_view.h	2026-12-19 13:10:19.548063525 +0000
++++ b/src/app/neighborhood_view.h	2026-12-19 13:11:14.924267287 +0000
+@@ -28,6 +28,7 @@
+ 
+ #include <array>
+ #include <filesystem>
++#include <chrono>
+ #include <functional>
+ #include <map>
+ #include <set>
+@@ -84,6 +85,9 @@
+     int32_t hovered_lot_id() const { return m_hovered >= 0 && m_selected < 0 ? m_lots[static_cast<size_t>(m_hovered)].id : 0; }
+     bool open_lot(int32_t id);
+     void set_lot_click_handler(std::function<void(int32_t lot)> handler) { m_lot_click = std::move(handler); }
++    // Called now and then (at most every 100 ms) during long work such as
++    // building a big lot, so the window can keep answering the system.
++    void set_busy_handler(std::function<void()> handler) { m_busy = std::move(handler); }
+     // The lots a family lives on: each shows a green plumbob floating over it
+     // in the neighborhood, as in the game.
+     void set_family_lots(std::vector<int32_t> lots) { m_family_lots = std::move(lots); }
+@@ -874,6 +878,17 @@
+         std::vector<uint8_t> water;
+     } m_lot_ambience;
+     std::function<void(int32_t)> m_lot_click;
++    std::function<void()> m_busy;
++    mutable std::chrono::steady_clock::time_point m_busy_last{};
++    // Gives the busy handler a turn if 100 ms have passed since its last one.
++    void busy() const
++    {
++        if (!m_busy) return;
++        const auto now = std::chrono::steady_clock::now();
++        if (now - m_busy_last < std::chrono::milliseconds(100)) return;
++        m_busy_last = now;
++        m_busy();
++    }
+ };
+ 
+ } // namespace genie
+diff -ru a/src/gfx/model_renderer.cpp b/src/gfx/model_renderer.cpp
+--- a/src/gfx/model_renderer.cpp	2026-12-19 13:10:19.626658058 +0000
++++ b/src/gfx/model_renderer.cpp	2026-12-19 13:11:15.100712976 +0000
+@@ -189,7 +189,7 @@
+     }
+ }
+ 
+-int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances)
++int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances, const std::function<void()>& busy)
+ {
+     // Parts are grouped by everything draw_parts sets for them.
+     using Key = std::tuple<unsigned, bool, float, int, bool, float, float, float, float, bool, int, bool, bool, bool, bool, bool>;
+@@ -206,6 +206,7 @@
+     };
+     std::unordered_map<uint64_t, Geometry> read;
+     for (const ModelInstance& inst : instances) {
++        if (busy) busy();
+         if (!inst.visible || inst.model < 0 || static_cast<size_t>(inst.model) >= m_models.size()) continue;
+         const Gpu& gpu = m_models[static_cast<size_t>(inst.model)];
+         for (size_t pi = 0; pi < gpu.parts.size(); ++pi) {
+diff -ru a/src/gfx/model_renderer.h b/src/gfx/model_renderer.h
+--- a/src/gfx/model_renderer.h	2026-12-19 13:10:19.619645035 +0000
++++ b/src/gfx/model_renderer.h	2026-12-19 13:11:15.094341398 +0000
+@@ -54,7 +54,8 @@
+     // Hidden copies are left out, and a copy that's `ground_only` adds only
+     // its ground parts. Returns the new model's id, or -1 when there's nothing
+     // to draw. Free it with remove().
+-    int add_merged(const std::vector<ModelInstance>& instances);
++    // `busy`, when given, is called after each model so long merges can let the window breathe.
++    int add_merged(const std::vector<ModelInstance>& instances, const std::function<void()>& busy = {});
+     // Replaces the vertices of mesh `mesh` of model `model` (same count and
+     // layout as when it was added), for animated models.
+     void update_vertices(int model, size_t mesh, const std::vector<float>& vertices);

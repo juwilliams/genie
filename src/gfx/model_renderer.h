@@ -54,7 +54,8 @@ public:
     // Hidden copies are left out, and a copy that's `ground_only` adds only
     // its ground parts. Returns the new model's id, or -1 when there's nothing
     // to draw. Free it with remove().
-    int add_merged(const std::vector<ModelInstance>& instances);
+    // `busy`, when given, is called after each model so long merges can let the window breathe.
+    int add_merged(const std::vector<ModelInstance>& instances, const std::function<void()>& busy = {});
     // Replaces the vertices of mesh `mesh` of model `model` (same count and
     // layout as when it was added), for animated models.
     void update_vertices(int model, size_t mesh, const std::vector<float>& vertices);

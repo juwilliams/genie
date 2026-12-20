@@ -17,6 +17,37 @@
 
 namespace genie {
 
+std::unordered_set<std::string> load_archway_models(const ResourceIndex& resources)
+{
+    std::unordered_set<std::string> out;
+    std::unordered_set<uint32_t> groups;
+    for (const ResourceKey& key : resources.keys_of_type(type_ids::ObjectDefinition)) {
+        if (groups.contains(key.group)) continue;
+        std::string error;
+        auto d = resources.read(key, error);
+        if (!d) continue;
+        auto word = [&](size_t i) -> uint16_t {
+            uint16_t v = 0;
+            if (64 + i * 2 + 2 <= d->size()) std::memcpy(&v, d->data() + 64 + i * 2, 2);
+            return v;
+        };
+        if (word(objd_field::BuildType) == build_type::Openings && (word(objd_field::BuildSubsort) & 0x10)) groups.insert(key.group);
+    }
+    for (uint32_t group : groups) {
+        std::string error;
+        auto data = resources.read(ResourceKey{type_ids::TextList, group, 0x85, 0}, error);
+        auto list = data ? StringTable::parse(*data, error) : std::nullopt;
+        if (!list) continue;
+        for (size_t i = 0; i < list->count(1); ++i) {
+            std::string name = list->get(i, 1).value_or("");
+            if (name.empty()) continue;
+            for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            out.insert(std::move(name));
+        }
+    }
+    return out;
+}
+
 std::vector<BuyItem> load_buy_catalog(const ResourceIndex& resources, uint8_t language)
 {
     std::vector<BuyItem> out;
@@ -142,6 +173,36 @@ std::vector<BuyItem> load_buy_catalog(const ResourceIndex& resources, uint8_t la
             }
         }
         if (item.name.empty() || item.model.empty()) continue;
+        out.push_back(std::move(item));
+    }
+    // Terrain paints: ground covers brushed onto the lot.
+    for (const ResourceKey& key : resources.keys_of_type(type_ids::CatalogTerrainPaint)) {
+        std::string error;
+        auto data = resources.read(key, error);
+        auto props = data ? PropertySet::parse(*data, error) : std::nullopt;
+        if (!props) continue;
+        const std::string* type = props->get("type");
+        if (!type || *type != "terrainPaint") continue;
+        if (props->get_u32("showincatalog").value_or(1) == 0) continue;
+        BuyItem item;
+        item.build = true;
+        item.kind = BuyItem::Kind::TerrainPaint;
+        item.guid = props->get_u32("guid").value_or(0);
+        if (!item.guid || !seen.insert(item.guid).second) continue;
+        item.price = static_cast<int>(props->get_u32("cost").value_or(0));
+        if (const std::string* v = props->get("name")) item.name = *v;
+        if (const std::string* v = props->get("description")) item.description = *v;
+        if (const std::string* v = props->get("texturetname")) item.material = *v;
+        if (language != 1) {
+            const auto group = props->get_u32("stringsetgroupid"), instance = props->get_u32("stringsetid");
+            if (group && instance) {
+                if (auto names = table(type_ids::CatalogStrings, *group, *instance)) {
+                    item.name = names->get(0, language).value_or(item.name);
+                    item.description = names->get(1, language).value_or(item.description);
+                }
+            }
+        }
+        if (item.name.empty() || item.material.empty()) continue;
         out.push_back(std::move(item));
     }
     // Roof patterns: one for the whole lot's roofs.

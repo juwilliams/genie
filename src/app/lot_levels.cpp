@@ -29,8 +29,10 @@ bool LotLevels::shown(const Piece& piece, int level, WallMode mode, int quadrant
     return true;
 }
 
-void LotLevels::apply(std::span<gfx::ModelInstance> contents, int level, WallMode mode, int quadrant) const
+void LotLevels::apply(std::span<gfx::ModelInstance> contents, int level, WallMode mode, int quadrant,
+                      std::vector<bool>* cut_hidden) const
 {
+    if (cut_hidden) cut_hidden->assign(contents.size(), false);
     const std::vector<WallHeights>* heights = mode == WallMode::Down ? &down : mode == WallMode::Cutaway ? &cutaway[static_cast<size_t>(quadrant & (kDirections - 1))] : nullptr;
     for (size_t k = 0; k < contents.size(); ++k) {
         bool visible = true;
@@ -40,7 +42,10 @@ void LotLevels::apply(std::span<gfx::ModelInstance> contents, int level, WallMod
             for (const WallSpot& spot : content_spots[k]) {
                 const size_t line = static_cast<size_t>(spot.line);
                 if (spot.line < 0 || line >= line_level.size() || line_level[line] != level || line >= heights->size()) continue;
-                if ((*heights)[line].at(spot.t) < spot.height) visible = false;
+                if ((*heights)[line].at(spot.t) < spot.height) {
+                    visible = false;
+                    if (cut_hidden) (*cut_hidden)[k] = true;
+                }
             }
         }
         contents[k].visible = visible;

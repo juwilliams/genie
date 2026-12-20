@@ -7,6 +7,11 @@ add_library(genie_core STATIC
     platform/audio_mixer.cpp
     app/application.cpp
     app/live_hud.cpp
+    app/family_tree_popup.cpp
+    app/wants_panel.cpp
+    app/sim_wants.cpp
+    app/socials.cpp
+    content/wants.cpp
     app/neighborhood_hud.cpp
     app/menu_screens.cpp
     app/sound_system.cpp
@@ -19,6 +24,7 @@ add_library(genie_core STATIC
     content/resource_index.cpp
     content/game_install.cpp
     content/string_table.cpp
+    content/music_titles.cpp
     content/image.cpp
     ui/ui_script.cpp
     ui/ui_view.cpp
@@ -29,14 +35,18 @@ add_library(genie_core STATIC
     gfx/renderer2d.cpp
     gfx/terrain_renderer.cpp
     gfx/model_renderer.cpp
+    gfx/particle_renderer.cpp
     gfx/lot_terrain_renderer.cpp
     gfx/lighting.cpp
     content/terrain.cpp
     content/property_set.cpp
     content/scenegraph.cpp
     content/model.cpp
+    content/effects.cpp
     content/neighborhood_decorations.cpp
     content/lot.cpp
+    content/empty_lots.cpp
+    content/neighborhood_catalog.cpp
     content/neighborhood_households.cpp
     content/reia.cpp
     content/lot_architecture.cpp
@@ -54,20 +64,31 @@ add_library(genie_core STATIC
     content/object_interactions.cpp
     content/behavior.cpp
     content/object_state.cpp
+    content/family_ties.cpp
     content/buy_catalog.cpp
     content/lot_editing.cpp
     content/simantics.cpp
     content/audio.cpp
     app/neighborhood_view.cpp
+    app/animation_lab.cpp
     content/cas_catalog.cpp
     app/create_a_sim.cpp
     app/camera_rig.cpp
     app/lot_levels.cpp
     app/lot_previews.cpp
+    app/lot_mirrors.cpp
     app/lot_plumbobs.cpp
+    app/lot_placement.cpp
+    app/hood_decorations.cpp
+    app/hood_effects.cpp
+    app/effects_player.cpp
+    app/neighborhood_hud_decorations.cpp
+    app/neighborhood_hud_lots.cpp
     app/lot_residents.cpp
     app/catalog_thumbnails.cpp
     app/pie_menu.cpp
+    app/action_queue.cpp
+    app/action_queue_hud.cpp
     app/pie_head.cpp
     app/buy_mode.cpp
     app/build_mode.cpp
@@ -87,7 +108,9 @@ target_compile_definitions(genie_core PUBLIC
 )
 
 if(MSVC)
-    target_compile_options(genie_core PUBLIC /W4 /permissive- /utf-8 /Zc:__cplusplus /MP)
+    # (/bigobj: neighborhood_view.cpp has more sections than an object file
+    # holds by default.)
+    target_compile_options(genie_core PUBLIC /W4 /permissive- /utf-8 /Zc:__cplusplus /MP /bigobj)
 else()
     target_compile_options(genie_core PUBLIC -Wall -Wextra -Wpedantic)
 endif()

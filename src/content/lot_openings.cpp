@@ -56,6 +56,10 @@ std::optional<std::unordered_set<uint32_t>> live_object_ids(const DbpfPackage& p
 
 bool is_gate_name(std::string_view resource) { return contains(resource, "gate"); }
 
+// Gates are rigged like doors (a "door" skeleton with r_door_rot, and l_door_rot
+// on two-tile ones), so the door's own open/close animations swing them too.
+bool swings_open(std::string_view resource) { return lower(resource).starts_with("door") || is_gate_name(resource); }
+
 bool is_opening_name(std::string_view resource)
 {
     const std::string n = lower(resource);
