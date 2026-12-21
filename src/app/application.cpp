@@ -55,6 +55,13 @@ LaunchOptions parse_command_line(int argc, char** argv)
             opts.lab_shots = argv[++i];
         } else if (arg == "--lab-every" && i + 1 < argc) {
             opts.lab_every = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--lab-cancel" && i + 1 < argc) {
+            opts.lab_cancel = argv[++i];
+        } else if (arg == "--draw-every" && i + 1 < argc) {
+            opts.draw_every = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--sweep" && i + 1 < argc) {
+            opts.sweep = argv[++i];
+            if (opts.lab.empty()) opts.lab = "*";
         }
     }
     return opts;
@@ -313,16 +320,29 @@ bool Application::init(const LaunchOptions& options)
     if (options.open_cas) open_create_a_sim();
     m_launch_family_tree = options.open_family_tree;
     if (!options.lab.empty() && m_hood_view) {
-        // "object:Interaction" (the interaction's name may itself hold a colon).
+        // "object:Interaction" (the interaction's name may itself hold a
+        // colon), or several separated by ';', done one after another.
         NeighborhoodView::LabRequest lab;
         if (options.lab != "*") {
-            const auto colon = options.lab.find(':');
-            lab.object = options.lab.substr(0, colon);
-            if (colon != std::string::npos) lab.interaction = options.lab.substr(colon + 1);
+            std::string first = options.lab;
+            if (const auto semi = first.find(';'); semi != std::string::npos) {
+                std::string rest = first.substr(semi + 1);
+                first.resize(semi);
+                for (size_t at = 0; at <= rest.size();) {
+                    const size_t end = std::min(rest.find(';', at), rest.size());
+                    if (end > at) lab.then.push_back(rest.substr(at, end - at));
+                    at = end + 1;
+                }
+            }
+            const auto colon = first.find(':');
+            lab.object = first.substr(0, colon);
+            if (colon != std::string::npos) lab.interaction = first.substr(colon + 1);
         }
         lab.sim = options.lab_sim;
         lab.log_path = options.lab_log;
+        lab.cancel = options.lab_cancel;
         m_hood_view->start_lab(std::move(lab));
+        if (!options.sweep.empty()) m_hood_view->start_sweep(options.sweep);
         if (!options.lab_shots.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(options.lab_shots, ec);
@@ -808,6 +828,12 @@ void Application::render()
     }
     if (m_screen == Screen::Neighborhood && m_hood_view) {
         const Uint64 scene_start = SDL_GetTicksNS();
+        // This frame's timer queries; the oldest frame's are read first.
+        read_gpu_timers();
+        if (!m_gpu_timers[0][0]) gl::GenQueries(kGpuTimerFrames * 2, &m_gpu_timers[0][0]);
+        const unsigned* timers = m_gpu_timers[m_gpu_timer_frame];
+        m_gpu_timer_used[m_gpu_timer_frame] = true;
+        m_gpu_timer_frame = (m_gpu_timer_frame + 1) % kGpuTimerFrames;
         // A plumbob floats over every lot a family lives on.
         if (m_hood_hud && !m_hood_view->in_lot_view()) m_hood_view->set_family_lots(m_hood_hud->family_lots());
         // An empty lot carried from the bin follows the mouse out over the
@@ -833,8 +859,12 @@ void Application::render()
                 else SDL_StopTextInput(m_window.handle());
             }
         }
+        gl::BeginQuery(gl::TIME_ELAPSED, timers[0]);
         m_hood_view->draw(pw, ph);
-        m_times.scene_ns += SDL_GetTicksNS() - scene_start;
+        gl::EndQuery(gl::TIME_ELAPSED);
+        const Uint64 hud_start = SDL_GetTicksNS();
+        m_times.scene_ns += hud_start - scene_start;
+        gl::BeginQuery(gl::TIME_ELAPSED, timers[1]);
         // Over the 3D view, 2D draws in window pixels (the menus' layout size
         // would letterbox it), divided by the UI scale: the panels lay out in
         // that size (uw by uh) and the renderer stretches it over the window.
@@ -874,10 +904,14 @@ void Application::render()
         }
         draw_pie_menu(uw, uh);
         m_renderer->set_ui_scale(1);
+        const Uint64 lab_start = SDL_GetTicksNS();
+        m_times.hud_ns += lab_start - hud_start;
         // The animation lab's marks sit on the 3D view: in window pixels.
         m_renderer->set_logical_size(static_cast<float>(pw), static_cast<float>(ph));
         draw_lab_overlay(pw, ph);
         m_renderer->set_logical_size(layout_w, layout_h);
+        gl::EndQuery(gl::TIME_ELAPSED);
+        m_times.lab_ns += SDL_GetTicksNS() - lab_start;
         return;
     }
     gl::Viewport(0, 0, pw, ph);
@@ -1179,7 +1213,11 @@ void Application::main_loop(const LaunchOptions& options)
         const bool minimized = (SDL_GetWindowFlags(m_window.handle()) & SDL_WINDOW_MINIMIZED) != 0;
         // While the loading screen draws on its own thread, the main thread leaves the window to it.
         const bool loading_thread = m_screen == Screen::Loading && m_loading && m_loading->threaded();
-        if (!minimized && !loading_thread) render();
+        // A sweep draws the lot only now and then (it is about the scripts),
+        // unless it is filmed; --draw-every does so for any run.
+        const int draw_every = options.draw_every > 0 ? options.draw_every : !options.sweep.empty() && options.lab_shots.empty() ? 60 : 1;
+        const bool sweep_quiet = draw_every > 1 && m_screen == Screen::Neighborhood && (frame + 1) % draw_every != 0; // the frame a shot takes
+        if (!minimized && !loading_thread && !sweep_quiet) render();
         const Uint64 rendered = SDL_GetTicksNS();
 
         // Frames spent loading don't count toward --frames, so a smoke test sees the neighborhood.
@@ -1206,7 +1244,7 @@ void Application::main_loop(const LaunchOptions& options)
         // The next piece of loading, once this frame of the loading screen is up.
         if (loading) loading_step();
         const Uint64 swapped = SDL_GetTicksNS();
-        if (last) {
+        if (last || (!options.sweep.empty() && m_hood_view && m_hood_view->sweep_done())) {
             running = false;
         }
 
@@ -1227,6 +1265,23 @@ void Application::main_loop(const LaunchOptions& options)
     log::info("Main loop exited after {} frames", frame);
 }
 
+void Application::read_gpu_timers()
+{
+    // The queries of the frame about to be reused: done by now unless the
+    // card is several frames behind, and then left unread rather than waited for.
+    const int k = m_gpu_timer_frame;
+    if (!m_gpu_timer_used[k]) return;
+    m_gpu_timer_used[k] = false;
+    GLint ready[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) gl::GetQueryObjectiv(m_gpu_timers[k][i], gl::QUERY_RESULT_AVAILABLE, &ready[i]);
+    if (!ready[0] || !ready[1]) return;
+    uint64_t ns[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) gl::GetQueryObjectui64v(m_gpu_timers[k][i], gl::QUERY_RESULT, &ns[i]);
+    m_times.gpu_scene_ns += ns[0];
+    m_times.gpu_2d_ns += ns[1];
+    m_times.gpu_frames += 1;
+}
+
 void Application::report_frame_times(uint64_t now_ns)
 {
     constexpr uint64_t kEvery = 10'000'000'000ull; // ten seconds
@@ -1240,9 +1295,19 @@ void Application::report_frame_times(uint64_t now_ns)
         const gfx::ModelRenderer::Stats s = m_hood_view->take_render_stats();
         models = std::format(" ({:.0f} draw calls, {:.0f} of {:.0f} models off screen and skipped)", s.draws / n, s.culled / n, s.instances / n);
     }
-    // The scene is part of drawing; the swap includes waiting for the GPU and the display.
-    log::info("Frame times: {:.0f} fps; per frame: update {:.2f} ms, drawing {:.2f} ms (3D scene {:.2f} ms{}), swap {:.2f} ms, idle {:.2f} ms",
-        n / seconds, ms(m_times.update_ns), ms(m_times.render_ns), ms(m_times.scene_ns), models, ms(m_times.swap_ns), ms(m_times.idle_ns));
+    // The scene, the panels and the lab's marks are parts of drawing; the
+    // swap includes waiting for the GPU and the display. The graphics card's
+    // own times show work the CPU only queued (its waits land wherever the
+    // driver makes the CPU catch up).
+    std::string gpu;
+    if (m_times.gpu_frames > 0) {
+        const double g = m_times.gpu_frames;
+        gpu = std::format("; graphics card: 3D scene {:.2f} ms, 2D {:.2f} ms", static_cast<double>(m_times.gpu_scene_ns) / 1e6 / g,
+            static_cast<double>(m_times.gpu_2d_ns) / 1e6 / g);
+    }
+    log::info("Frame times: {:.0f} fps; per frame: update {:.2f} ms, drawing {:.2f} ms (3D scene {:.2f} ms{}, panels {:.2f} ms, lab marks {:.2f} ms), swap {:.2f} ms, idle {:.2f} ms{}",
+        n / seconds, ms(m_times.update_ns), ms(m_times.render_ns), ms(m_times.scene_ns), models, ms(m_times.hud_ns), ms(m_times.lab_ns),
+        ms(m_times.swap_ns), ms(m_times.idle_ns), gpu);
     m_times = {};
     m_times.since_ns = now_ns;
 }

@@ -68,7 +68,16 @@ void main() {
     // faces: the interpolated normal alone tips over at curved edges.)
     vec3 face = cross(dFdx(v_world), dFdy(v_world));
     if (dot(face, u_eye.xyz - v_world * u_eye.w) < 0.0) face = -face;
-    if (u_one_sided > 0.5 && dot(v_normal, face) < 0.0) discard;
+    // A Sim's clothes are skinned, and where they stretch (a long skirt
+    // pulled between the legs as she walks) the corners' normals can turn
+    // away from the triangle they sit on: by normals alone those fragments
+    // were cut out and the world showed through. The triangle's winding
+    // still says which way it faces: front faces are wound counter-clockwise
+    // in the game's Z-up space, which game_to_view's swap of Y and Z (a
+    // reflection) shows clockwise. So a Sim's fragment stays when either
+    // says it faces the camera.
+    const bool wound_to_camera = u_sim > 0.5 && !gl_FrontFacing;
+    if (u_one_sided > 0.5 && dot(v_normal, face) < 0.0 && !wound_to_camera) discard;
     // u_textured: 1 = texture, 2 = untextured with the vertex alpha in the first UV.
     vec4 c = u_textured > 1.5 ? vec4(0.75, 0.75, 0.75, v_uv.x) : u_textured > 0.5 ? texture(u_tex, v_uv) : vec4(0.75, 0.75, 0.75, 1.0);
     if (c.a < u_alpha_ref) discard;

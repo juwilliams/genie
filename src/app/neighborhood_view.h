@@ -113,9 +113,17 @@ public:
         std::string interaction; // its pie menu name ("Sit")
         int sim = -1;            // which of the lot's Sims; -1: the family's first adult
         std::filesystem::path log_path; // what the lab records, a JSON line each; empty: not written
+        std::string cancel; // cancel the Sim's interaction as an animation with this in its name starts ("+seconds" after it)
+        std::vector<std::string> then; // more "object:Interaction" for the same Sim, each once it has nothing left to do
     };
     // Starts the interaction once the open lot (--lot) is ready.
     void start_lab(LabRequest request);
+    // The interaction sweep (interaction_sweep.cpp): once the lot is open,
+    // the lab's Sim does every interaction its objects offer, one after
+    // another; what each needed that genie can't do yet is written to
+    // `path` (a JSON line each) and ranked in "<path>.summary.md".
+    void start_sweep(std::filesystem::path path);
+    bool sweep_done() const { return m_sweep_done; }
     // What the lab draws over the lot, in window pixels.
     struct LabOverlay {
         struct Mark {
@@ -614,6 +622,8 @@ private:
     std::optional<HudInfo::Job> job(uint32_t career, int level, bool female) const;
     mutable std::unordered_map<uint64_t, std::optional<HudInfo::Job>> m_jobs;
     std::optional<int64_t> m_lot_funds; // the open lot's family's money
+    std::optional<uint32_t> m_lot_family; // the open lot's family record
+    int16_t m_hood_number = 1;            // N001 is 1
     // The game's globals (time, speed, utilities, ...) as scripts read them.
     void set_script_globals();
     SimAntics m_vm{m_behaviors, [this](int16_t id) -> VmObject* {
@@ -768,6 +778,7 @@ private:
         double since_interrupted = 0;
         bool getting_out = false;    // after a script that left the Sim seated (or lying down): getting up
         bool routing = false;        // walking to (or turning at) a spot the script asked for
+        bool no_route = false;       // the last spot the script asked for couldn't be reached
         // The get-in that seated the Sim (or laid it down), while it's there.
         std::optional<SimAntics::PlanStep> seated;
         bool standing_to_route = false; // getting up first, then walking to the spot
@@ -784,6 +795,12 @@ private:
         std::unordered_set<std::string> layer_bones;
         bool layer_mirrored = false;
         int16_t ik_object = 0; // the object the animation's hand targets may be keyed from
+        int16_t ik_jig = 0;    // where its hand targets keyed from the IK object's jig are (SimAntics::PlanStep)
+        int ik_jig_slot = -1;
+        // Where the jig was when the animation started: it stays there, as
+        // the thing reached for moves (a chess piece taken into the hand
+        // would otherwise drag the hand's target along with the hand).
+        mutable std::optional<gfx::Mat4> ik_jig_world; // (set as the pose is drawn)
         bool on_spot = false; // routed to a spot the object's model marks
         std::string animation_name; // the Sim's animation's (the lab shows it)
         int16_t animating = 0; // the object the Sim's current step is with (a chair it gets into), 0: the activity's
@@ -909,6 +926,10 @@ private:
     // Sends a Sim to the routing slot a script asked for, by its object:
     // true when it has somewhere to walk (or turn), false when it's there.
     bool route_to_slot(Walker& w, const SimAntics::Wait& wait);
+    // Cancelled, and not in a part its script marked "non-interruptible"
+    // (person data 71): routes fail, as the game's do. A script that winds
+    // down (puts a cup away) sets that mark, so its own routes still walk.
+    bool stops_routing(const Walker& w) const;
     // Plays an animation a script asked for; false when it takes no time.
     bool play_script_animation(Walker& w, const SimAntics::PlanStep& step);
     // Where objects and Sims are, for scripts; objects scripts made.
@@ -926,6 +947,22 @@ private:
     std::string m_event_bone;
     std::string m_event_pose; // the pose the event gives what it snaps ("o2a-espresso-Cup-carry")
     std::set<int16_t> m_script_held_posed; // held objects posed that way, to undo when put down
+    // The pose each held object was given and whether mirrored, to pose it
+    // again if its look changes in the hand.
+    std::unordered_map<int16_t, std::pair<std::string, bool>> m_script_held_pose;
+    // The graphic (object data 0) each object scripts made was last shown with.
+    std::unordered_map<int16_t, int16_t> m_script_graphic;
+    // Shows each object scripts made with the model its graphic picks, as
+    // scripts change it (a chess piece is made, then told it's a rook).
+    void update_script_graphics();
+    // The material scripts gave each object they made (Change Material):
+    // the mesh group (lowercase, empty for all) and the material's name.
+    std::unordered_map<int16_t, std::pair<std::string, std::string>> m_script_material;
+    // Shows an object scripts made in the material they gave it, if any.
+    void apply_script_material(int16_t id);
+    // A copy of a model with one material on a group of its meshes (all for
+    // an empty group); -1 when the model or the material can't be found.
+    int material_model_id(const std::string& resource, const std::string& part, const std::string& material);
     // Runs the script events of the animation a Sim's script waits on,
     // between two times (seconds) of it.
     void run_script_events(Walker& w, const Animation& animation, double from, double to);
@@ -967,6 +1004,41 @@ private:
     // Where on `holder` (whose model is `resource`) its slot `k` puts things,
     // from the model's own bone; identity for a slot with no bone.
     std::optional<gfx::Mat4> container_slot(const VmObject& holder, const std::string& resource, size_t k);
+    // The bone of an object's container slot (container_slot_bone), read
+    // from its SLOT and bone names once: the lab marks a chess board's
+    // slots every frame, and reading them each time cost 50 ms a frame.
+    std::optional<std::string> slot_bone(const ObjectDefinition& def, int slot);
+    // How far apart in id two parts of one multi-tile object can be: the
+    // number of definitions in its part set (a group's definitions sharing
+    // field 10). Two single beds of the same kind 15 ids apart were taken
+    // for parts of one bed, so the second got no script state and Sleep on
+    // it did nothing.
+    int part_span(uint32_t group, uint16_t part_set);
+    std::map<std::pair<uint32_t, uint16_t>, int> m_part_spans;
+    // Where script objects with nothing to draw were put (the marker a
+    // script drops a book by): where() finds them there.
+    std::unordered_map<int16_t, SimAntics::Place> m_script_places;
+    // The open lot's rooms, per level (lot_edit::tile_rooms), worked out
+    // when a script first asks which room something is in, and again
+    // after build mode changes the walls.
+    struct RoomTiles {
+        int width = 0, height = 0;
+        std::vector<int> rooms;
+    };
+    int32_t m_room_lot = -1;
+    std::map<int, RoomTiles> m_room_tiles;
+    // The room at a place (0 outdoors), numbered across the lot's levels.
+    std::optional<int16_t> room_at_place(const SimAntics::Place& at);
+    std::map<std::tuple<uint32_t, uint32_t, int>, std::optional<std::string>> m_slot_bones;
+    // The last object skeleton slot_seat posed (its slots asked for one
+    // after another in a frame), by object, animation, time and side.
+    struct SlotPose {
+        uint64_t key = 0;
+        const Animation* animation = nullptr;
+        double time = -1;
+        bool mirrored = false;
+        std::vector<SimTransform> world;
+    } m_slot_pose;
     // Where the Sim's root is now (lot-world space), its animation's pose included.
     gfx::Mat4 sim_root_world(const Walker& w) const;
     // Where to play the Sim's next animation from, so it starts where the
@@ -974,10 +1046,14 @@ private:
     // Starts the Sim's animation for a step: placed (place_animation), or,
     // for one that moves only part of the body, over the last one's pose.
     void start_sim_animation(Walker& w, std::shared_ptr<const Animation> next, const std::string& name, bool mirrored = false,
-        int16_t ik_object = 0);
+        int16_t ik_object = 0, int16_t ik_jig = 0, int ik_jig_slot = -1);
     // Where a node of an object's model is in a Sim's animation's space
     // (`anchor`: where the animation is played from), by the node name's hash.
-    std::optional<SimTransform> object_node(int16_t object, uint32_t node_hash, const gfx::Mat4& anchor, bool mirrored);
+    // A hash no node of the model has is the game's IK jig: the animation's
+    // own axes, moved to the jig object's slot (`jig`, `jig_slot`; with no
+    // jig object, the IK object's root).
+    std::optional<SimTransform> object_node(int16_t object, uint32_t node_hash, const gfx::Mat4& anchor, bool mirrored, int16_t jig = 0,
+        int jig_slot = -1, std::optional<gfx::Mat4>* jig_world = nullptr);
     // `root_before`: where the last animation left the Sim's root (world),
     // when this one follows it with no walk between; it starts there.
     gfx::Mat4 place_animation(Walker& w, const Animation& next, const std::string& name, const gfx::Mat4* root_before = nullptr);
@@ -1031,16 +1107,57 @@ private:
     // The animation lab's state and records (animation_lab.cpp).
     std::optional<LabRequest> m_lab_request; // waiting for the lot and its Sims
     int m_lab_wait = 0;
+    std::deque<std::string> m_lab_then; // the lab's next requests ("object:Interaction"), in turn
+    int m_lab_sim = -1;                 // the lab's Sim, once chosen
+    int m_lab_idle = 0;                 // frames it has had nothing to do
     bool m_lab_shown = false, m_lab_paused = false, m_lab_slow = false;
     bool m_lab_follow = false;             // keep the lab's Sim's floor in view
     int m_lab_steps = 0;                   // frames to step while paused
     std::vector<std::string> m_lab_events; // the latest, newest last
+    std::string m_lab_cancel_on;           // --lab-cancel: the animation that cancels the interaction
+    double m_lab_cancel_delay = 0;         // how long after it starts
+    double m_lab_cancel_left = -1;         // counting down to the cancel; < 0: not yet
     std::ofstream m_lab_log;
     gfx::Mat4 m_lab_vp; // the last frame's view and projection
     void lab_update();
     double lab_time_step(double sim_dt);
     bool lab_key(uint32_t key); // an SDL keycode
     void lab_note(const std::string& kind, const std::string& json_fields, const std::string& text);
+    // The interaction sweep's state (interaction_sweep.cpp).
+    struct SweepItem {
+        size_t pick = 0; // in the lot's pickables
+        std::string object, interaction;
+        uint16_t tree = 0;
+        std::vector<int16_t> args;
+    };
+    struct Sweep {
+        std::filesystem::path path;
+        std::ofstream out;
+        std::vector<SweepItem> items;
+        size_t next = 0;
+        int sim = -1;
+        enum class Phase { Settling, Listing, Starting, Running } phase = Phase::Settling;
+        double clock = 0, started = 0, cancelled_at = 0, idle = 0;
+        bool began = false, cancelled = false, reset = false;
+        float home_x = 0, home_y = 0, home_yaw = 0; // where the Sim starts, to go back to when stuck
+        int home_level = 0;
+        int animations = 0;
+        std::vector<std::string> activities, reasons;       // the current interaction's scripts, and what they took to succeed
+        std::map<std::string, int> item_gaps;               // the current interaction's
+        std::map<std::string, int> check_gaps, background;  // the pie menus' checks', and other objects' meanwhile
+        std::map<std::string, std::set<size_t>> by_gap;     // the interactions each gap showed up in
+        std::map<std::string, int> gap_hits, outcomes;
+        std::vector<std::pair<size_t, std::string>> results;
+        int not_offered = 0, undecided = 0;
+    };
+    std::unique_ptr<Sweep> m_sweep;
+    bool m_sweep_done = false;
+    void sweep_update(double dt);
+    void sweep_list();
+    void sweep_finish_item();
+    void sweep_write_summary();
+    void sweep_activity_ended(const Walker& w, const Activity& a, const std::string& how, int animations, int assumed,
+        const std::vector<std::string>& reasons);
     // An interaction a Sim starts (the player's or the lab's), with what to
     // pass --lab to run it again.
     void lab_interaction_started(const Walker& w, const Pickable& p, const std::string& action);

@@ -49,6 +49,7 @@ std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries
 struct MenuEntry {
     std::string name;
     uint16_t action = 0, guard = 0; // guard 0: always offered
+    uint32_t name_index = 0;        // its number, as scripts know it ("ci: Current Interaction Index")
 };
 std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, bool grown_up);
 
@@ -64,8 +65,10 @@ public:
     std::vector<MenuEntry> entries(const std::string& model, bool grown_up);
 
     size_t known_models() { index(); return m_group_of_model.size(); }
-    // Row `row` of an object group's own interaction table (or, when it has
-    // none, of the shared behaviour's), with its name; nullopt if none.
+    // Interaction number `row` of an object group's own interaction table
+    // (or, when it has none, of the shared behaviour's), with its name;
+    // nullopt if none. Scripts (Push Interaction) number an entry by its
+    // name's place in the names list, not by its place in the table.
     std::optional<MenuEntry> row(uint32_t group, uint32_t shared_group, size_t row);
 
 private:

@@ -43,13 +43,21 @@ struct LaunchOptions {
     // interaction ("chairDining:Sit", --lab), with the animation overlay on.
     // --lab-sim picks the Sim (by its place in the lot's list), --lab-log
     // writes what the lab records (JSON lines), --lab-shots saves a picture
-    // every --lab-every frames into a folder. With --frames, time steps a
+    // every --lab-every frames into a folder. --lab-cancel cancels the Sim's
+    // interaction from its queue as an animation whose name has the text
+    // given starts ("loopsip"), or that many seconds after ("loopsip+1.5").
+    // With --frames, time steps a
     // fixed 1/30 s a frame, so runs can be compared.
     std::string lab;
     int lab_sim = -1;
     std::filesystem::path lab_log;
     std::filesystem::path lab_shots;
     int lab_every = 15;
+    std::string lab_cancel; // --lab-cancel: when to cancel the lab's interaction
+    // --sweep: every interaction on the lot (--hood, --lot) in turn, what
+    // each needed that genie can't do yet written here; exits when done.
+    std::filesystem::path sweep;
+    int draw_every = 0; // --draw-every: draw the lot only every Nth frame (0: every frame; a sweep, 60)
 };
 
 class Application {
@@ -73,8 +81,21 @@ private:
     struct FrameTimes {
         int frames = 0;
         uint64_t update_ns = 0, scene_ns = 0, render_ns = 0, swap_ns = 0, idle_ns = 0;
+        // Drawing past the 3D scene: the panels (and the pie menu), and the lab's marks.
+        uint64_t hud_ns = 0, lab_ns = 0;
+        // What the graphics card itself spent on the 3D scene and on the 2D
+        // over it, from timer queries read back a few frames later.
+        uint64_t gpu_scene_ns = 0, gpu_2d_ns = 0;
+        int gpu_frames = 0;
         uint64_t since_ns = 0;
     } m_times;
+    // The timer queries for the graphics card's times: a ring of frames,
+    // each with one for the 3D scene and one for the 2D.
+    static constexpr int kGpuTimerFrames = 4;
+    unsigned m_gpu_timers[kGpuTimerFrames][2] = {};
+    bool m_gpu_timer_used[kGpuTimerFrames] = {};
+    int m_gpu_timer_frame = 0;
+    void read_gpu_timers();
     void report_frame_times(uint64_t now_ns);
     // An object's pie menu over the lot view, when one is open: the Sim's
     // head, then the game's buttons around it.

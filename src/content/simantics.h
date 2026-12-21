@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -90,6 +91,11 @@ struct VmObject {
         bool active = false;
     };
     std::array<MotiveChange, 16> motive_changes{};
+    // Its object arrays (Array Operation; the data owners "Object Array
+    // Iterator Index/Data" and "Element At Temp"), by number, and each
+    // one's iterator.
+    std::vector<std::vector<int16_t>> arrays;
+    std::vector<int16_t> array_iterators;
 };
 
 // Runs behaviour scripts three ways: to completion, as the game does for
@@ -131,6 +137,12 @@ public:
         int16_t object = 0;           // the object playing it
         bool mirrored = false;        // played left for right
         int16_t ik_object = 0;        // the object its hand targets may be keyed from
+        // Where a hand target keyed from the IK object's "jig" (a node no
+        // model has: the game makes it) sits: on this object, at its slot
+        // `ik_jig_slot` (-1: its root). A reach's: the chess piece taken, or
+        // the board's square one is put on. 0: on the IK object itself.
+        int16_t ik_jig = 0;
+        int ik_jig_slot = -1;
     };
     struct Plan {
         std::vector<PlanStep> steps;
@@ -163,6 +175,13 @@ public:
         int ticks = 0;      // Ticks, Idle: how many game ticks
         bool rerun = false; // the instruction runs again afterwards (it waits for something to change)
         uint16_t event_tree = 0; // Animate: the script the animation's events call (0 for none)
+        // Animate, for a reach that plays its own animation: what it takes
+        // into the hand (or the object it puts what's held on, and the slot),
+        // done at the animation's "event=0" or, failing that, as it ends.
+        bool reach_pending = false;
+        bool reach_put = false;
+        int16_t reach_target = 0;
+        int reach_slot = 0;
     };
     // A Sim doing an interaction: its stack of scripts and what it waits for.
     struct Thread {
@@ -188,6 +207,9 @@ public:
     // number as its parameter. Object animations that script asks for come
     // back (they play alongside; nothing waits for them).
     std::vector<PlanStep> run_event(Thread& thread, int16_t event);
+    // The take or put of a reach the thread's animation waits on, now (at
+    // the animation's event that says so); nothing if none is waiting.
+    void finish_reach(Thread& thread);
     // Puts `id` in a container slot of `container` (0: takes it out of
     // whatever holds it).
     void contain(int16_t id, int16_t container, int slot);
@@ -200,6 +222,28 @@ public:
     // thread. Animations it asks for are handed to `animate` and taken as
     // played; other waits as over.
     void run_entry(int16_t id, size_t entry, const std::function<void(const PlanStep&)>& animate);
+    // On Timer: trees objects have asked to be run after so many ticks
+    // (again and again when looping), each on the object that asked.
+    // run_timers counts them down and runs those due as entries are run
+    // (run_entry), handing the animations they ask for to `animate`.
+    struct Timer {
+        int16_t owner = 0;
+        uint16_t tree = 0;
+        uint32_t private_group = 0, semi_group = 0;
+        std::vector<int16_t> args;
+        int ticks_left = 0, period = 0;
+        bool looping = false;
+    };
+    std::vector<Timer> timers;
+    void run_timers(int ticks, const std::function<void(int16_t owner, const PlanStep&)>& animate);
+    // Objects' main scripts (their function table's second entry), each on
+    // a thread of its own, as the game runs every object's: started for the
+    // objects scripts make (a cleaning tracker counts the dirt down from its
+    // main; without it a Sim scrubbed a sink for ever), then run on a tick at
+    // a time. Animations they ask for go to `animate`, taken as played.
+    void run_object_threads(int ticks, const std::function<void(int16_t owner, const PlanStep&)>& animate);
+    std::map<int16_t, Thread> object_threads;
+    std::vector<int16_t> pending_mains; // made since: their mains start next tick
     // Moves a Sim's needs on by their changes over `hours` of game time.
     static void advance_motives(VmObject& sim, double hours);
     // Object data 25: while above 0, Find Best Object For Function passes
@@ -213,6 +257,22 @@ public:
         int level = 0;
     };
     std::function<std::optional<Place>(int16_t id)> where;
+    // The room an object or Sim is in (its object data 29, "room"), read
+    // where it is now: the scripts compare rooms ("Route - Drop Location -
+    // Same Room" looks for a spot in the Sim's room to drop a book on).
+    std::function<std::optional<int16_t>(int16_t id)> room_of;
+    // The neighborhood's Sims by neighbor id, in order (Set to Next walks
+    // them: "neighbor id", "Verify Neighbor ID in Stack Object").
+    std::vector<int16_t> neighbor_ids;
+    // What the neighborhood keeps of one Sim's relationship with another, by
+    // neighbor ids: number `var` of it (0 daily, 1 its state bits, 2
+    // lifetime, 3 how they're family); 0 when there's none.
+    std::function<int16_t(int16_t from, int16_t to, int var)> neighbor_relationship;
+    // A neighborhood Sim, by neighbor id: entry `index` of its person data
+    // (`person_data`), or else field `index` of what "neighbor in stack
+    // object" tells (0 its object id on this lot, 1 whether it lives here,
+    // 2 its age). Nothing when not known.
+    std::function<std::optional<int16_t>(int16_t neighbor, int index, bool person_data)> neighbor_data;
     // Makes an object of a GUID beside `near`; its id, or nothing.
     std::function<std::optional<int16_t>(uint32_t guid, int16_t near)> create_object;
     // Takes away an object a script made (others stay).
@@ -233,6 +293,9 @@ public:
     // Snaps an object into a container slot of another (a Sim's hand, a
     // fridge's shelf), after the scripts' own record of it has changed.
     std::function<void(int16_t id, int16_t container, int slot)> snap_object;
+    // Change Material, live only: object `id` shows the material `material`
+    // (by name) on its meshes of the group `part` (lowercase; empty for all).
+    std::function<void(int16_t id, const std::string& material, const std::string& part)> change_material;
     // Snap, live only: moves the Sim `sim` to where the game would have it
     // for its next animation with `object` (its logical place, which the
     // animations are played from). `how` says where: one of the object's
@@ -257,6 +320,15 @@ public:
 
     // When set, told each step: script, node, opcode and result (for debugging).
     std::function<void(const std::string&)> trace;
+
+    // When set, told each time a script needs what genie can't do yet: the
+    // object running it, and the instruction as the game's own editor names
+    // it with why ("Set to Next: obj with category == sp 0"), or a stand-in
+    // ("(stand-in) Notify the Stack Object out of Idle"). The interaction
+    // sweep ranks these.
+    std::function<void(int16_t object, const std::string& gap)> on_gap;
+    // The game's name for primitive `opcode` (its editor's list).
+    std::string primitive_name(uint16_t opcode);
 
     // Simulator globals the scripts may read (time of day, ...), by index.
     std::unordered_map<int, int16_t> globals;
@@ -285,17 +357,28 @@ private:
     std::optional<int16_t> get(uint8_t source, int16_t index, Frame& f, VmObject& me);
     bool set(uint8_t source, int16_t index, int16_t value, Frame& f, VmObject& me);
     Step unknown(std::string why);
+    // A primitive genie stands in for rather than does (reported to on_gap).
+    Step stand_in(uint16_t opcode, Step result);
     Step wait(Wait w);
     Step run_tree_by_name(const BehaviorInstruction& ins, std::vector<Frame>& stack, VmObject& me);
     Step run_functional_tree(const BehaviorInstruction& ins, std::vector<Frame>& stack);
     Step find_best_object_for_function(const BehaviorInstruction& ins, Frame& f, VmObject& me);
+    Step array_operation(const BehaviorInstruction& ins, Frame& f, VmObject& me);
+    Step on_timer(const BehaviorInstruction& ins, Frame& f, VmObject& me);
+    // Runs `tree` on object `id` to its end on a scratch thread (run_entry).
+    void run_scratch(int16_t id, uint16_t tree, uint32_t private_group, uint32_t semi_group, std::vector<int16_t> args,
+        const std::function<void(const PlanStep&)>& animate);
     Step animate(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim);
+    // Reach/Put's take (an object into my hand) or put (what I hold into a slot of one).
+    bool reach(VmObject& me, int16_t target, bool put, int slot);
     std::optional<PlanStep> animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed);
     std::optional<float> distance(int16_t a, int16_t b, int& levels);
 
     BehaviorLibrary& m_library;
     ObjectLookup m_objects;
     std::string m_reason;
+    std::string m_last_reason; // the latest unknown's, for on_gap
+    int16_t m_running = 0;     // the object whose script runs
     size_t m_steps = 0;
     uint32_t m_random = 0x2545F491;
     std::unordered_map<int, int16_t> m_advert; // what check scripts set for autonomy

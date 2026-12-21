@@ -72,6 +72,14 @@ void NeighborhoodView::start_lab(LabRequest request)
 {
     m_lab_shown = true;
     m_lab_events.clear();
+    m_lab_cancel_on.clear();
+    m_lab_cancel_left = -1;
+    if (!request.cancel.empty()) {
+        const auto plus = request.cancel.find('+');
+        m_lab_cancel_on = lower(request.cancel.substr(0, plus));
+        m_lab_cancel_delay = plus == std::string::npos ? 0.0 : std::atof(request.cancel.c_str() + plus + 1);
+        log::info("Lab: cancels the interaction {:.1f} s after an animation like '{}' starts", m_lab_cancel_delay, m_lab_cancel_on);
+    }
     if (!request.log_path.empty()) {
         m_lab_log.open(request.log_path, std::ios::out | std::ios::trunc);
         if (!m_lab_log) log::warn("Lab: can't write {}", request.log_path.string());
@@ -81,6 +89,9 @@ void NeighborhoodView::start_lab(LabRequest request)
         return;
     }
     log::info("Lab: {} with '{}' once the lot is open", request.object, request.interaction);
+    m_lab_then.assign(request.then.begin(), request.then.end());
+    m_lab_sim = -1;
+    m_lab_idle = 0;
     m_lab_request = std::move(request);
     m_lab_wait = 0;
 }
@@ -91,6 +102,26 @@ void NeighborhoodView::lab_update()
     if (m_lab_follow && m_selected >= 0 && m_selected_sim >= 0 && static_cast<size_t>(m_selected_sim) < m_walkers.size()) {
         const int level = m_walkers[static_cast<size_t>(m_selected_sim)].level;
         if (level != m_view_level) set_view_level(level);
+    }
+    // The next request, once the Sim has done the last and has nothing
+    // left to do (a couple of seconds idle).
+    if (!m_lab_request && !m_lab_then.empty() && m_selected >= 0 && m_lab_sim >= 0 && static_cast<size_t>(m_lab_sim) < m_walkers.size()) {
+        const Walker& w = m_walkers[static_cast<size_t>(m_lab_sim)];
+        const bool idle = !w.activity && !w.walking() && !w.pending_tree && !w.queued && w.later.empty();
+        m_lab_idle = idle ? m_lab_idle + 1 : 0;
+        if (m_lab_idle >= 60) {
+            LabRequest next;
+            const std::string& what = m_lab_then.front();
+            const auto colon = what.find(':');
+            next.object = what.substr(0, colon);
+            if (colon != std::string::npos) next.interaction = what.substr(colon + 1);
+            next.sim = m_lab_sim;
+            m_lab_then.pop_front();
+            m_lab_idle = 0;
+            log::info("Lab: next, {} with '{}'", next.object, next.interaction);
+            m_lab_request = std::move(next);
+            m_lab_wait = 29;
+        }
     }
     if (!m_lab_request || m_selected < 0 || m_walkers.empty()) return;
     if (m_lot_intro) end_lot_intro();
@@ -110,6 +141,7 @@ void NeighborhoodView::lab_update()
         if (sim < 0) sim = 0;
     }
     select_sim(sim);
+    m_lab_sim = sim;
     m_lab_follow = true;
 
     // The object: the first whose model name has the text asked for (or the
@@ -156,8 +188,35 @@ void NeighborhoodView::lab_update()
         if (!chosen && lower(e.name).starts_with(lower(request.interaction))) chosen = &e;
     }
     if (!chosen) {
+        // Entries a check offers by name (the fridge's "Have a Snack.../Juice"):
+        // run the checks, as the pie menu does, and match their names or
+        // their last part ("Juice").
+        const auto me = m_vm_objects.find(static_cast<int16_t>(m_walkers[static_cast<size_t>(sim)].object_id));
+        const auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
+        std::vector<std::string> offered;
+        if (me != m_vm_objects.end() && owner != m_vm_objects.end() && owner->second.guid) {
+            set_script_globals();
+            const std::string want_action = lower(request.interaction);
+            for (const MenuEntry& e : entries) {
+                if (!e.guard) continue;
+                m_vm.action_strings.clear();
+                VmObject asking = me->second; // checks don't keep what they change
+                if (m_vm.run(e.guard, asking, owner->second, owner->second.id) == SimAntics::Result::False) continue;
+                for (const SimAntics::ActionString& a : m_vm.action_strings) {
+                    offered.push_back(a.name);
+                    const std::string n = lower(a.name);
+                    const auto slash = n.rfind('/');
+                    if (n != want_action && (slash == std::string::npos || n.substr(slash + 1) != want_action)) continue;
+                    log::info("Lab: Sim {} goes to {} for '{}' (action tree 0x{:04X})", sim, p.resource, a.name, e.action);
+                    go_to_object(*object, a.name, e.action, sim, std::vector<int16_t>(a.args.begin(), a.args.end()));
+                    return;
+                }
+            }
+            m_vm.action_strings.clear();
+        }
         log::warn("Lab: {} has no interaction '{}'; it has:", p.resource, request.interaction);
         for (const MenuEntry& e : entries) log::warn("  {}", e.name);
+        for (const std::string& name : offered) log::warn("  {}", name);
         return;
     }
     log::info("Lab: Sim {} goes to {} for '{}' (action tree 0x{:04X})", sim, p.resource, chosen->name, chosen->action);
@@ -171,7 +230,13 @@ double NeighborhoodView::lab_time_step(double sim_dt)
         --m_lab_steps;
         return 1.0 / 30.0;
     }
-    return m_lab_slow ? sim_dt * 0.25 : sim_dt;
+    const double step = m_lab_slow ? sim_dt * 0.25 : sim_dt;
+    if (m_lab_cancel_left >= 0 && (m_lab_cancel_left -= step) < 0) {
+        m_lab_cancel_on.clear();
+        lab_note("cancel", std::format("\"sim\":{}", m_selected_sim), "cancelled from the queue");
+        cancel_action(0);
+    }
+    return step;
 }
 
 bool NeighborhoodView::lab_key(uint32_t key)
@@ -224,6 +289,9 @@ void NeighborhoodView::lab_interaction_started(const Walker& w, const Pickable& 
 
 void NeighborhoodView::lab_animation_started(const Walker& w, const std::string& name, const gfx::Mat4& root_before, bool layered)
 {
+    if (!m_lab_cancel_on.empty() && m_lab_cancel_left < 0 && lower(name).find(m_lab_cancel_on) != std::string::npos) {
+        m_lab_cancel_left = m_lab_cancel_delay;
+    }
     if (!m_lab_shown && !m_lab_log.is_open()) return;
     const Activity& a = *w.activity;
     if (layered) {

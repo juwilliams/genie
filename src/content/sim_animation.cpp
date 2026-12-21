@@ -30,7 +30,8 @@ void skip_padding(BinaryReader& r, size_t start)
 }
 
 // A component's keys. `packed` holds the curve kind (low 2 bits: 0 one value
-// per evenly spaced frame, 1 and 2 timed keys with one or two tangents), the
+// per evenly spaced frame, the first at the start and the last at the end;
+// 1 and 2 timed keys with one or two tangents), the
 // fixed-point kind (bits 2-4) and a float flag (bit 4 set: 32-bit floats).
 bool read_keys(BinaryReader& r, int count, uint8_t packed, int duration, std::vector<AnimationChannel::Key>& out, std::string& error)
 {
@@ -69,7 +70,10 @@ bool read_keys(BinaryReader& r, int count, uint8_t packed, int duration, std::ve
     out.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count && r.ok(); ++i) {
         if (curve == 0) {
-            out.push_back({static_cast<float>(duration) * static_cast<float>(i) / static_cast<float>(count), value(nullptr)});
+            // (Spaced count - 1 apart, so the last is at the end: timed at
+            // count apart, a baked arm lagged its own hand targets.)
+            const float spacing = static_cast<float>(count > 1 ? count - 1 : 1);
+            out.push_back({static_cast<float>(duration) * static_cast<float>(i) / spacing, value(nullptr)});
             continue;
         }
         uint16_t time = r.u16();
@@ -93,7 +97,16 @@ float AnimationChannel::sample(size_t component, float tick) const
             const Key& a = keys[i - 1];
             const Key& b = keys[i];
             const float span = b.tick - a.tick;
-            return span < 1e-6f ? b.value : a.value + (b.value - a.value) * (tick - a.tick) / span;
+            float to = b.value;
+            if (kind == EulerDegrees) {
+                // An angle turns the short way between its keys: keyed
+                // -147 then 169 is a 44 degree turn through 180, not 316
+                // degrees back through 0 (which swung wrists and elbows
+                // right round between keys).
+                while (to - a.value > 180.0f) to -= 360.0f;
+                while (to - a.value < -180.0f) to += 360.0f;
+            }
+            return span < 1e-6f ? to : a.value + (to - a.value) * (tick - a.tick) / span;
         }
     }
     return keys.back().value;
@@ -162,6 +175,15 @@ Animation Animation::over(const Animation& base, float base_tick) const
         for (size_t k = 0; k < held.components.size(); ++k) held.components[k] = {{0.0f, c.sample(k, base_tick)}};
         out.channels.push_back(std::move(held));
     }
+    // And the IK chains of the limbs it leaves to the base (a foot planted
+    // by the base's chain stays planted under a sip).
+    for (const IkChain& chain : base.ik_chains) {
+        if (!base.sim_target(chain.target)) continue;
+        if (std::any_of(ik_chains.begin(), ik_chains.end(), [&](const IkChain& mine) { return mine.end == chain.end && sim_target(mine.target); })) continue;
+        IkChain added = chain;
+        added.target = body;
+        out.ik_chains.push_back(std::move(added));
+    }
     return out;
 }
 
@@ -182,6 +204,25 @@ Animation Animation::with(const Animation& overlay, bool replace) const
         added.target = body;
         if (mine != out.channels.end()) *mine = std::move(added);
         else out.channels.push_back(std::move(added));
+    }
+    // A carry pose holds the arm by its hand target (the espresso cup's
+    // keeps the hand up by the collarbone): its IK chains come along, in
+    // place of the base's for the same limb. (Taking its channels alone
+    // left the walk's own arm swing in charge.)
+    for (const IkChain& chain : overlay.ik_chains) {
+        if (!overlay.sim_target(chain.target)) continue;
+        IkChain added = chain;
+        added.target = body;
+        auto mine = std::find_if(out.ik_chains.begin(), out.ik_chains.end(), [&](const IkChain& m) { return m.end == chain.end && out.sim_target(m.target); });
+        if (mine != out.ik_chains.end() && !replace) continue;
+        // Nor over an arm the base animation moves itself.
+        if (!replace && std::any_of(channels.begin(), channels.end(), [&](const AnimationChannel& c) {
+                const uint32_t h = crc32_mpeg2(c.name);
+                return c.attribute == AnimationChannel::Rotation && sim_target(c.target) && (h == chain.end || h == chain.begin);
+            }))
+            continue;
+        if (mine != out.ik_chains.end()) *mine = std::move(added);
+        else out.ik_chains.push_back(std::move(added));
     }
     return out;
 }

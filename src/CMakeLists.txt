@@ -71,6 +71,7 @@ add_library(genie_core STATIC
     content/audio.cpp
     app/neighborhood_view.cpp
     app/animation_lab.cpp
+    app/interaction_sweep.cpp
     content/cas_catalog.cpp
     app/create_a_sim.cpp
     app/camera_rig.cpp

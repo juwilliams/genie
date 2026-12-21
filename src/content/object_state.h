@@ -75,6 +75,8 @@ bool update_person_data_from_lot(const DbpfPackage& lot, uint16_t id, std::vecto
 // The money of the family living on the lot with this instance number, from
 // the neighbourhood's family records; nothing when no family lives there.
 std::optional<int64_t> family_funds(const DbpfPackage& neighborhood, uint32_t lot_instance);
+// The instance of the family record of the household living on a lot.
+std::optional<uint32_t> family_on_lot(const DbpfPackage& neighborhood, uint32_t lot_instance);
 // The GUIDs of the Sims of the household living on a lot (its family
 // record's members); empty when no family lives there.
 std::vector<uint32_t> family_members(const DbpfPackage& neighborhood, uint32_t lot_instance);

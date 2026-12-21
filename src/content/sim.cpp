@@ -769,6 +769,7 @@ public:
             float total = 0;
             std::optional<SimTransform> turn; // the heaviest target's turn
             float heaviest = -1;
+            float blended[3][3] = {}; // the targets' turns, by weight
             for (const Animation::IkTarget& g : chain.targets) {
                 const std::string* at = name_of(g.translation);
                 if (!at) continue;
@@ -784,19 +785,54 @@ public:
                     if (const int j = joint(g.bone); j >= 0) frame = w(j);
                     break;
                 case 2:
-                    if (ik_object && *ik_object) frame = (*ik_object)(g.bone);
+                    if (ik_object && *ik_object) frame = (*ik_object)(g.bone, g.bone_mirror);
                     break;
                 default: break;
                 }
                 if (!frame) continue;
-                SimTransform goal = *frame * keyed(*at);
+                // Where from the translation channel, the turn from the
+                // rotation channel (a thigh target keys them on two: a
+                // position-only "_noxyzoffset" one and the hand control's
+                // own), then the second rotation on top.
+                SimTransform local = keyed(*at);
+                if (const std::string* r = name_of(g.rotation); r && *r != *at) {
+                    const SimTransform turn = keyed(*r);
+                    for (int i = 0; i < 3; ++i) {
+                        for (int j = 0; j < 3; ++j) local.m[i][j] = turn.m[i][j];
+                    }
+                }
+                SimTransform goal = *frame * local;
                 if (const std::string* r2 = name_of(g.rotation2)) goal = goal * keyed(*r2);
                 if (weight > heaviest) heaviest = weight, turn = goal;
+                {
+                    // Turns blend as their positions do (taking the heaviest
+                    // alone snapped the hand round as one target took over).
+                    const SimTransform gt = turn_of(goal);
+                    for (int i = 0; i < 3; ++i) {
+                        for (int j = 0; j < 3; ++j) blended[i][j] += gt.m[i][j] * weight;
+                    }
+                }
                 const V3 p = position(goal);
                 sum = sum + p * weight;
                 total += weight;
             }
             if (!turn) continue;
+            if (total > 1e-4f && chain.targets.size() > 1) {
+                // Back to a turn: the blend's axes made square again.
+                V3 x{blended[0][0], blended[1][0], blended[2][0]}, y{blended[0][1], blended[1][1], blended[2][1]};
+                x = normalized(x);
+                y = normalized(y - x * dot(y, x));
+                const V3 zb{blended[0][2], blended[1][2], blended[2][2]};
+                const V3 z = dot(cross(x, y), zb) < 0 ? cross(x, y) * -1.0f : cross(x, y); // a mirrored frame stays mirrored
+                if (length(x) > 0.5f && length(y) > 0.5f) {
+                    const V3 cols[3] = {x, y, z};
+                    for (int c = 0; c < 3; ++c) {
+                        turn->m[0][c] = cols[c].x;
+                        turn->m[1][c] = cols[c].y;
+                        turn->m[2][c] = cols[c].z;
+                    }
+                }
+            }
             V3 goal = total > 1e-4f ? sum * (1 / total) : position(*turn);
             // The chain's own weight: how far it follows its targets
             // rather than the limb's keyed (or resting) pose.

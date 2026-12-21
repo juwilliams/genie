@@ -394,6 +394,21 @@ std::optional<int64_t> family_funds(const DbpfPackage& neighborhood, uint32_t lo
     return std::nullopt;
 }
 
+std::optional<uint32_t> family_on_lot(const DbpfPackage& neighborhood, uint32_t lot_instance)
+{
+    if (lot_instance == 0) return std::nullopt;
+    for (const auto& e : neighborhood.entries()) {
+        if (e.key.type != type_ids::Family || e.key.instance == 0 || e.key.instance >= 0x7F00) continue;
+        std::string error;
+        const auto data = neighborhood.read(e, error);
+        if (!data || data->size() < 16 || std::memcmp(data->data(), "IMAF", 4) != 0) continue;
+        uint32_t lot = 0;
+        std::memcpy(&lot, data->data() + 12, 4);
+        if (lot == lot_instance) return e.key.instance;
+    }
+    return std::nullopt;
+}
+
 std::vector<uint32_t> family_members(const DbpfPackage& neighborhood, uint32_t lot_instance)
 {
     if (lot_instance == 0) return {};

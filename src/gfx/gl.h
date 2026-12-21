@@ -58,6 +58,9 @@ inline constexpr GLenum FRONT = 0x0404;
 inline constexpr GLenum BACK = 0x0405;
 inline constexpr GLenum SCISSOR_TEST = 0x0C11;
 inline constexpr GLenum LEQUAL = 0x0203;
+inline constexpr GLenum TIME_ELAPSED = 0x88BF;
+inline constexpr GLenum QUERY_RESULT = 0x8866;
+inline constexpr GLenum QUERY_RESULT_AVAILABLE = 0x8867;
 inline constexpr GLenum COLOR_BUFFER_BIT = 0x00004000;
 inline constexpr GLenum DEPTH_BUFFER_BIT = 0x00000100;
 inline constexpr GLenum ARRAY_BUFFER = 0x8892;
@@ -160,7 +163,13 @@ inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
     X(void, DeleteRenderbuffers, GLsizei, const GLuint*) \
     X(void, BindRenderbuffer, GLenum, GLuint) \
     X(void, RenderbufferStorage, GLenum, GLenum, GLsizei, GLsizei) \
-    X(void, FramebufferRenderbuffer, GLenum, GLenum, GLenum, GLuint)
+    X(void, FramebufferRenderbuffer, GLenum, GLenum, GLenum, GLuint) \
+    X(void, GenQueries, GLsizei, GLuint*) \
+    X(void, DeleteQueries, GLsizei, const GLuint*) \
+    X(void, BeginQuery, GLenum, GLuint) \
+    X(void, EndQuery, GLenum) \
+    X(void, GetQueryObjectiv, GLuint, GLenum, GLint*) \
+    X(void, GetQueryObjectui64v, GLuint, GLenum, uint64_t*)
 
 #define GENIE_GL_DECLARE(ret, name, ...) using PFN_##name = ret(GENIE_GLAPI*)(__VA_ARGS__); extern PFN_##name name;
 GENIE_GL_FUNCS(GENIE_GL_DECLARE)

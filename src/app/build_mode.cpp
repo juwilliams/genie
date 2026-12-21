@@ -685,6 +685,7 @@ void NeighborhoodView::finish_build_drag()
 bool NeighborhoodView::apply_build_edit(const std::function<std::optional<int64_t>(LotArchitecture&, lot_edit::LineMap&)>& edit)
 {
     if (m_selected < 0) return false;
+    m_room_lot = -1; // the rooms are worked out again
     const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
     std::string error;
     auto current = lot_architecture(lot, error);

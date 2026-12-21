@@ -92,7 +92,9 @@ struct SimRig {
 // Where a node of the animation's IK object (the espresso machine's
 // steamer lever, by its name's hash) is in the animation's space, for hand
 // targets keyed from it; none when the object or node isn't known.
-using IkObjectFrame = std::function<std::optional<SimTransform>(uint32_t node_hash)>;
+// (With the node a mirrored animation uses instead, 0 for none: the
+// chair's seat grab on the Sim's other side.)
+using IkObjectFrame = std::function<std::optional<SimTransform>(uint32_t node_hash, uint32_t mirror_hash)>;
 // What a limb's IK was asked for and what it reached, in the animation's
 // space (for the animation lab's overlay): the end bone, its goal, the
 // pole its middle joint bent toward (when keyed) and where the end got to.

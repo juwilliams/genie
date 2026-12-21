@@ -108,7 +108,7 @@ std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries
         if (n.empty() || n[0] == '*') continue;
         // Entries sharing a name are alternatives (each offered when its own
         // check passes); all are kept, and the menu shows the name once.
-        out.push_back({std::move(n), e.action, e.guard});
+        out.push_back({std::move(n), e.action, e.guard, e.name_index});
     }
     return out;
 }
@@ -208,8 +208,19 @@ std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared
     index();
     const Table* t = table(group);
     if (!t && shared_group) t = table(shared_group);
-    if (!t || row >= t->entries.size()) return std::nullopt;
-    const InteractionEntry& e = t->entries[row];
+    if (!t) return std::nullopt;
+    // Scripts number an interaction by its name's place in the names list
+    // (as The Sims did), not by its place in the table: a book's "Read" is
+    // number 3, though it's the table's second entry.
+    const InteractionEntry* found = nullptr;
+    for (const InteractionEntry& e : t->entries) {
+        if (e.name_index == row) {
+            found = &e;
+            break;
+        }
+    }
+    if (!found) return std::nullopt;
+    const InteractionEntry& e = *found;
     MenuEntry out;
     out.name = t->names.get(e.name_index).value_or("");
     out.action = e.action;
