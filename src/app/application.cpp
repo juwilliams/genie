@@ -281,6 +281,16 @@ bool Application::init(const LaunchOptions& options)
         m_hood_view->set_sound_player([this](const std::string& name, float volume, float pan) {
             if (m_sound) m_sound->play_event(instance_hash(name), AudioMixer::Bus::Effects, volume, pan);
         });
+        // Scripts' sounds (a piano's music) play on until they end or are stopped.
+        NeighborhoodView::ScriptSounds sounds;
+        sounds.play = [this](const std::string& name, float volume, float pan, bool loop) {
+            return m_sound ? m_sound->play_event(instance_hash(name), AudioMixer::Bus::Effects, volume, pan, loop) : 0;
+        };
+        sounds.stop = [this](int voice) {
+            if (m_sound) m_sound->mixer().stop(voice, 0.3f);
+        };
+        sounds.playing = [this](int voice) { return m_sound && m_sound->mixer().playing(voice); };
+        m_hood_view->set_script_sounds(std::move(sounds));
     }
     if (!m_live_hud->load(error)) {
         log::error("Live mode panels unavailable: {}", error);
@@ -895,6 +905,7 @@ void Application::render()
             // --family-tree: pick a resident first, so the tree has a Sim to centre on.
             if (m_launch_family_tree) m_hood_view->pick_first_sim_if_none();
             m_live_hud->update(m_hood_view->hud_info());
+            for (const auto& notice : m_hood_view->take_notices()) m_live_hud->notice(notice);
             if (m_launch_family_tree && m_live_hud->open_family_tree()) m_launch_family_tree = false;
             m_live_hud->draw(uw, uh);
         }

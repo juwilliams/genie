@@ -370,3 +370,66 @@ TEST_CASE("a live interaction waits for its animations and idling, and winds dow
     CHECK(t.result);
     CHECK(t.error.empty());
 }
+
+TEST_CASE("Dialog's text notifications reach the tray with their strings, and the script keeps their id")
+{
+    // Private 0x1000: show a Sim notification (style 0) of private string 1,
+    // its id into temp 2; change it to string 2; take it down; true.
+    auto dialog = [](uint8_t kind, uint8_t message) {
+        std::vector<uint8_t> o(16, 0);
+        o[2] = message;   // the message, 1-based
+        o[5] = kind;      // 8 show, 9 stop, 10 modify
+        o[7] = 2 << 4;    // the temp with the notification's id
+        o[12] = 0;        // TNS style: a Sim
+        return o;
+    };
+    const auto code = script("Chat", 0x8007, 0, 0,
+        {{0x0024, 1, F, dialog(0x08, 1)}, {0x0024, 2, F, dialog(0x0A, 2)}, {0x0024, T, F, dialog(0x09, 0)}});
+    // STR# 0x12D: two US English strings.
+    std::vector<uint8_t> strings(64, 0);
+    add16(strings, 0xFFFD);
+    add16(strings, 2);
+    for (const char* s : {"$Me says hello", "Goodbye"}) {
+        strings.push_back(1);
+        strings.insert(strings.end(), s, s + std::strlen(s) + 1);
+        strings.push_back(0);
+    }
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code},
+                                                    {ResourceKey{type_ids::TextList, kGroup, 0x12D, 0}, strings}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, owner;
+    me.id = 1;
+    owner.id = 2;
+    owner.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &owner}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    std::vector<SimAntics::Notification> seen;
+    vm.notify = [&](const SimAntics::Notification& n) {
+        seen.push_back(n);
+        return n.kind == SimAntics::Notification::Kind::Show ? 7 : n.id;
+    };
+    auto t = vm.start(0x1000, me, owner, 2);
+    CHECK(t.done);
+    CHECK(t.result);
+    CHECK(seen.size() == 3);
+    if (seen.size() == 3) {
+        CHECK(seen[0].kind == SimAntics::Notification::Kind::Show);
+        CHECK(seen[0].text == "$Me says hello"); // tokens are filled in by the lot
+        CHECK(seen[0].style == 0);
+        CHECK(seen[0].me == 1);
+        CHECK(seen[1].kind == SimAntics::Notification::Kind::Modify);
+        CHECK(seen[1].id == 7);
+        CHECK(seen[1].text == "Goodbye");
+        CHECK(seen[2].kind == SimAntics::Notification::Kind::Stop);
+        CHECK(seen[2].id == 7);
+    }
+    CHECK(me.temps[2] == 7);
+}

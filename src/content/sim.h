@@ -152,8 +152,14 @@ std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const
 // Moves an object mesh's parts: each vertex of `rest` (as the model library
 // built it, in the rest pose) follows its joint (ModelMesh::joints) by
 // `deltas`, written to `out`'s positions and normals. Meshes without joints
-// are copied unchanged.
+// are copied unchanged. With `weights` (one per ModelMesh::morphs), each
+// morph's offsets are added first, by its weight.
 void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out);
+void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out, const std::vector<float>& weights);
+
+// The weight `animation` gives each of a mesh's morphs at `tick` (a channel
+// of the morph's name keying Weight), 0 for those it doesn't key.
+std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick);
 
 // A neighborhood's Sims by object GUID: the GUID in each character file's
 // object definition, mapped to that file.
@@ -211,8 +217,12 @@ public:
 
     // `character_file` is the Sim's package in the neighborhood's Characters folder.
     // `rig`, when given, receives what it takes to animate the model.
+    // `outfit`: which of the Sim's outfits, by the flag its appearance lists
+    // it under (1 everyday, 8 swimwear, 16 sleepwear, 32 formal, 64
+    // underwear, 128 naked, 256 maternity, 512 athletic). Naked keeps the
+    // everyday hair (the naked list has a bald placeholder).
     std::shared_ptr<const Model> build(const std::filesystem::path& character_file, std::string& error, Stats* stats = nullptr,
-        SimRig* rig = nullptr);
+        SimRig* rig = nullptr, uint32_t outfit = 1);
     // A Sim put together in Create a Sim, from the game's parts alone.
     std::shared_ptr<const Model> build(const SimLook& look, std::string& error, Stats* stats = nullptr, SimRig* rig = nullptr);
 

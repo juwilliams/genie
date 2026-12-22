@@ -2,6 +2,7 @@
 
 #include "app/family_tree_popup.h"
 #include "app/neighborhood_view.h"
+#include "app/notification_tray.h"
 #include "app/wants_panel.h"
 #include "content/buy_catalog.h"
 #include "content/image.h"
@@ -86,6 +87,12 @@ public:
     // The catalog's picked object is no longer held (placed, put back, sold).
     void clear_catalog_pick() { m_catalog_picked.reset(); }
     bool has_catalog_pick() const { return m_catalog_picked.has_value(); }
+
+    // The notification tray down the top right (notification_tray.cpp):
+    // a script's notice put up, changed or taken down. A Sim's head shot is
+    // found from the notice's character file.
+    void notice(const NeighborhoodView::NoticeEvent& event);
+    NotificationTray* notifications() { return m_notifications.get(); }
 
     // Fills the panels from the game's state.
     void update(const NeighborhoodView::HudInfo& info);
@@ -205,6 +212,9 @@ private:
     std::unique_ptr<ui::View> m_relations, m_career, m_simology, m_rewards;
     // The Relationships panel's Family Tree button's popup.
     std::unique_ptr<FamilyTreePopup> m_family_tree;
+    std::unique_ptr<NotificationTray> m_notifications;
+    // The tray shows (and takes the mouse) in live mode, as the game's.
+    bool tray_shown() const { return m_notifications && m_loaded && !side_panel() && !family_tree_open(); }
     std::function<const FamilyGraph*()> m_family_source;
     std::unique_ptr<ui::View> m_options, m_buy, m_build, m_option_page;
     uint32_t m_option_page_id = 0;

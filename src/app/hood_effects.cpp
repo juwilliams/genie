@@ -42,6 +42,9 @@ struct HoodEffects {
     std::vector<FxModelDraw> model_draws;
     std::vector<gfx::ModelInstance> instances;
     std::vector<gfx::ParticleQuad> quads;
+    // On a lot: which lot, and what plays by its key.
+    int lot = -1;
+    std::unordered_map<std::string, int> keyed;
 };
 
 int NeighborhoodView::decoration_ghost_model(const std::string& cres_name)
@@ -52,22 +55,33 @@ int NeighborhoodView::decoration_ghost_model(const std::string& cres_name)
     return model_id(cres_name);
 }
 
+// The game's effects (read once, shared by the neighborhood's player and the lot's).
+std::shared_ptr<const EffectsDirectory> NeighborhoodView::effects_directory()
+{
+    if (m_fx_tried) return m_fx_directory;
+    m_fx_tried = true;
+    std::string error;
+    const ResourceKey key{type_ids::EffectsDirectory, kEffectsGroup, 1, 0};
+    auto data = m_resources.read(key, error);
+    auto dir = data ? EffectsDirectory::parse(*data, error) : std::nullopt;
+    if (!dir) {
+        log::warn("Effects unavailable: {}", error);
+        return nullptr;
+    }
+    log::info("Effects: {} visual effects, {} particle systems", dir->visuals.size(), dir->particles.size());
+    m_fx_directory = std::make_shared<const EffectsDirectory>(std::move(*dir));
+    return m_fx_directory;
+}
+
 void NeighborhoodView::update_hood_effects(double dt)
 {
     if (!m_hood_fx) m_hood_fx = std::make_shared<HoodEffects>();
     HoodEffects& fx = *m_hood_fx;
     if (!fx.tried) {
         fx.tried = true;
-        std::string error;
-        const ResourceKey key{type_ids::EffectsDirectory, kEffectsGroup, 1, 0};
-        auto data = m_resources.read(key, error);
-        auto dir = data ? EffectsDirectory::parse(*data, error) : std::nullopt;
-        if (!dir) {
-            log::warn("Effects unavailable: {}", error);
-            return;
-        }
-        log::info("Effects: {} visual effects, {} particle systems", dir->visuals.size(), dir->particles.size());
-        fx.player = std::make_unique<EffectsPlayer>(std::make_shared<const EffectsDirectory>(std::move(*dir)), 0x5EED);
+        auto dir = effects_directory();
+        if (!dir) return;
+        fx.player = std::make_unique<EffectsPlayer>(std::move(dir), 0x5EED);
         fx.player->set_ground([this](float x, float y) { return ground_height(m_site_map, x, y); });
     }
     if (!fx.player) return;
@@ -130,7 +144,11 @@ void NeighborhoodView::update_hood_effects(double dt)
 void NeighborhoodView::draw_hood_effects(const gfx::Mat4& vp, bool particles)
 {
     if (!m_hood_fx || !m_hood_fx->player || m_selected >= 0) return;
-    HoodEffects& fx = *m_hood_fx;
+    draw_effects(*m_hood_fx, vp, particles, true);
+}
+
+void NeighborhoodView::draw_effects(HoodEffects& fx, const gfx::Mat4& vp, bool particles, bool on_ground)
+{
     const gfx::Mat4 to_view = gfx::Mat4::game_to_view();
     // Clip space from the game's: its rows give the camera's axes there.
     const gfx::Mat4 clip = vp * to_view;
@@ -182,7 +200,8 @@ void NeighborhoodView::draw_hood_effects(const gfx::Mat4& vp, bool particles)
             const float u = static_cast<float>(i) / kSteps, v = static_cast<float>(j) / kSteps;
             const float lx = (u - 0.5f) * d.size, ly = (0.5f - v) * d.size;
             const float x = d.center.x + lx * c - ly * s, y = d.center.y + lx * s + ly * c;
-            const float z = std::max(ground_height(m_site_map, x, y), d.center.z - 1.0f) + 0.25f;
+            // (On a lot, laid on the floor where it is.)
+            const float z = on_ground ? std::max(ground_height(m_site_map, x, y), d.center.z - 1.0f) + 0.25f : d.center.z + 0.02f;
             gfx::ParticleVertex out{x, y, z, u * d.repeat + d.offset[0], v * d.repeat + d.offset[1], d.color[0], d.color[1], d.color[2], d.color[3]};
             return out;
         };
@@ -218,6 +237,88 @@ void NeighborhoodView::draw_hood_effects(const gfx::Mat4& vp, bool particles)
     std::stable_sort(fx.quads.begin(), fx.quads.end(), [](const auto& a, const auto& b) { return a.depth > b.depth; });
     fx.quads.insert(fx.quads.begin(), decal_quads.begin(), decal_quads.end());
     fx.renderer.draw(clip, fx.quads);
+}
+
+// The open lot's effects: what its objects' and Sims' animations start (a
+// bath's steam, a shower's spray) and scripts' Effect steps. Each plays
+// under a key (what it's on and its name), so the step or animation event
+// that stops it finds it.
+HoodEffects* NeighborhoodView::lot_effects()
+{
+    if (m_selected < 0) return nullptr;
+    if (!m_lot_fx) m_lot_fx = std::make_shared<HoodEffects>();
+    HoodEffects& fx = *m_lot_fx;
+    if (!fx.tried) {
+        fx.tried = true;
+        auto dir = effects_directory();
+        if (!dir) return nullptr;
+        fx.player = std::make_unique<EffectsPlayer>(std::move(dir), 0x10F7);
+        fx.player->set_ground([this](float x, float y) { return ground_height(m_site_map, x, y); });
+    }
+    if (!fx.player) return nullptr;
+    // Another lot: what played on the last one is gone.
+    const int lot = m_lots[static_cast<size_t>(m_selected)].id;
+    if (fx.lot != lot) {
+        fx.player->clear();
+        fx.keyed.clear();
+        fx.lot = lot;
+    }
+    return &fx;
+}
+
+void NeighborhoodView::start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world)
+{
+    HoodEffects* fx = lot_effects();
+    if (!fx) return;
+    if (auto it = fx->keyed.find(key); it != fx->keyed.end()) {
+        if (fx->player->playing_id(it->second)) return; // already going
+        fx->keyed.erase(it);
+    }
+    const gfx::Mat4 game = gfx::Mat4::game_to_view().inverse() * view_world;
+    const int id = fx->player->start(name, game);
+    if (id < 0) {
+        log::debug("Effect {} unknown", name);
+        return;
+    }
+    log::debug("Effect {} starts ({})", name, key);
+    fx->keyed[key] = id;
+}
+
+void NeighborhoodView::stop_lot_effect(const std::string& key, bool softly)
+{
+    if (!m_lot_fx || !m_lot_fx->player) return;
+    HoodEffects& fx = *m_lot_fx;
+    auto stop = [&](int id) { softly ? fx.player->stop_softly(id) : fx.player->stop(id); };
+    if (!key.empty() && key.back() == '*') {
+        // Everything on one thing ("<instance>:*").
+        const std::string prefix = key.substr(0, key.size() - 1);
+        for (auto it = fx.keyed.begin(); it != fx.keyed.end();) {
+            if (it->first.starts_with(prefix)) {
+                stop(it->second);
+                it = fx.keyed.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+    if (auto it = fx.keyed.find(key); it != fx.keyed.end()) {
+        stop(it->second);
+        log::debug("Effect stops ({})", key);
+        fx.keyed.erase(it);
+    }
+}
+
+void NeighborhoodView::update_lot_effects(double dt)
+{
+    if (m_selected < 0 || !m_lot_fx || !m_lot_fx->player) return;
+    m_lot_fx->player->update(static_cast<float>(dt));
+}
+
+void NeighborhoodView::draw_lot_effects(const gfx::Mat4& vp, bool particles)
+{
+    if (m_selected < 0 || !m_lot_fx || !m_lot_fx->player || !m_lot_fx->player->playing()) return;
+    draw_effects(*m_lot_fx, vp, particles, false);
 }
 
 } // namespace genie

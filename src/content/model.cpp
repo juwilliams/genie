@@ -404,6 +404,14 @@ bool ModelLibrary::add_shape(Model& model, const ResourceKey& shape_key, const A
                 }
             }
             mesh.indices = p.indices;
+            for (const sg::Primitive::Morph& pm : p.morphs) {
+                if (pm.target >= data->morph_names.size() || data->morph_names[pm.target].second.empty()) continue;
+                ModelMesh::Morph morph;
+                morph.name = data->morph_names[pm.target].second;
+                morph.deltas.resize(vcount * 3);
+                for (size_t i = 0; i < vcount && (i + 1) * 3 <= pm.deltas.size(); ++i) m.vector(&pm.deltas[i * 3], &morph.deltas[i * 3]);
+                mesh.morphs.push_back(std::move(morph));
+            }
             if (p.rigid_joint >= 0) {
                 mesh.joints.assign(1, p.rigid_joint);
             } else if (joint >= 0 && p.bones.empty()) {

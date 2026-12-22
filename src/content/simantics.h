@@ -54,6 +54,8 @@ public:
 
 private:
     const ResourceIndex& m_resources;
+    // genie's own changes to a few of the game's scripts, made as they load.
+    static void house_rules(uint32_t group, uint16_t id, Behavior& b);
     std::unordered_map<uint64_t, std::optional<Behavior>> m_behaviors;
     std::unordered_map<uint64_t, std::optional<BehaviorConstants>> m_constants;
     std::unordered_map<uint32_t, uint32_t> m_semi_globals;
@@ -273,6 +275,10 @@ public:
     // object" tells (0 its object id on this lot, 1 whether it lives here,
     // 2 its age). Nothing when not known.
     std::function<std::optional<int16_t>(int16_t neighbor, int index, bool person_data)> neighbor_data;
+    // Value `index` of a room (as room_of numbers them), in the game's
+    // order: 0 ambient light, 1 outside, 2 level, 3 area in tiles, 4 pool,
+    // 5 windows. Nothing when not known.
+    std::function<std::optional<int16_t>(int16_t room, int index)> room_value;
     // Makes an object of a GUID beside `near`; its id, or nothing.
     std::function<std::optional<int16_t>(uint32_t guid, int16_t near)> create_object;
     // Takes away an object a script made (others stay).
@@ -290,6 +296,18 @@ public:
     // Sets (or with "" stops) the pose a Sim keeps over whatever it does
     // (Animate Overlay: how it holds what it carries), live only.
     std::function<void(int16_t sim, const std::string& animation)> overlay;
+    // An object's overlay (Animate Overlay on an object): its id and the animation's name.
+    std::function<void(int16_t object, const std::string& animation)> object_overlay;
+    // Effect Stop/Start (live only): an object's or Sim's effect started or
+    // stopped, by name (its "Effects" list's), at a bone of it (its "Object
+    // bones" list's, empty for its own place). An empty name stops all on it.
+    std::function<void(int16_t object, bool start, const std::string& effect, const std::string& bone)> effect;
+    // Play / Stop Sound Event (live only): a sound event started or stopped
+    // by name (its "Sound ID Table" entry) on the object running the script.
+    std::function<void(int16_t object, bool start, const std::string& sound)> sound;
+    // Change Outfit (live only): a Sim puts on one of its outfits, by the
+    // scripts' outfit number (0 everyday, 1 naked, 2 swimwear, 3 athletic, ...).
+    std::function<void(int16_t sim, int16_t outfit)> outfit;
     // Snaps an object into a container slot of another (a Sim's hand, a
     // fridge's shelf), after the scripts' own record of it has changed.
     std::function<void(int16_t id, int16_t container, int slot)> snap_object;
@@ -303,6 +321,9 @@ public:
     // it. False when the Sim can't be put there.
     enum class SnapTo { RoutingSlot, Contained, InFront };
     std::function<bool(int16_t sim, int16_t object, SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot)> snap_sim;
+    // Whether a Snap could put the Sim there (the spot not taken by an
+    // object or behind a wall), without moving it: Snap's "test only".
+    std::function<bool(int16_t sim, int16_t object, SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot)> snap_free;
     // Snap Into for a Sim: into container slot `slot` of `object` (a seat),
     // keeping the way it faces. False when it can't.
     std::function<bool(int16_t sim, int16_t object, int slot)> snap_sim_into;
@@ -314,6 +335,24 @@ public:
     // Sim `owner` (an object id), about `subject` (an object id, or 0), with a
     // number; `mode` 0 counts it, the others only set the Sim's wants up.
     std::function<void(int16_t owner, uint32_t want, int16_t subject, int16_t value, uint8_t mode)> want_satisfy;
+
+    // Dialog's text notifications ("TNS"), live only: a script puts one up
+    // in the notification tray, changes its text, or takes it down. The text
+    // is the script's own string, its tokens ($Me, $Local:0, ...) not yet
+    // filled in; the values they name come with it.
+    struct Notification {
+        enum class Kind { Show, Modify, Append, Stop } kind = Kind::Show;
+        int style = 1;            // the TNS style: 0 Sim, 1 System, 2 System Dialog, 3 Birthday, 4 Sim about an object
+        int id = 0;               // Modify, Append, Stop: the one to change (as Show returned it)
+        std::string text;
+        int16_t me = 0, stack_object = 0;
+        uint32_t private_group = 0, semi_group = 0; // where its other strings are
+        std::vector<int16_t> locals, args;
+        std::array<int16_t, 8> temps{};
+        int priority = 0, timeout = 0;
+    };
+    // Returns Show's id for the notification (the script keeps it in a temp), 0 if not shown.
+    std::function<int(const Notification&)> notify;
 
     // Why the last run was Unknown.
     const std::string& unknown_reason() const { return m_reason; }
@@ -384,6 +423,16 @@ private:
     std::unordered_map<int, int16_t> m_advert; // what check scripts set for autonomy
     Mode m_mode = Mode::Check;
     Thread* m_thread = nullptr; // live: the thread running
+    // A Sim's overlay that names a script for its events (Animate Overlay,
+    // operands 4-5): stopped, the script hears it ended, as the game tells
+    // it (the diary's writing overlay puts the pen away then).
+    struct OverlayEvents {
+        uint16_t animation = 0, table = 0, tree = 0;
+        uint32_t private_group = 0, semi_group = 0;
+        int16_t stack_object = 0;
+    };
+    std::unordered_map<int16_t, OverlayEvents> m_overlay_events; // by Sim
+    void end_overlay(VmObject& sim, const OverlayEvents& o);
     // A function's entry in an object's function table, from the number scripts use.
     static size_t function_entry(uint16_t function);
     // Planning (see plan()).

@@ -74,6 +74,14 @@ struct ModelMesh {
     // object's parts (a door's leaf, a drawer): one entry when the whole mesh
     // follows one joint, empty when the geometry isn't skinned.
     std::vector<int16_t> joints;
+    // Blend shapes: xyz offsets per vertex (in the model's space) that an
+    // animation adds by a weight it keys under the morph's name ("expand":
+    // a sink's water spreading to the basin's edges).
+    struct Morph {
+        std::string name;
+        std::vector<float> deltas;
+    };
+    std::vector<Morph> morphs;
 };
 
 struct Model {

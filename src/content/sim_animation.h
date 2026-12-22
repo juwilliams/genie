@@ -16,7 +16,7 @@ inline constexpr uint32_t Animation = 0xFB00791E; // ANIM: a scenegraph collecti
 // One animated value of a skeleton node: a rotation, a position or a single
 // number, each component keyed over time (in ticks).
 struct AnimationChannel {
-    enum Attribute : int { Rotation = 0, Position = 1 };
+    enum Attribute : int { Rotation = 0, Position = 1, Weight = 2 }; // Weight: a morph's (blend shape's), one component
     enum Kind : int { Scalar = 0, EulerDegrees = 3, Vector = 4 };
 
     struct Key {
@@ -38,7 +38,7 @@ struct AnimationChannel {
 // `text` holds its settings, one "key=value" a line ("sound_name=door_open").
 struct AnimationEvent {
     float tick = 0;
-    int type = 0; // 1014 for sounds
+    int type = 0; // 1014 for sounds, 1005 for scripts' events, 8 for effects
     std::string text;
 
     // The value of a setting, empty when it isn't there.
@@ -135,6 +135,11 @@ struct Animation {
     // carry pose's arm on a walk): in place of this one's own where
     // `replace`, else only where this one leaves them be.
     Animation with(const Animation& overlay, bool replace) const;
+    // This animation under `over`, an object's overlay: wherever `over`
+    // keys a node (any skeleton's), its keys take the place of this one's
+    // (the espresso cup's pose in the hand over the animation that empties
+    // it, which otherwise sets the cup back to where it sits in the machine).
+    Animation topped_by(const Animation& over) const;
 };
 
 } // namespace genie

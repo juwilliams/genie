@@ -161,6 +161,7 @@ constexpr std::pair<uint32_t, const char*> kCategories[] = {
     {0x01, "hair"}, {0x02, "face"}, {0x04, "top"}, {0x08, "body"}, {0x10, "bottom"}, {0x20, "accessory"},
 };
 constexpr uint32_t kEverydayOutfit = 1;
+constexpr uint32_t kNakedOutfit = 128;
 
 struct Part {
     std::string category;
@@ -1468,15 +1469,52 @@ std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const
 
 void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out)
 {
+    pose_object_mesh(rest, deltas, out, {});
+}
+
+std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick)
+{
+    std::vector<float> weights(mesh.morphs.size(), 0.0f);
+    for (size_t k = 0; k < mesh.morphs.size(); ++k) {
+        for (const AnimationChannel& c : animation.channels) {
+            if (c.attribute != AnimationChannel::Weight || c.components.empty() || c.name.size() != mesh.morphs[k].name.size()) continue;
+            if (!std::equal(c.name.begin(), c.name.end(), mesh.morphs[k].name.begin(),
+                    [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
+                continue;
+            }
+            weights[k] = c.sample(0, tick);
+            break;
+        }
+    }
+    return weights;
+}
+
+void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out, const std::vector<float>& weights)
+{
     out.vertices.resize(rest.vertices.size());
     const size_t n = rest.vertices.size() / 8;
-    if (rest.joints.empty()) {
+    const bool morphed = std::any_of(weights.begin(), weights.end(), [](float w) { return w != 0.0f; });
+    if (rest.joints.empty() && !morphed) {
         out.vertices = rest.vertices;
         return;
     }
     for (size_t i = 0; i < n; ++i) {
+        float moved[8];
         const float* src = &rest.vertices[i * 8];
+        if (morphed) {
+            std::memcpy(moved, src, sizeof moved);
+            for (size_t k = 0; k < weights.size() && k < rest.morphs.size(); ++k) {
+                const std::vector<float>& d = rest.morphs[k].deltas;
+                if (weights[k] == 0.0f || d.size() < (i + 1) * 3) continue;
+                for (int a = 0; a < 3; ++a) moved[a] += weights[k] * d[i * 3 + a];
+            }
+            src = moved;
+        }
         float* dst = &out.vertices[i * 8];
+        if (rest.joints.empty()) {
+            std::memcpy(dst, src, 8 * sizeof(float));
+            continue;
+        }
         const int16_t j = rest.joints.size() == 1 ? rest.joints[0] : rest.joints[i];
         if (j < 0 || static_cast<size_t>(j) >= deltas.size()) {
             std::memcpy(dst, src, 8 * sizeof(float));
@@ -1799,7 +1837,8 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
 
 // ---------------------------------------------------------------- builder
 
-std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& character_file, std::string& error, Stats* stats, SimRig* rig)
+std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& character_file, std::string& error, Stats* stats, SimRig* rig,
+    uint32_t outfit)
 {
     auto package = DbpfPackage::open(character_file, error);
     if (!package) return nullptr;
@@ -1844,12 +1883,15 @@ std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& char
         if (auto c = build.collection(*sk)) skeleton = SimSkeleton::from(*c);
     }
 
-    // The everyday outfit's entries.
+    // The outfit's entries (the everyday one's unless asked for another).
     std::vector<Part> parts;
     const int lists = parse_int(appearance->get("listcnt")).value_or(0);
     for (int i = 0; i < lists && i < 256; ++i) {
         const uint32_t composite = parse_u32(appearance->get(std::format("lk{}", i)));
-        if (composite >> 16 != kEverydayOutfit) continue;
+        const uint32_t wanted = outfit ? outfit : kEverydayOutfit;
+        // Naked: the hair stays the everyday one.
+        const bool hair = (composite & 0xFFFF) == 0x01;
+        if (wanted == kNakedOutfit && hair ? composite >> 16 != kEverydayOutfit : composite >> 16 != wanted) continue;
         std::string category = "other";
         for (const auto& [bit, name] : kCategories) {
             if (composite & bit) {

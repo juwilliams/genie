@@ -1,0 +1,192 @@
+// The lot's text notifications: what the objects' scripts tell the player
+// with the Dialog primitive's "TNS" types ("Some visitors have arrived to
+// welcome you to the neighborhood", a Sim's "Okay, I'll be right over"),
+// their tokens filled in, handed to the HUD's notification tray.
+
+#include "app/neighborhood_view.h"
+
+#include "content/buy_catalog.h"
+#include "content/neighborhood_households.h"
+#include "core/log.h"
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+
+namespace genie {
+
+namespace {
+
+constexpr uint32_t kCatalogStringsType = 0x43545353; // CTSS
+constexpr uint8_t kLanguage = 1;                      // US English, as the rest of the lot's text
+
+bool starts_with_nocase(std::string_view s, std::string_view prefix)
+{
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool NeighborhoodView::hook_notices()
+{
+    m_vm.notify = [this](const SimAntics::Notification& n) { return script_notice(n); };
+    return true;
+}
+
+std::vector<NeighborhoodView::NoticeEvent> NeighborhoodView::take_notices()
+{
+    std::vector<NoticeEvent> out;
+    out.swap(m_notices);
+    return out;
+}
+
+int NeighborhoodView::post_notice(Notice notice)
+{
+    notice.script_id = m_next_notice++;
+    const int id = notice.script_id;
+    m_notices.push_back({NoticeEvent::Kind::Show, std::move(notice)});
+    return id;
+}
+
+std::string NeighborhoodView::notice_name(int16_t object, bool full)
+{
+    auto o = m_vm_objects.find(object);
+    if (o == m_vm_objects.end()) return {};
+    const VmObject& v = o->second;
+    if (v.person) {
+        if (auto f = m_hood_characters.find(v.guid); f != m_hood_characters.end()) {
+            if (auto card = load_sim_card(f->second, kLanguage)) {
+                return full && !card->last_name.empty() ? card->first_name + " " + card->last_name : card->first_name;
+            }
+        }
+        return {};
+    }
+    // An object: its catalog name, else the name its definition was given.
+    if (const ObjectDefinition* def = m_definitions.find(v.guid)) {
+        std::string error;
+        const uint16_t table = def->fields[objd_field::CatalogStrings];
+        if (auto data = m_resources.read({kCatalogStringsType, def->group, table, 0}, error)) {
+            if (auto t = StringTable::parse(*data, error)) {
+                if (auto name = t->get(0, kLanguage); name && !name->empty()) return *name;
+            }
+        }
+        return def->name;
+    }
+    return {};
+}
+
+std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& n)
+{
+    // The game's tokens: $Me (the one running the script), $Object (its
+    // stack object), $Local:N / $Temp:N / $Param:N (a number), $NameLocal:N
+    // (the name of the object whose id is in local N), $NeighborLocal:N (a
+    // Sim by neighbor id), $Neighbor (the stack object, a Sim), $FullName,
+    // and $$ for a dollar sign before a number. Case doesn't matter.
+    auto value = [](const auto& values, int i) -> std::optional<int16_t> {
+        if (i < 0 || static_cast<size_t>(i) >= values.size()) return std::nullopt;
+        return values[static_cast<size_t>(i)];
+    };
+    auto neighbor_name = [&](int16_t neighbor) -> std::string {
+        for (const auto& [guid, id] : m_neighbor_ids) {
+            if (id != static_cast<uint16_t>(neighbor)) continue;
+            if (auto f = m_hood_characters.find(guid); f != m_hood_characters.end()) {
+                if (auto card = load_sim_card(f->second, kLanguage)) return card->first_name;
+            }
+        }
+        return {};
+    };
+    const std::string& in = n.text;
+    std::string out;
+    size_t i = 0;
+    while (i < in.size()) {
+        if (in[i] != '$') {
+            out += in[i++];
+            continue;
+        }
+        if (i + 1 < in.size() && in[i + 1] == '$') {
+            out += '$';
+            ++i;
+            continue;
+        }
+        // The token: letters, then any ":number" parts.
+        size_t end = i + 1;
+        while (end < in.size() && std::isalpha(static_cast<unsigned char>(in[end]))) ++end;
+        const size_t letters = end;
+        std::vector<int> numbers;
+        while (end + 1 < in.size() && in[end] == ':' && std::isdigit(static_cast<unsigned char>(in[end + 1]))) {
+            int v = 0;
+            ++end;
+            while (end < in.size() && std::isdigit(static_cast<unsigned char>(in[end]))) v = v * 10 + (in[end++] - '0');
+            numbers.push_back(v);
+        }
+        const std::string_view word(in.data() + i + 1, letters - i - 1);
+        const int arg = numbers.empty() ? 0 : numbers[0];
+        std::optional<std::string> text;
+        auto is = [&](std::string_view name) { return word.size() == name.size() && starts_with_nocase(word, name); };
+        if (is("Me")) text = notice_name(n.me);
+        else if (is("FullName")) text = notice_name(n.me, true);
+        else if (is("Object") || is("Neighbor")) text = notice_name(n.stack_object);
+        else if (is("Local")) { if (auto v = value(n.locals, arg)) text = std::to_string(*v); }
+        else if (is("Temp")) { if (auto v = value(n.temps, arg)) text = std::to_string(*v); }
+        else if (is("Param")) { if (auto v = value(n.args, arg)) text = std::to_string(*v); }
+        else if (is("NameLocal")) { if (auto v = value(n.locals, arg)) text = notice_name(*v); }
+        else if (is("NeighborLocal")) { if (auto v = value(n.locals, arg)) text = neighbor_name(*v); }
+        else if (is("CatalogLocal")) {
+            if (auto v = value(n.locals, arg)) {
+                if (const ObjectDefinition* def = m_definitions.find(static_cast<uint32_t>(static_cast<uint16_t>(*v)))) text = def->name;
+            }
+        }
+        if (text) {
+            out += *text;
+        } else {
+            // Not known yet: left as the script wrote it, so the gap shows.
+            log::debug("Notification token not filled in: {}", in.substr(i, end - i));
+            out.append(in, i, end - i);
+        }
+        i = end;
+    }
+    return out;
+}
+
+int NeighborhoodView::script_notice(const SimAntics::Notification& n)
+{
+    using Kind = SimAntics::Notification::Kind;
+    if (n.kind == Kind::Stop) {
+        if (n.id) m_notices.push_back({NoticeEvent::Kind::Stop, Notice{.script_id = n.id}});
+        return n.id;
+    }
+    Notice notice;
+    notice.text = fill_notice_tokens(n);
+    if (notice.text.empty()) return 0;
+    // Styles: 0 a Sim speaking, 1 the game, 2 the game with buttons, 3 a
+    // birthday, 4 a Sim speaking about an object.
+    notice.style = n.style == 0 || n.style == 4 ? Notice::Style::Sim
+        : n.style == 2                          ? Notice::Style::SystemDialog
+                                                : Notice::Style::System;
+    // The face shown: the Sim speaking, or for the game's own the Sim it's about.
+    auto character = [&](int16_t id) -> std::filesystem::path {
+        auto o = m_vm_objects.find(id);
+        if (o == m_vm_objects.end() || !o->second.person) return {};
+        auto f = m_hood_characters.find(o->second.guid);
+        return f == m_hood_characters.end() ? std::filesystem::path{} : f->second;
+    };
+    notice.character = character(n.me);
+    if (notice.character.empty()) notice.character = character(n.stack_object);
+    log::info("Notification ({}): {}", n.style, notice.text);
+    if (n.kind == Kind::Show) {
+        notice.script_id = m_next_notice++;
+        const int id = notice.script_id;
+        m_notices.push_back({NoticeEvent::Kind::Show, std::move(notice)});
+        return id;
+    }
+    // Modify: new text for one already up; Append: more text after it.
+    notice.script_id = n.id;
+    m_notices.push_back({n.kind == Kind::Append ? NoticeEvent::Kind::Append : NoticeEvent::Kind::Modify, std::move(notice)});
+    return n.id;
+}
+
+} // namespace genie

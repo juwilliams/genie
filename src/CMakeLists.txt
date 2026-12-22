@@ -10,6 +10,8 @@ add_library(genie_core STATIC
     app/family_tree_popup.cpp
     app/wants_panel.cpp
     app/sim_wants.cpp
+    app/sim_notices.cpp
+    app/notification_tray.cpp
     app/socials.cpp
     content/wants.cpp
     app/neighborhood_hud.cpp

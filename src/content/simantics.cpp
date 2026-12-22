@@ -31,7 +31,7 @@ constexpr uint8_t MyAttribute = 0, StackAttribute = 1, MySemiAttribute = 2, MyDa
                   StackAttributeByParam = 22, Local = 25, Constant = 26, CheckTreeAdPersonality = 28, CheckTreeAdMin = 29, MyPersonDataByTemp = 30,
                   StackPersonDataByTemp = 31, StackSemiAttributeByParam = 50, StackSlot = 16, MySlot = 20,
                   MyArrayIterator = 41, StackArrayIterator = 42, MyArrayIteratorData = 43, StackArrayIteratorData = 44,
-                  MyArrayAtTemp = 45, StackArrayAtTemp = 46, NeighborInStack = 24, NeighborPersonData = 32;
+                  MyArrayAtTemp = 45, StackArrayAtTemp = 46, NeighborInStack = 24, NeighborPersonData = 32, RoomByTemp0 = 23;
 } // namespace source
 
 const char* source_name(uint8_t s)
@@ -106,6 +106,31 @@ constexpr int kMaxDepth = 64;
 
 } // namespace
 
+// Where genie departs from the game's scripts on purpose, the script and
+// instruction changed by number.
+void BehaviorLibrary::house_rules(uint32_t group, uint16_t id, Behavior& b)
+{
+    auto branch = [&](size_t at, uint16_t opcode, std::optional<uint16_t> on_true, std::optional<uint16_t> on_false) {
+        if (at >= b.code.size() || b.code[at].opcode != opcode) return; // not the script these were written for
+        if (on_true) b.code[at].on_true = *on_true;
+        if (on_false) b.code[at].on_false = *on_false;
+    };
+    constexpr uint32_t kEspressoCup = 0x7F978FF9;
+    if (group == kEspressoCup && id == 0x1000) {
+        // Function - Init: the step that lets the cup stand on counters
+        // (height flag 4) is skipped over in the game; taken here, a Sim
+        // puts a finished cup down on the kitchen counter by her rather
+        // than carrying it to the nearest end table, even upstairs.
+        branch(3, 0x0002, 4, std::nullopt);
+        branch(4, 0x0002, 7, std::nullopt);
+    }
+    if (group == kEspressoCup && id == 0x1008) {
+        // Sub - Put Cup Down: the game passes over dining tables (category
+        // 35) when it looks for a surface; here they count like any table.
+        branch(17, 0x0002, 3, 3);
+    }
+}
+
 const Behavior* BehaviorLibrary::behavior(uint32_t group, uint16_t id)
 {
     const uint64_t k = key_of(group, id);
@@ -113,6 +138,7 @@ const Behavior* BehaviorLibrary::behavior(uint32_t group, uint16_t id)
     std::optional<Behavior> b;
     std::string error;
     if (auto d = m_resources.read({type_ids::Behavior, group, id, 0}, error)) b = Behavior::parse(*d, error);
+    if (b) house_rules(group, id, *b);
     auto& slot = m_behaviors[k];
     slot = std::move(b);
     return slot ? &*slot : nullptr;
@@ -452,6 +478,38 @@ std::vector<SimAntics::PlanStep> SimAntics::run_event(Thread& t, int16_t event)
     m_mode = outer_mode;
     t.assumed += scratch.assumed;
     return out;
+}
+
+void SimAntics::end_overlay(VmObject& sim, const OverlayEvents& o)
+{
+    // The overlay's script hears event 9999 (the global constants' "ended",
+    // 0x124 #2), with its fifth parameter 1: stopped rather than run out
+    // (the scripts start their next overlay only when it's 0). Run at once,
+    // on a scratch thread, as the animations' own events are.
+    if (!m_objects(o.stack_object)) return; // (gone since: another lot)
+    std::vector<Frame> stack;
+    if (!push(stack, o.tree, o.private_group, o.semi_group, o.stack_object, {9999, 0, 0, 0, 1})) return;
+    Thread scratch;
+    scratch.me = sim.id;
+    Thread* const outer = m_thread;
+    const Mode outer_mode = m_mode;
+    const size_t outer_steps = m_steps;
+    const std::string outer_reason = m_reason;
+    m_thread = &scratch;
+    m_mode = Mode::Live;
+    m_steps = 0;
+    m_reason.clear();
+    std::optional<Step> resume;
+    for (int waits = 0; waits < 16; ++waits) {
+        const Step s = execute(stack, sim, resume);
+        if (s != Step::Wait || scratch.wait.rerun) break;
+        scratch.wait = {};
+        resume = Step::True;
+    }
+    m_thread = outer;
+    m_mode = outer_mode;
+    m_steps = outer_steps;
+    m_reason = outer_reason;
 }
 
 void SimAntics::run_init(int16_t id)
@@ -1034,6 +1092,12 @@ std::optional<int16_t> SimAntics::get(uint8_t s, int16_t index, Frame& f, VmObje
         // The stack object holds a neighbor id here, not an object.
         if (neighbor_data) v = neighbor_data(f.stack_object, index, s == source::NeighborPersonData);
         break;
+    case source::RoomByTemp0:
+        // Temp 0 holds a room (as object data 29 gives it).
+        if (room_value) {
+            if (auto room = at(me.temps, 0)) v = room_value(*room, index);
+        }
+        break;
     default: return fail("not supported yet");
     }
     if (!v) {
@@ -1250,7 +1314,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                     continue;
                 }
                 if (here) {
+                    // Beside it on the lot. One not on show (another piano's
+                    // parts, kept off the lot) isn't: counted in, the round
+                    // went on to its parts and never came back.
                     const auto there = where(id);
+                    if (!together && !there) continue;
                     if (there && (there->level != here->level || std::hypot(there->x - here->x, there->y - here->y) > 4.5f)) continue;
                 }
                 parts.push_back(id);
@@ -1415,6 +1483,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     }
     case 0x2E: { // Snap: the Sim to a slot of the stack object (operands: index, scope, flags)
         // Where the Sim is put is where its next animations are played from.
+        // Flags (operand 4): 0x08 the slot number is in temp 0, 0x10 only
+        // test whether the Sim could be put there (a chair trying the ways
+        // out before it picks one).
+        const uint8_t flags = ins.operands[4];
+        const bool test_only = flags & 0x10;
         if (m_mode != Mode::Live || !snap_sim) return Step::True;
         const VmObject* o = m_objects(f.stack_object);
         if (!o || o->person || f.stack_object == me.id) return Step::True; // a Sim snapping itself, or to another Sim: left as it is
@@ -1427,7 +1500,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         case 2: how = SnapTo::InFront; break;
         case 0:
         case 3: {
-            const int which = scope == 0 ? get(source::Param, index, f, me).value_or(-1) : index;
+            const int which = flags & 0x08 ? at(me.temps, 0).value_or(-1) : scope == 0 ? get(source::Param, index, f, me).value_or(-1) : index;
             const auto& slots = m_library.routing_slots(o->private_group, o->definition[20]);
             if (which >= 0 && static_cast<size_t>(which) < slots.size()) slot = slots[static_cast<size_t>(which)];
             if (!slot) return Step::False;
@@ -1435,6 +1508,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         }
         default: return Step::True; // the game's global slots: not read yet, the Sim stays put
         }
+        if (test_only) return !snap_free || snap_free(me.id, f.stack_object, how, slot) ? Step::True : Step::False;
         if (!snap_sim(me.id, f.stack_object, how, slot)) return Step::False;
         // Into the object's seat (or the container slot its routing slot
         // names), or out of whatever held the Sim.
@@ -1598,21 +1672,34 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         if (place_object) {
             Put how = Put::Away;
             int16_t ref = me.id;
+            int slot = 0;
             switch (ins.operands[4]) {
             case 0: how = Put::InFront; break;         // in front of me
             case 1: case 5: how = Put::At; break;      // on top of me, underneath me
             case 2: how = Put::Held; break;            // in my hand
             case 3: how = Put::InFront; ref = before; break; // in front of the stack object
-            case 4: how = Put::OnSlot; ref = before; break;  // in the stack object's slot 0
+            case 4: how = Put::OnSlot; ref = before; slot = ins.operands[9]; break; // in a slot (operand 9) of the stack object
             case 6: how = Put::Away; break;            // out of the world
             case 7: how = Put::At; ref = at(f.args, 0).value_or(me.id); break; // below the object in parameter 0
             case 8: how = Put::At; ref = at(f.locals, ins.operands[6]).value_or(me.id); break; // below the object in a local
             case 9: how = Put::InFront; break;         // next to me (in a direction)
+            case 10:                                   // in a slot (operand 9) of the object in temp 0
+                how = Put::OnSlot;
+                ref = at(me.temps, 0).value_or(int16_t{0});
+                slot = ins.operands[9];
+                break;
             default: how = Put::Near; break;
             }
             if (how == Put::Held) contain(*id, ref ? ref : me.id, 0);
-            if (how == Put::OnSlot && ref) contain(*id, ref, 0);
-            if (!place_object(*id, how, ref ? ref : me.id) && how != Put::Away) {
+            // Into a slot (a Sim's other hand: juggling's second cup), as
+            // Snap Into puts it there.
+            if (how == Put::OnSlot && ref && snap_object) {
+                contain(*id, ref, slot);
+                snap_object(*id, ref, slot);
+            } else if (how == Put::OnSlot && ref) {
+                contain(*id, ref, slot);
+            }
+            if (!(how == Put::OnSlot && ref && snap_object) && !place_object(*id, how, ref ? ref : me.id) && how != Put::Away) {
                 contain(*id, 0, -1);
                 if (remove_object) remove_object(*id);
                 object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), *id), object_ids.end());
@@ -1627,11 +1714,23 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     case 0x10: { // Find Location For: the stack object, around me (or an object in a local)
         if (m_mode != Mode::Live || !place_object) return m_mode == Mode::Check ? unknown("placing objects only happens live") : Step::True;
         const uint8_t mode = ins.operands[0], flags = ins.operands[2];
-        int16_t ref = me.id;
+        int16_t object = f.stack_object, ref = me.id;
         if (flags & 1) ref = at(f.locals, ins.operands[1]).value_or(me.id);
-        contain(f.stack_object, 0, -1);
-        if (mode == 1) return place_object(f.stack_object, Put::Away, ref) ? Step::True : Step::False;
-        return place_object(f.stack_object, Put::Near, ref) ? Step::True : Step::False;
+        if (flags & 8) {
+            // Flag 0x08: the object (operands 4-6) and what it's placed by
+            // (7-9) are read where they say, not taken as the stack object
+            // and me. A sink's "Snap Dish Out Of World" puts away the dish
+            // in the Sim's hand (a local), not the sink it runs as.
+            const auto which = get(ins.operands[4], static_cast<int16_t>(ins.operands[5] | ins.operands[6] << 8), f, me);
+            const auto by = get(ins.operands[7], static_cast<int16_t>(ins.operands[8] | ins.operands[9] << 8), f, me);
+            if (!which || !by) return Step::Unknown;
+            object = *which;
+            ref = *by ? *by : me.id;
+        }
+        if (!object) return Step::False;
+        contain(object, 0, -1);
+        if (mode == 1) return place_object(object, Put::Away, ref) ? Step::True : Step::False;
+        return place_object(object, Put::Near, ref) ? Step::True : Step::False;
     }
     case 0x74: { // Reach/Put: take an object into my hand (mode 0, operand 10), or put what I hold into a slot (temp 0) of one
         if (m_mode != Mode::Live) return m_mode == Mode::Check ? unknown("reaching only happens live") : Step::True;
@@ -1781,7 +1880,6 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     // Things that only show, sound or tidy up, done as far as scripts can tell.
     case 0x0F: // Break Point
     case 0x07: // Refresh
-    case 0x17: // Play / Stop Sound Event (sounds come from the animations' events)
     case 0x22: // UI Effect
     case 0x23: // Camera Control
     case 0x30: // Stop All Sounds
@@ -1791,6 +1889,21 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // (operand 9 of an overlay, 6 of a stop: 0x81 adults, 0x82
         // children) in the running script's groups. An object's (0x86) is
         // played by Animate Object as well.
+        if (ins.opcode == 0x6C && m_mode == Mode::Live) {
+            // Animate Stop on a Sim (operands 3-5), and which (operand 7): 0
+            // the one named (operands 0-1, list at 6), 1 all overlays, 3
+            // every animation. An overlay with an events script hears it ended.
+            const auto target = get(ins.operands[3], static_cast<int16_t>(ins.operand16(4)), f, me);
+            VmObject* sim = target && *target > 0 ? m_objects(*target) : nullptr;
+            auto it = sim && sim->person ? m_overlay_events.find(sim->id) : m_overlay_events.end();
+            const uint8_t which = ins.operands[7];
+            if (it != m_overlay_events.end() &&
+                (which == 1 || which == 3 || (which == 0 && it->second.animation == ins.operand16(0) && it->second.table == ins.operands[6]))) {
+                const OverlayEvents ended = it->second;
+                m_overlay_events.erase(it);
+                end_overlay(*sim, ended);
+            }
+        }
         if ((ins.opcode == 0x6B || ins.opcode == 0x6C) && m_mode == Mode::Live && overlay && me.person) {
             const uint16_t table = ins.opcode == 0x6B ? ins.operands[9] : ins.operands[6];
             if (table == 0x81 || table == 0x82) {
@@ -1803,12 +1916,91 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
                 name = name.substr(0, name.find('('));
                 while (!name.empty() && name.back() == ' ') name.pop_back();
+                if (ins.opcode == 0x6B && !name.empty()) {
+                    OverlayEvents o;
+                    o.animation = ins.operand16(0);
+                    o.table = table;
+                    o.tree = ins.operand16(4);
+                    o.private_group = f.private_group;
+                    o.semi_group = f.semi_group;
+                    o.stack_object = f.stack_object;
+                    if (o.tree) m_overlay_events[me.id] = o;
+                    else m_overlay_events.erase(me.id);
+                }
                 if (ins.opcode == 0x6C || !name.empty()) overlay(me.id, name);
             }
         }
+        // An object's overlay: from the object list (0x86), on the object at
+        // operands 6 and 7 (the cup in the Sim's hand); the game lays it over
+        // what the object plays.
+        if (ins.opcode == 0x6B && m_mode == Mode::Live && object_overlay && ins.operands[9] == 0x86) {
+            const uint16_t table = 0x86;
+            const auto object = get(ins.operands[6], static_cast<int16_t>(ins.operands[7]), f, me);
+            const VmObject* o = object && *object > 0 ? m_objects(*object) : nullptr;
+            if (o && !o->person) {
+                std::string name;
+                for (uint32_t g : {o->private_group, f.group, f.private_group, f.semi_group, o->semi_group}) {
+                    if (g && !(name = m_library.text(g, table, ins.operand16(0))).empty() && name != ".") break;
+                }
+                name = name.substr(0, name.find('('));
+                while (!name.empty() && name.back() == ' ') name.pop_back();
+                if (!name.empty() && name != "." && name != "-") object_overlay(o->id, name);
+            }
+        }
         return Step::True;
+    case 0x79: { // Change Outfit
+        // Operands: where the outfit's number is (1-3: a source and its
+        // index, often the Sim's person data 8, the outfit it's to wear) and
+        // the Sim (9-11). The rest picks among a GUID's outfits (shopping,
+        // planning), which isn't done.
+        if (m_mode != Mode::Live || !outfit) return Step::True;
+        const auto value = get(ins.operands[1], static_cast<int16_t>(ins.operand16(2)), f, me);
+        const auto sim = get(ins.operands[9], static_cast<int16_t>(ins.operand16(10)), f, me);
+        if (value && sim && *sim > 0) outfit(*sim, *value);
+        return Step::True;
+    }
+    case 0x17: { // Play / Stop Sound Event
+        // Operands: the sound (0-1: an entry of the script's own group's
+        // "Sound ID Table", 0x4132, counted from 20000 or from 0) and how
+        // (4: 0x40 stops it, else it plays). A piano's music, a stove's sizzle.
+        if (m_mode != Mode::Live || !sound) return Step::True;
+        const uint16_t id = ins.operand16(0);
+        const uint16_t index = id >= 20000 ? static_cast<uint16_t>(id - 20000) : id;
+        std::string name;
+        for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+            if (g && !(name = m_library.text(g, 0x4132, index)).empty()) break;
+        }
+        if (!name.empty()) sound(me.id, !(ins.operands[4] & 0x40), name);
+        return Step::True;
+    }
+    case 0x70: { // Effect Stop/Start
+        // Operands: how (0 start, 2 stop; 0x0E with no effect: stop all on
+        // it), the object (a source and its index), the effect (its index in
+        // the "Effects" list, 0x8F, of the script's groups), and the bone
+        // (an index in the object's "Object bones" list, 0x90).
+        if (m_mode != Mode::Live || !effect) return Step::True;
+        const uint8_t how = ins.operands[0];
+        const auto object = get(ins.operands[1], static_cast<int16_t>(ins.operand16(2)), f, me);
+        if (!object || !*object) return Step::True;
+        const uint16_t index = ins.operand16(4);
+        if (index == 0xFFFF) {
+            if (how == 0x0E) effect(*object, false, "", "");
+            return Step::True;
+        }
+        if (how != 0 && how != 2) return Step::True;
+        std::string name;
+        for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+            if (g && !(name = m_library.text(g, 0x8F, index)).empty()) break;
+        }
+        if (name.empty()) return Step::True;
+        std::string bone;
+        if (const VmObject* o = m_objects(*object); o && o->private_group) {
+            bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
+        }
+        effect(*object, how == 0, name, bone);
+        return Step::True;
+    }
     case 0x6E: // Look At
-    case 0x70: // Effect Stop/Start
     case 0x72: // Assign Locomotion Animations
     case 0x73: // Debug
     case 0x77: // Message
@@ -1836,8 +2028,42 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // nothing in it; live scripts (food tokens kept up to date as a
         // meal is made) carry on as though it went through.
         return stand_in(ins.opcode, m_mode == Mode::Live ? Step::True : Step::False);
-    case 0x24: { // Dialog: no dialogs are shown yet; the first button is taken
+    case 0x24: { // Dialog: text notifications go to the tray; other dialogs aren't shown yet, their first button is taken
         if (m_mode != Mode::Live) return stand_in(ins.opcode, Step::False);
+        if (const uint8_t kind = ins.operands[5]; notify && (kind == 0x08 || kind == 0x09 || kind == 0x0A || kind == 0x1C)) {
+            // Operands: the message (byte 2, or bytes 13-14 in newer
+            // scripts; with flag 0x02 in byte 8, the index is in temp 0), the
+            // strings' scope (byte 8: 0x01 semi-global, 0x40 global, else the
+            // object's own), the TNS style (12), priority (9), timeout (10),
+            // and the temp that holds the notification's id (byte 7, bits 4-6).
+            Notification n;
+            n.kind = kind == 0x08 ? Notification::Kind::Show
+                : kind == 0x09    ? Notification::Kind::Stop
+                : kind == 0x0A    ? Notification::Kind::Modify
+                                  : Notification::Kind::Append;
+            const int temp = (ins.operands[7] >> 4) & 7;
+            const uint8_t flags = ins.operands[8];
+            n.style = ins.operands[12];
+            n.priority = ins.operands[9];
+            n.timeout = ins.operands[10];
+            n.me = me.id;
+            n.stack_object = f.stack_object;
+            n.private_group = f.private_group;
+            n.semi_group = f.semi_group;
+            n.locals = f.locals;
+            n.args = f.args;
+            n.temps = me.temps;
+            if (n.kind != Notification::Kind::Show) n.id = me.temps[static_cast<size_t>(temp)];
+            if (n.kind != Notification::Kind::Stop) {
+                int message = ins.version > 0 ? ins.operand16(13) : ins.operands[2];
+                if (flags & 0x02) message = me.temps[0] + 1;
+                const uint32_t group = (flags & 0x01) ? f.semi_group : (flags & 0x40) ? group_ids::GlobalBehavior : f.private_group;
+                if (message > 0) n.text = m_library.text(group, 0x12D, static_cast<uint16_t>(message - 1));
+            }
+            const int id = notify(n);
+            if (n.kind == Notification::Kind::Show) put(me.temps, temp, static_cast<int16_t>(id));
+            return Step::True;
+        }
         if (ins.operands[5] == 2) put(me.temps, (ins.operands[7] >> 4) & 7, int16_t{0}); // a three-way choice: the first
         return stand_in(ins.opcode, Step::True);
     }
@@ -1876,8 +2102,14 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
     PlanStep step;
     if (sim) {
         // At 6 the text list holding the names (0x81 adults, 0x82
-        // children, ...) and at 7 where it is (2: the global lists).
-        const uint16_t table = ins.operands[6];
+        // children, ...; 0x80: the one for the Sim's age, as the clothes
+        // change spin uses) and at 7 where it is (2: the global lists).
+        uint16_t table = ins.operands[6];
+        if (table == 0x80) {
+            // Its age (person data 58): 1 toddler, 2 child, 32 baby; else adult's.
+            const int16_t age = me.person_data.size() > 58 ? me.person_data[58] : 8;
+            table = age == 1 ? 0x89 : age == 2 ? 0x82 : age == 32 ? 0x91 : 0x81;
+        }
         uint32_t found_in = 0;
         if (ins.operands[7] == 2) {
             found_in = group_ids::GlobalBehavior;
@@ -2037,10 +2269,19 @@ SimAntics::Step SimAntics::run_functional_tree(const BehaviorInstruction& ins, s
     if (!target || !target->private_group) return Step::False;
     const auto& functions = m_library.functions(target->private_group, target->definition_instance);
     const size_t function = function_entry(ins.operand16(0));
-    if (function >= functions.size() || !functions[function].second) return Step::False;
+    if (function >= functions.size()) return Step::False;
+    // Flags (operand 2): 2 passes the caller's parameters on; 4 runs only
+    // the function's check (can the Sim sit there?), not the function: a
+    // book's "find a place to read" asks a chair that first, then sits.
+    const bool check_only = (ins.operands[2] & 0x04) != 0;
+    const uint16_t tree = check_only ? functions[function].first : functions[function].second;
+    if (check_only && !tree && functions[function].second) return Step::True; // no check: it can
+    if (!tree) return Step::False;
     if (stack.size() > static_cast<size_t>(kMaxDepth)) return unknown("scripts nested too deep");
     const int16_t so = f.stack_object;
-    if (!push(stack, functions[function].second, target->private_group, target->semi_group, so, {})) return Step::False;
+    std::vector<int16_t> args;
+    if (ins.operands[2] & 0x02) args = f.args;
+    if (!push(stack, tree, target->private_group, target->semi_group, so, std::move(args))) return Step::False;
     return Step::Pushed;
 }
 

@@ -19,6 +19,8 @@ constexpr uint32_t kElemUv = 0xBB8307AB;
 constexpr uint32_t kElemColor = 0xDB830795; // one ARGB word per vertex (ground shadows' fading)
 constexpr uint32_t kElemBlendIndices = 0xFBD70111; // four bone bytes per vertex (0xFF unused)
 constexpr uint32_t kElemBlendWeights = 0x3BD70105; // one to three floats per vertex
+constexpr uint32_t kElemMorphDeltas = 0x5CF2CFE1;  // xyz offsets per vertex, one element per morph slot
+constexpr uint32_t kElemMorphMap = 0xDCF2CFDC;     // four bytes per vertex: the morph target in each slot (0 none)
 
 struct TypeInfo {
     std::string name;
@@ -235,6 +237,7 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         uint32_t id = 0;
         std::vector<float> data;
         std::vector<uint8_t> bytes; // blend indices
+        uint32_t repeat = 0;
     };
     std::vector<Element> elements;
     const uint32_t element_count = r.u32();
@@ -242,7 +245,7 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
         Element e;
         r.u32();
         e.id = r.u32();
-        r.u32();
+        e.repeat = r.u32(); // which of several elements of one kind (a morph's slot)
         const uint32_t format = r.u32(); // 4 = one 32-bit word per value
         r.u32();
         const uint32_t size = r.u32();
@@ -250,10 +253,10 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
             error = "GMDC element data truncated";
             return false;
         }
-        if (e.id == kElemBlendIndices || (e.id == kElemColor && format == 4)) {
+        if (e.id == kElemBlendIndices || e.id == kElemMorphMap || (e.id == kElemColor && format == 4)) {
             e.bytes.resize(size);
             for (auto& v : e.bytes) v = r.u8();
-        } else if (e.id == kElemPosition || e.id == kElemNormal || e.id == kElemUv || e.id == kElemBlendWeights) {
+        } else if (e.id == kElemPosition || e.id == kElemNormal || e.id == kElemUv || e.id == kElemBlendWeights || e.id == kElemMorphDeltas) {
             e.data.resize(size / 4);
             for (auto& f : e.data) f = r.f32();
             r.skip(size % 4);
@@ -367,6 +370,33 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
             }
         }
         if (p.bones.empty() && remap.size() == 1 && remap[0] < 1024) p.rigid_joint = static_cast<int16_t>(remap[0]);
+        // Morphs: each vertex names, per slot (byte), the target whose
+        // offsets that slot's delta element holds for it. Both follow the
+        // position aliases.
+        const Element* morph_map = nullptr;
+        std::vector<const Element*> slots(4, nullptr);
+        for (uint32_t ei : c.elements) {
+            if (ei >= elements.size()) continue;
+            const Element& el = elements[ei];
+            if (el.id == kElemMorphMap && !el.bytes.empty()) morph_map = &el;
+            if (el.id == kElemMorphDeltas && el.repeat < slots.size() && !el.data.empty()) slots[el.repeat] = &el;
+        }
+        if (morph_map && raw_positions > 0 && morph_map->bytes.size() >= raw_positions * 4) {
+            for (size_t i = 0; i < vcount; ++i) {
+                const size_t src = c.vertex_alias.empty() ? i : (i < c.vertex_alias.size() ? c.vertex_alias[i] : raw_positions);
+                if (src >= raw_positions) continue;
+                for (size_t k = 0; k < slots.size(); ++k) {
+                    const uint8_t target = morph_map->bytes[src * 4 + k];
+                    if (!target || !slots[k] || slots[k]->data.size() < (src + 1) * 3) continue;
+                    auto m = std::find_if(p.morphs.begin(), p.morphs.end(), [&](const Primitive::Morph& x) { return x.target == target; });
+                    if (m == p.morphs.end()) {
+                        p.morphs.push_back({target, std::vector<float>(vcount * 3, 0.0f)});
+                        m = p.morphs.end() - 1;
+                    }
+                    for (int a = 0; a < 3; ++a) m->deltas[i * 3 + a] = slots[k]->data[src * 3 + a];
+                }
+            }
+        }
         if (p.normals.size() != vcount * 3) p.normals.clear();
         if (p.uvs.size() != vcount * 2) p.uvs.clear();
         if (p.alphas.size() != vcount) p.alphas.clear();
@@ -388,8 +418,9 @@ bool read_geometry_data(BinaryReader& r, Block& b, std::string& error)
     }
     const uint32_t morphs = r.u32();
     for (uint32_t i = 0; i < morphs && r.ok(); ++i) {
-        r.var_string();
-        r.var_string();
+        std::string group = r.var_string();
+        std::string name = r.var_string();
+        b.morph_names.emplace_back(std::move(group), std::move(name));
     }
     skip_bounds_geometry(r, v);
     const uint32_t bones = r.u32();

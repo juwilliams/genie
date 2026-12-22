@@ -25,6 +25,7 @@
 #include "app/cursors.h"
 #include "app/game_clock.h"
 #include "app/lot_levels.h"
+#include "app/notice.h"
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 #include "gfx/lot_terrain_renderer.h"
@@ -52,6 +53,7 @@ namespace genie {
 
 struct LotGround;
 struct HoodEffects;
+struct EffectsDirectory;
 
 // 3D view of one neighborhood: terrain, water, roads, trees, props, bridges
 // and lot buildings, with an orbit camera.
@@ -206,6 +208,15 @@ public:
     // "door_open") at a volume and pan (-1 left .. 1 right); set by the application.
     using SoundPlayer = std::function<void(const std::string& name, float volume, float pan)>;
     void set_sound_player(SoundPlayer player) { m_sound_player = std::move(player); }
+    // Sounds scripts start and stop (a piano's music): play one (looping or
+    // not) and give its voice (0 for none), stop a voice, and whether a
+    // voice still plays.
+    struct ScriptSounds {
+        std::function<int(const std::string& name, float volume, float pan, bool loop)> play;
+        std::function<void(int voice)> stop;
+        std::function<bool(int voice)> playing;
+    };
+    void set_script_sounds(ScriptSounds sounds) { m_script_sounds = std::move(sounds); }
 
     // What the ambience hears around the camera: the neighborhood or the open
     // lot, the time of day, the zoom, how much is outdoors, trees and water nearby.
@@ -296,6 +307,16 @@ public:
         bool female = false;
     };
     HudInfo hud_info() const;
+    // The notifications for the HUD's tray (sim_notices.cpp), oldest first,
+    // once each: what the lot's scripts put up with Dialog's text
+    // notifications, change or take down (by the notice's script_id).
+    struct NoticeEvent {
+        enum class Kind { Show, Modify, Append, Stop } kind = Kind::Show;
+        Notice notice;
+    };
+    std::vector<NoticeEvent> take_notices();
+    // Puts up one of the game's own (not a script's); returns its script_id.
+    int post_notice(Notice notice);
     // The lot's neighbourhood's family trees, for the family tree popup.
     const FamilyGraph& family_graph() const { return m_family_graph; }
     // Picks the lot's first Sim when none is picked (--family-tree). False
@@ -363,6 +384,16 @@ private:
     // flag per wall-shadow part, in mesh order); -1 if unavailable.
     // `cutout`: a sink's mask, cutting the hole for it in a counter's top.
     int model_variant(const std::string& cres_name, const std::vector<bool>& keep, const std::string& cutout = {});
+    // A variant's model made from the whole one (see model_variant).
+    Model trimmed_model(const Model& model, const std::vector<bool>& keep, const std::string& cutout);
+    // What each variant left out, by its model id: an object that starts
+    // moving gets its own copy made the same way (no wall shadows where no
+    // wall stands, the hole in the counter still cut).
+    struct VariantRecipe {
+        std::vector<bool> keep;
+        std::string cutout;
+    };
+    std::unordered_map<int, VariantRecipe> m_variant_recipes;
     void cut_counter_top(ModelMesh& mesh, const std::string& mask);
     int pick_lot(float nx, float ny) const;
     void select_lot(int index);
@@ -543,7 +574,8 @@ private:
     ModelLibrary m_models;
     SimBuilder m_sim_builder{m_resources, m_models};
     // Renderer model id for a Sim by character file (-1 when it can't be built).
-    int sim_model_id(const std::filesystem::path& character_file);
+    // `outfit`: which of the Sim's outfits, by its flag (1 everyday).
+    int sim_model_id(const std::filesystem::path& character_file, uint32_t outfit = 1);
     // Sims that play an animation, by renderer model id: their own copy of
     // the model's vertices, re-skinned each frame.
     struct AnimatedSim {
@@ -557,11 +589,13 @@ private:
         float posed_top = 1.7f; // top of the posed body, for the plumbob over a sitting Sim
         // What it's posed by, with its carry pose on (made again when either changes).
         std::shared_ptr<const Animation> carried_base, carried_pose, carried;
+        bool carried_over = false; // `carried` is the carry pose over the base's last frame
         // Its limbs' IK at the last pose (for the animation lab), in the
         // space of `ik_space` (its animation's, mirrored when `ik_mirrored`).
         std::vector<IkTrace> ik_trace;
         gfx::Mat4 ik_space;
         bool ik_mirrored = false;
+        std::vector<SimTransform> last_pose; // its bones, as last posed (where effects start)
     };
     std::unordered_map<int, AnimatedSim> m_animated_sims;
     std::unordered_map<std::string, std::shared_ptr<const Animation>> m_animations; // by name; null when missing
@@ -602,6 +636,13 @@ private:
         uint16_t object_id = 0; // the game's id for it on the lot
     };
     std::unordered_map<int32_t, std::vector<Pickable>> m_lot_pickables;
+    // Where the lot saved each object, drawn or not (the parts of a tree or
+    // a staircase, objects with no model): scripts measure distances to
+    // them all. By the game's object id.
+    struct SavedSpot {
+        float x = 0, y = 0, z = 0;
+    };
+    std::unordered_map<int32_t, std::unordered_map<int16_t, SavedSpot>> m_lot_saved_spots;
     // The lot's Sims' object ids, by their offset in the lot's contents.
     std::unordered_map<int32_t, std::unordered_map<size_t, uint16_t>> m_lot_sim_ids;
     std::unordered_map<int32_t, std::unordered_map<size_t, std::filesystem::path>> m_lot_sim_files;
@@ -631,6 +672,15 @@ private:
         return it == m_vm_objects.end() ? nullptr : &it->second;
     }};
     void load_vm_objects(const LotRecord& lot);
+    // Dialog's text notifications (sim_notices.cpp): the scripts' messages
+    // with their tokens filled in, waiting for the HUD.
+    std::vector<NoticeEvent> m_notices;
+    int m_next_notice = 1;
+    int script_notice(const SimAntics::Notification& n);
+    std::string fill_notice_tokens(const SimAntics::Notification& n);
+    std::string notice_name(int16_t object, bool full = false);
+    bool hook_notices();
+    bool m_notices_hooked = hook_notices(); // after m_vm, which it hooks
     void start_live_mode(const LotRecord& lot);
     // Models' bounds in their own space, leaving out shadows and glows, by renderer model id.
     std::unordered_map<int, std::array<float, 6>> m_model_bounds;
@@ -781,6 +831,10 @@ private:
         bool no_route = false;       // the last spot the script asked for couldn't be reached
         // The get-in that seated the Sim (or laid it down), while it's there.
         std::optional<SimAntics::PlanStep> seated;
+        // The last object half a script played alone (Animate Object on
+        // the chair, then Animate Sim for the Sim's get-in), so the get-in
+        // remembers the chair's part too and the get-out moves the chair back.
+        std::optional<SimAntics::PlanStep> object_half;
         bool standing_to_route = false; // getting up first, then walking to the spot
         SimAntics::Plan plan;
         size_t step = 0;
@@ -831,6 +885,8 @@ private:
         // How it holds what it carries (a plate held out flat): an arm pose
         // a script set, kept on the Sim's walk and stance while it holds something.
         std::shared_ptr<const Animation> carry;
+        double carry_since = 0; // when it was set (animation time): an overlay loops on its own clock
+        bool carry_whole_body = false; // it moves the Sim's root too: played only over a finished pose
         std::filesystem::path character; // its character file
         bool motives_known = false;
         std::array<float, 16> motives{};
@@ -968,6 +1024,14 @@ private:
     void run_script_events(Walker& w, const Animation& animation, double from, double to);
     // Moves held objects to their holder's bones, as the Sim is posed.
     void place_held_objects(const Walker& w, const SimSkeleton& skeleton, const std::vector<SimTransform>& pose);
+    // A Sim's held rig (a model with bones and nothing to draw: the juggling
+    // rig): what's in its slots, moved each frame by the rig's half of the
+    // Sim's animation ("o2a-playful-juggle-loopBasic" beside
+    // "a-playful-juggle-loopBasic"), as Create a Sim shows its juggling.
+    void place_rig_contents(const Walker& w, int16_t rig);
+    // The skeleton of an object's model when it is such a rig; null if not.
+    const SimSkeleton* rig_skeleton(const VmObject& o);
+    std::unordered_map<uint32_t, std::optional<SimSkeleton>> m_rig_skeletons; // by private group
     // Moves what sits in an object's slots (food on a platter) along with it,
     // the object now at `local` (in the lot's space).
     void place_contents(int16_t id, const gfx::Mat4& local, int level, int depth = 0);
@@ -976,6 +1040,17 @@ private:
     bool place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot = 0);
     void hide_script_object(int16_t id);
     void forget_script_objects();
+    // A lot object a script moves (a newspaper picked up, a cup left out):
+    // from then on it's moved like the objects scripts make. False if it
+    // isn't one that can be (a Sim, part of a multi-tile object, not drawn).
+    bool adopt_lot_object(int16_t id);
+    // Lot objects scripts took over: where each was, to put back when the
+    // lot's script objects are forgotten.
+    struct AdoptedObject {
+        gfx::Mat4 local;
+        int level = 0;
+    };
+    std::unordered_map<int16_t, AdoptedObject> m_adopted;
     // The model an object's definition shows (its first model name), if it's one to draw.
     std::string script_object_model(const VmObject& o);
     int16_t m_next_script_object = 32000;
@@ -1029,6 +1104,8 @@ private:
     std::map<int, RoomTiles> m_room_tiles;
     // The room at a place (0 outdoors), numbered across the lot's levels.
     std::optional<int16_t> room_at_place(const SimAntics::Place& at);
+    // The rooms of one level of the open lot (null with no lot open).
+    const RoomTiles* room_tiles(int level);
     std::map<std::tuple<uint32_t, uint32_t, int>, std::optional<std::string>> m_slot_bones;
     // The last object skeleton slot_seat posed (its slots asked for one
     // after another in a frame), by object, animation, time and side.
@@ -1089,12 +1166,17 @@ private:
         bool settled = true; // the pose shown is the animation's last
         bool mirrored = false; // played left for right
         std::string name;      // the animation's
+        // A script's overlay (Animate Overlay on an object), over whatever
+        // it plays, and the two together as played.
+        std::shared_ptr<const Animation> overlay, played;
     };
     std::unordered_map<uint64_t, AnimatedObject> m_animated_objects; // by lot id << 32 | offset
     // Starts an object (by its offset in the open lot's contents) playing an
     // animation; false when the object can't move that way.
     bool play_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop = false, bool mirrored = false);
     bool start_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop, bool mirrored);
+    // Lays a script's overlay over what a script object plays (none: takes it off).
+    void overlay_script_object(int16_t id, const std::string& animation);
     // Which object an object animation is for: the one named when the
     // animation moves its skeleton, else one the Sim holds that it does move
     // (putting a bag into a trash can moves the bag, not the can).
@@ -1182,7 +1264,15 @@ private:
     SoundPlayer m_sound_player;
     // Plays the sound events of `animation` between two times (seconds; a
     // smaller `to` means it looped), heard from `where` (an instance's world position).
-    void play_events(const Animation& animation, double from, double to, const gfx::Mat4& where);
+    // `instance`: what it plays on, for its effect events (SIZE_MAX: none).
+    void play_events(const Animation& animation, double from, double to, const gfx::Mat4& where, size_t instance = SIZE_MAX);
+    // How loud and where (pan) a sound at a place (view space) is heard; false when out of earshot.
+    bool heard_at(const gfx::Mat4& where, float& volume, float& pan) const;
+    ScriptSounds m_script_sounds;
+    std::unordered_map<std::string, int> m_script_voices; // "<object id>:<sound>": its voice
+    // A script's sound on an object started (again, unless it still plays) or stopped.
+    void script_sound(int16_t object, bool start, const std::string& name);
+    void stop_script_sounds();
     // A click in the lot view: picks a Sim, or sends the picked one to the
     // clicked spot. False when the click did neither.
     bool click_in_lot(float nx, float ny);
@@ -1304,6 +1394,26 @@ private:
     std::shared_ptr<HoodEffects> m_hood_fx;
     void update_hood_effects(double dt);
     void draw_hood_effects(const gfx::Mat4& vp, bool particles);
+    void draw_effects(HoodEffects& fx, const gfx::Mat4& vp, bool particles, bool on_ground);
+    std::shared_ptr<const EffectsDirectory> effects_directory();
+    std::shared_ptr<const EffectsDirectory> m_fx_directory;
+    bool m_fx_tried = false;
+    // The open lot's effects (hood_effects.cpp): started and stopped by
+    // animations' effect events and scripts' Effect steps, under a key
+    // ("<instance>:<effect>"; "<instance>:*" stops all on one thing).
+    std::shared_ptr<HoodEffects> m_lot_fx;
+    HoodEffects* lot_effects();
+    void start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world);
+    void stop_lot_effect(const std::string& key, bool softly);
+    void update_lot_effects(double dt);
+    void draw_lot_effects(const gfx::Mat4& vp, bool particles);
+    // An animation's effect events between two times (seconds), on the
+    // instance it plays on: at the bone they name.
+    void play_effect_events(const Animation& animation, double from, double to, size_t instance);
+    // Where a bone of what an instance shows is (view space): a Sim's, as
+    // it was last posed; an object's, as its model has it. The instance
+    // itself when there's no such bone.
+    gfx::Mat4 bone_world(size_t instance, const std::string& bone);
     // The model to show for a decoration under the mouse: an effect's
     // marker (its own meshes are left out where it's placed).
     int decoration_ghost_model(const std::string& cres_name);

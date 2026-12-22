@@ -63,8 +63,13 @@ public:
     // its id, or -1 when there's no such effect.
     int start(const std::string& name, const gfx::Mat4& where, bool on_water = false);
     void stop(int id);
+    // Stops it making more: what it has made plays out, then it's gone (an
+    // animation's "softStop": the steam over a bath thins away).
+    void stop_softly(int id);
     void clear();
     size_t playing() const { return m_playing.size(); }
+    // Whether the effect is still going (not stopped, softly or at all).
+    bool playing_id(int id) const;
 
     void update(float dt);
 
@@ -82,6 +87,7 @@ private:
     struct Playing;
     std::unique_ptr<Visual> build(const FxVisual& visual, int depth);
     void update_visual(Visual& v, const gfx::Mat4& frame, float dt, bool on_water);
+    bool m_stopping = false; // the effect being moved on is stopping softly
 
     std::shared_ptr<const EffectsDirectory> m_fx;
     std::vector<std::unique_ptr<Playing>> m_playing;

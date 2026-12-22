@@ -227,6 +227,28 @@ Animation Animation::with(const Animation& overlay, bool replace) const
     return out;
 }
 
+Animation Animation::topped_by(const Animation& over) const
+{
+    Animation out = *this;
+    for (const AnimationChannel& c : over.channels) {
+        // Its skeleton by name, this one's numbering.
+        const std::string& skeleton = c.target >= 0 && static_cast<size_t>(c.target) < over.targets.size() ? over.targets[static_cast<size_t>(c.target)] : std::string();
+        int target = out.target_named(skeleton);
+        if (target < 0) {
+            target = static_cast<int>(out.targets.size());
+            out.targets.push_back(skeleton);
+        }
+        AnimationChannel added = c;
+        added.target = target;
+        auto mine = std::find_if(out.channels.begin(), out.channels.end(), [&](const AnimationChannel& m) {
+            return m.attribute == c.attribute && m.target == target && same_name(m.name, c.name);
+        });
+        if (mine != out.channels.end()) *mine = std::move(added);
+        else out.channels.push_back(std::move(added));
+    }
+    return out;
+}
+
 int Animation::target_named(std::string_view skeleton) const
 {
     for (size_t t = 0; t < targets.size(); ++t) {
@@ -481,7 +503,8 @@ std::vector<AnimationEvent> parse_animation_events(std::span<const uint8_t> data
     auto record_at = [&](size_t at) {
         if (at + kRecord > data.size()) return false;
         const uint16_t type = u16(at + 6), length = u16(at + 8);
-        return u32(at) == u32(at + 10) && type >= 1000 && type < 1100 && length > 0 && length < 4096;
+        // 8: an effect started or stopped (effectName, boneName, op).
+        return u32(at) == u32(at + 10) && (type == 8 || (type >= 1000 && type < 1100)) && length > 0 && length < 4096;
     };
     // The longest run of back-to-back records is the event table.
     size_t best_start = 0, best_count = 0;

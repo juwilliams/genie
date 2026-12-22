@@ -451,6 +451,13 @@ bool LiveHud::load(std::string& error)
         log::warn("Family tree unavailable: {}", tree_error);
         m_family_tree.reset();
     }
+    // The notification tray; without it notices are dropped.
+    m_notifications = std::make_unique<NotificationTray>(m_renderer, m_resources, m_font, m_styles, m_language);
+    m_notifications->set_sound_handler(m_sound);
+    if (std::string tray_error; !m_notifications->load(tray_error)) {
+        log::warn("Notifications unavailable: {}", tray_error);
+        m_notifications.reset();
+    }
     m_loaded = true;
     log::info("Live mode panels: puck {}, Sim panel {}, Needs {} elements", m_puck->stats().elements, m_panel->stats().elements,
         m_needs->stats().elements);
@@ -512,6 +519,29 @@ void LiveHud::set_portrait(const std::filesystem::path& character)
     if (!thumb) return;
     if (const Portrait* p = portrait(character)) m_panel->set_element_image(thumb, p->width, p->height, p->rgba);
     else m_panel->set_element_image(thumb, 1, 1, std::vector<uint8_t>(4, 0));
+}
+
+void LiveHud::notice(const NeighborhoodView::NoticeEvent& event)
+{
+    if (!m_notifications) return;
+    using Kind = NeighborhoodView::NoticeEvent::Kind;
+    switch (event.kind) {
+    case Kind::Show: {
+        Notice n = event.notice;
+        if (!n.portrait && !n.character.empty()) {
+            if (const Portrait* p = portrait(n.character); p && !p->rgba.empty()) {
+                n.portrait = std::make_shared<const std::vector<uint8_t>>(p->rgba);
+                n.portrait_width = p->width;
+                n.portrait_height = p->height;
+            }
+        }
+        m_notifications->push(std::move(n));
+        break;
+    }
+    case Kind::Modify: m_notifications->set_script_text(event.notice.script_id, event.notice.text, false); break;
+    case Kind::Append: m_notifications->set_script_text(event.notice.script_id, event.notice.text, true); break;
+    case Kind::Stop: m_notifications->close_script(event.notice.script_id); break;
+    }
 }
 
 void LiveHud::update(const NeighborhoodView::HudInfo& info)
@@ -1366,6 +1396,7 @@ void LiveHud::draw(int width, int height)
     for (Member& m : m_family) m.view->draw_at(m.x, m.y);
     draw_product();
     draw_queue();
+    if (tray_shown()) m_notifications->draw(width, height);
     // The card of the want or fear under the mouse, over everything.
     if (m_wants_panel && !side_panel() && m_info.sim) m_wants_panel->draw_card(width, height);
     // The family tree popup, over the rest.
@@ -1524,6 +1555,11 @@ bool LiveHud::mouse_move(float x, float y)
         m_family_tree->mouse_move(x, y);
         return true;
     }
+    // The notifications sit over everything else in the top right.
+    if (tray_shown() && m_notifications->mouse_move(x, y)) {
+        for (ui::View* v : active_views()) v->on_mouse_move(-1, -1);
+        return true;
+    }
     bool over = false;
     for (ui::View* v : active_views()) {
         v->on_mouse_move(x, view_y(v, y));
@@ -1557,6 +1593,7 @@ bool LiveHud::mouse_down(float x, float y)
         m_family_tree->mouse_down(x, y);
         return true;
     }
+    if (tray_shown() && m_notifications->mouse_down(x, y)) return true;
     m_queue_pressed = queue_at(x, y);
     if (m_queue_pressed >= 0) return true;
     bool over = false;
@@ -1590,6 +1627,7 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
         m_family_tree->mouse_up(x, y);
         return true;
     }
+    if (tray_shown() && m_notifications->mouse_up(x, y)) return true;
     // Any click closes the walls flyout, unless it opens it.
     const bool walls_were_open = m_walls_open;
     m_walls_open = false;

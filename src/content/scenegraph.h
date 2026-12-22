@@ -69,6 +69,14 @@ struct Primitive {
     // Geometry without skinning that moves with one joint as a whole (a
     // door's leaf), -1 when there is none.
     int16_t rigid_joint = -1;
+    // Morph targets (blend shapes: a sink's water spreading to the basin's
+    // edges as it fills): xyz offsets per vertex for each target, which is
+    // named by its index in the geometry's morph list (Block::morph_names).
+    struct Morph {
+        uint32_t target = 0;
+        std::vector<float> deltas;
+    };
+    std::vector<Morph> morphs;
 };
 
 // One parsed block. Only the fields relevant to its type are filled.
@@ -110,6 +118,9 @@ struct Block {
     // Per skeleton joint, the transform from the geometry's space into that
     // joint's space as the geometry was bound (inverse bind pose).
     std::vector<Transform> bind_poses;
+    // The morph targets its primitives use, by index: (blend group, name),
+    // such as ("sink_waterblends", "expand"). Index 0 is none.
+    std::vector<std::pair<std::string, std::string>> morph_names;
 
     const std::string* property(std::string_view key) const;
 };

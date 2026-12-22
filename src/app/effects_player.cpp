@@ -147,6 +147,8 @@ struct EffectsPlayer::Playing {
     int id = 0;
     Mat4 where;
     bool on_water = false;
+    bool stopping = false;
+    float stopped_for = 0;
     std::unique_ptr<Visual> root;
 };
 
@@ -161,7 +163,7 @@ namespace {
 
 // Moves a particle emitter on by dt: ages and moves its particles, and
 // starts new ones as its rate says.
-void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g)
+void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, bool spawning = true)
 {
     const FxParticles& p = *e.p;
     const Vec3 force = v3(p.force);
@@ -171,6 +173,7 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g)
         q.pos = q.pos + q.vel * dt;
     }
     std::erase_if(e.live, [](const auto& q) { return q.age >= q.life; });
+    if (!spawning) return;
 
     if (e.delay > 0) {
         e.delay -= dt;
@@ -320,12 +323,51 @@ void EffectsPlayer::stop(int id)
     std::erase_if(m_playing, [id](const auto& p) { return p->id == id; });
 }
 
+bool EffectsPlayer::playing_id(int id) const
+{
+    for (const auto& p : m_playing) {
+        if (p->id == id) return !p->stopping;
+    }
+    return false;
+}
+
+void EffectsPlayer::stop_softly(int id)
+{
+    for (auto& p : m_playing) {
+        if (p->id == id) p->stopping = true;
+    }
+}
+
 void EffectsPlayer::clear() { m_playing.clear(); }
+
+namespace {
+// Whether anything it made is still about.
+bool still_showing(const EffectsPlayer::Visual& v)
+{
+    for (const auto& e : v.emitters) {
+        if (!e.live.empty()) return true;
+    }
+    for (const auto& e : v.metas) {
+        if (!e.live.empty()) return true;
+    }
+    for (const auto& c : v.children) {
+        if (still_showing(*c.visual)) return true;
+    }
+    return false;
+}
+} // namespace
 
 void EffectsPlayer::update(float dt)
 {
     dt = std::clamp(dt, 0.0f, 0.25f);
-    for (auto& p : m_playing) update_visual(*p->root, p->where, dt, p->on_water);
+    for (auto& p : m_playing) {
+        m_stopping = p->stopping;
+        update_visual(*p->root, p->where, dt, p->on_water);
+        if (p->stopping) p->stopped_for += dt;
+    }
+    m_stopping = false;
+    // Stopped softly: gone once the last of it has faded (or after a while).
+    std::erase_if(m_playing, [](const auto& p) { return p->stopping && (p->stopped_for > 30 || !still_showing(*p->root)); });
 }
 
 namespace {
@@ -352,7 +394,7 @@ Mat4 meta_frame(const EffectsPlayer::Visual::MetaEmitter& e, const EffectsPlayer
 void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool on_water)
 {
     for (auto& e : v.emitters) {
-        if (dt > 0) run_emitter(e, dt, m_random);
+        if (dt > 0) run_emitter(e, dt, m_random, !m_stopping);
     }
     for (auto& c : v.children) update_visual(*c.visual, frame * c.local, dt, on_water);
 
@@ -400,7 +442,9 @@ void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool o
             m.child = build(*e.base, 1);
             e.live.push_back(std::move(m));
         };
-        if (!e.started) {
+        if (m_stopping) {
+            // Stopping: no more of them.
+        } else if (!e.started) {
             e.started = true;
             if (counted && !has_trigger(mp)) {
                 for (size_t i = 0; i < cap; ++i) spawn(true);
