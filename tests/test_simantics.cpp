@@ -707,3 +707,39 @@ TEST_CASE("effects are picked by temp 0 when asked, and stopped by the bone they
     CHECK(vm.start(0x1000, fire, fire, 1).done);
     CHECK((seen == std::vector<std::string>{"+fireLarge@centre", "-@centre"}));
 }
+
+TEST_CASE("a lot's scripts stop when it's left, and go on when they're put back")
+{
+    // Its main: a wait of ten ticks, then its attribute 0 is 1.
+    std::string error;
+    const std::vector<uint8_t> ticks{0, 0}; // param 0
+    const auto code = script("Main", 0x8007, 1, 0, {{0x0000, 1, F, ticks}, {0x0002, T, F, expression(0, 1, kAssign, 0, kLiteral)}});
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::unordered_map<int16_t, VmObject> objects;
+    objects[1].id = 1;
+    objects[1].private_group = kGroup;
+    objects[1].attributes = {0};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* { return objects.contains(id) ? &objects[id] : nullptr; });
+    vm.object_ids = {1};
+    vm.relationships[7] = 30;
+    const std::vector<int16_t> args{10};
+    vm.object_threads.emplace(int16_t{1}, vm.start(0x1000, objects[1], objects[1], 1, args));
+    CHECK(vm.object_threads.at(1).waiting());
+    vm.run_object_threads(5, {});
+
+    SimAntics::LotRun left = vm.take_lot_run();
+    CHECK(vm.object_ids.empty() && vm.relationships.empty() && vm.object_threads.empty());
+    vm.run_object_threads(50, {}); // another lot, where object 1 is something else
+    CHECK(objects[1].attributes[0] == 0);
+
+    vm.put_lot_run(std::move(left));
+    CHECK(vm.relationships[7] == 30);
+    vm.run_object_threads(4, {});
+    CHECK(objects[1].attributes[0] == 0);
+    vm.run_object_threads(4, {}); // the rest of its ten
+    CHECK(objects[1].attributes[0] == 1);
+}

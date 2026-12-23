@@ -3,6 +3,7 @@
 #include "content/dbpf.h"
 #include "content/image.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -31,6 +32,8 @@ struct MovingSim {
     // its 64x64 RGBA head shot.
     std::vector<int16_t> person_data;
     std::shared_ptr<const std::vector<uint8_t>> portrait;
+    // Its needs as it set off, for one on a trip; unset for a new arrival.
+    std::optional<std::array<float, 16>> motives;
 };
 
 // A household of a neighborhood, from its family record (FAMI) and the text

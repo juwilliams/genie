@@ -89,6 +89,7 @@ add_library(genie_core STATIC
     app/neighborhood_hud_decorations.cpp
     app/neighborhood_hud_lots.cpp
     app/lot_residents.cpp
+    app/lot_state.cpp
     app/catalog_thumbnails.cpp
     app/pie_menu.cpp
     app/action_queue.cpp

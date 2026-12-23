@@ -309,6 +309,14 @@ void NeighborhoodView::stop_lot_effect(const std::string& key, bool softly)
     }
 }
 
+void NeighborhoodView::rename_lot_effects(const std::function<std::string(const std::string&)>& rename)
+{
+    if (!m_lot_fx) return;
+    auto was = std::move(m_lot_fx->keyed);
+    m_lot_fx->keyed.clear();
+    for (auto& [key, id] : was) m_lot_fx->keyed.emplace(rename(key), id);
+}
+
 void NeighborhoodView::update_lot_effects(double dt)
 {
     if (m_selected < 0 || !m_lot_fx || !m_lot_fx->player) return;
