@@ -10,6 +10,8 @@
 
 #include "app/neighborhood_view.h"
 
+#include "content/dbpf.h"
+#include "content/hash.h"
 #include "content/neighborhood_households.h"
 #include "core/log.h"
 
@@ -125,6 +127,25 @@ size_t NeighborhoodView::move_in_family(int32_t lot_id, const std::vector<Moving
     return placed.size();
 }
 
+const ObjectDefinition* NeighborhoodView::job_template(const std::filesystem::path& character)
+{
+    std::string error;
+    const auto package = DbpfPackage::open(character, error);
+    if (!package) return nullptr;
+    for (const DbpfEntry& entry : package->entries()) {
+        if (entry.key.type != type_ids::ObjectDefinition) continue;
+        const auto data = package->read(entry, error);
+        // The object it was made from, by its GUID (fields 29 and 30).
+        constexpr size_t kFields = 64, kMadeFrom = kFields + 29 * 2;
+        if (!data || data->size() < kMadeFrom + 4) continue;
+        const uint8_t* at = data->data() + kMadeFrom;
+        const uint32_t guid = at[0] | at[1] << 8 | at[2] << 16 | static_cast<uint32_t>(at[3]) << 24;
+        const ObjectDefinition* made_from = m_definitions.find(guid);
+        if (made_from && made_from->name.starts_with("NPC - ")) return made_from;
+    }
+    return nullptr;
+}
+
 std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
 {
     // A townie the scripts bring onto the open lot (the shop's clerk, made
@@ -162,6 +183,9 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
         }
     }
     if (!like) return std::nullopt;
+    // One with a job (a firefighter) is a copy of the game's template for
+    // it, and does what the template's own scripts say.
+    const ObjectDefinition* job = job_template(character->second);
     while (m_vm_objects.count(m_next_script_object)) --m_next_script_object;
     VmObject o;
     o.id = m_next_script_object--;
@@ -171,6 +195,15 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
     o.private_group = like->private_group;
     o.semi_group = like->semi_group;
     o.definition_instance = like->definition_instance;
+    if (job) {
+        o.definition = job->fields;
+        o.private_group = job->group;
+        o.semi_group = group_hash("PersonGlobals"); // as every character file names
+        o.definition_instance = job->instance;
+    }
+    // Room for what scripts keep about it ("On the Job?", set as it's made).
+    constexpr size_t kAttributes = 64;
+    o.attributes.assign(std::max(like->attributes.size(), kAttributes), 0);
     o.data.assign(like->data.size(), 0);
     constexpr size_t kObjectId = 11;
     if (o.data.size() > kObjectId) o.data[kObjectId] = o.id;
@@ -210,7 +243,13 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
     w.character = character->second;
     w.motives = m_vm_objects[id].motives;
     w.motives_known = true;
+    if (job) {
+        constexpr size_t kMain = 1;
+        const auto& functions = m_behaviors.functions(job->group, job->instance);
+        if (functions.size() > kMain) w.job_tree = functions[kMain].second;
+    }
     m_walkers.push_back(std::move(w));
+    if (job) m_vm.run_init(id); // on the job, its Init says
     std::string name = character->second.stem().string();
     if (auto card = load_sim_card(character->second, 1)) name = card->first_name + " " + card->last_name;
     log::info("{} comes onto the lot for the scripts as object {}", name, id);

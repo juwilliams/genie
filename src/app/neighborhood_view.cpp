@@ -47,6 +47,9 @@ gfx::Vec3 mirror(const gfx::Vec3& v) { return {v.x, v.y, -v.z}; }
 // Group of the game's lighting images (TSData/Res/Lighting).
 constexpr uint32_t kLightMapGroup = 0x8BA01057;
 
+// A flame's model: without meshes, it only carries its effects.
+constexpr const char* kFlameModel = "fireHolder";
+
 } // namespace
 
 bool NeighborhoodView::init(std::string& error)
@@ -3705,8 +3708,9 @@ int NeighborhoodView::pick_object(const gfx::Vec3& a, const gfx::Vec3& b) const
         const size_t instance = m_lot_contents_start + p.offset;
         if (instance >= m_instances.size() || !m_instances[instance].visible) continue;
         auto bounds = m_model_bounds.find(m_instances[instance].model);
-        if (bounds == m_model_bounds.end()) continue;
-        auto bb = bounds->second;
+        const bool flame = p.object_id && p.resource == kFlameModel; // a tile wide, waist high
+        if (bounds == m_model_bounds.end() && !flame) continue;
+        auto bb = flame ? std::array<float, 6>{-0.5f, -0.5f, 0, 0.5f, 0.5f, 1.2f} : bounds->second;
         // Rugs (broad and flat) aren't picked; small flat things are (an
         // espresso cup is 7 cm tall, a book on the floor or a newspaper
         // less), with a box grown to 15 cm so they can be clicked.
@@ -3767,7 +3771,10 @@ void NeighborhoodView::go_to_object(size_t object, const std::string& action, ui
     const int16_t id = static_cast<int16_t>(p.object_id);
     const auto held = m_script_held.find(id);
     const bool vehicle = m_script_objects.count(id) && std::any_of(m_virtual_parts.begin(), m_virtual_parts.end(), [&](const auto& part) { return part.second == id; });
-    if (vehicle || (held != m_script_held.end() && held->second == static_cast<int16_t>(w.object_id))) {
+    // A flame's scripts walk the Sim themselves: to where it can be put out
+    // from, or not at all (panicking, the Sim walked into the fire).
+    const bool flame = p.resource == kFlameModel;
+    if (vehicle || flame || (held != m_script_held.end() && held->second == static_cast<int16_t>(w.object_id))) {
         w.path.clear();
         w.next = 0;
         w.face = false;
@@ -4604,7 +4611,7 @@ bool NeighborhoodView::show_script_object_at(int16_t id, const gfx::Mat4& local,
     if (it == m_script_pickables.end()) {
         auto o = m_vm_objects.find(id);
         if (o == m_vm_objects.end()) return true;
-        const std::string model = script_object_model(o->second);
+        std::string model = script_object_model(o->second);
         if (model.empty()) {
             // Nothing to draw: where it is is kept for the scripts.
             const SimAntics::Place here{local.m[12], local.m[13], level};
@@ -4613,8 +4620,9 @@ bool NeighborhoodView::show_script_object_at(int16_t id, const gfx::Mat4& local,
             // (the burning things' flags); without that it lit the same few
             // tiles again and again, hundreds of flames deep. A second
             // flame on a tile goes out at once.
-            static const uint32_t kFire = 0x24C95F99;
-            if (o->second.guid == kFire) {
+            constexpr uint32_t kFire = 0x24C95F99;
+            bool burns = o->second.guid == kFire;
+            if (burns) {
                 for (const auto& [other, at] : m_script_places) {
                     const auto x = m_vm_objects.find(other);
                     if (other == id || x == m_vm_objects.end() || x->second.guid != kFire || at.level != here.level ||
@@ -4622,11 +4630,15 @@ bool NeighborhoodView::show_script_object_at(int16_t id, const gfx::Mat4& local,
                         continue;
                     }
                     m_vm.removing_self.push_back(id);
+                    burns = false;
                     break;
                 }
             }
             m_script_places[id] = here;
-            return true;
+            if (!burns) return true;
+            // A flame shows only as effects, but it's a thing to click on
+            // (Extinguish) and to walk up to all the same.
+            model = kFlameModel;
         }
         const int model_index = model_id(model + "_cres");
         const size_t offset = contents.size();
@@ -4920,11 +4932,20 @@ void NeighborhoodView::set_up_script_hooks()
             if (const Pickable* p = pickable_of(object)) instance = m_lot_contents_start + p->offset;
         }
         if (instance == SIZE_MAX) return;
+        const std::string mine = std::format("{}:", instance);
         if (name.empty()) {
-            stop_lot_effect(std::format("{}:*", instance), true);
+            // All on it, or those at one bone.
+            if (bone.empty()) stop_lot_effect(mine + "*", true);
+            std::erase_if(m_effect_bones, [&](const auto& e) {
+                if (!e.first.starts_with(mine) || (!bone.empty() && e.second != bone)) return false;
+                stop_lot_effect(e.first, true);
+                return true;
+            });
             return;
         }
-        const std::string key = std::format("{}:{}", instance, lowercase(name));
+        const std::string key = mine + lowercase(name);
+        if (start) m_effect_bones[key] = bone;
+        else m_effect_bones.erase(key);
         // Where: the slot the object's model keeps for it, else the bone the
         // script names (a Sim's hand).
         const std::string slot = effect_slot(instance, name);
@@ -5384,8 +5405,10 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         }
     }
     if (there) {
-        log::debug("{}: already at its slot {} ({:.2f} from the object; reach {:.2f}, slot {:.2f}-{:.2f}, sides {:X})", a.name, wait.slot, d,
-            reach, slot.min_proximity, slot.max_proximity, sides);
+        if (!a.job) { // (a job looks where it is again and again)
+            log::debug("{}: already at its slot {} ({:.2f} from the object; reach {:.2f}, slot {:.2f}-{:.2f}, sides {:X})", a.name, wait.slot, d,
+                reach, slot.min_proximity, slot.max_proximity, sides);
+        }
         if (a.animation) return false; // in a pose: stay in it
         a.on_spot = on != nullptr;
         note_route_slot(w, wait.slot, on ? on->index : -1);
@@ -6170,6 +6193,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
     if (const int ticks = static_cast<int>(m_lockout_ticks); ticks > 0) {
         m_lockout_ticks -= ticks;
         SimAntics::count_down_lockouts(m_vm_objects, ticks);
+        SimAntics::count_person_ticks(m_vm_objects, ticks);
         // Objects' main scripts, for the objects scripts have made.
         if ((!m_vm.object_threads.empty() || !m_vm.pending_mains.empty()) && m_selected >= 0) {
             m_vm.run_object_threads(ticks, [&](int16_t owner, const SimAntics::PlanStep& st) {

@@ -1694,6 +1694,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         if (!a || !b) return Step::Unknown;
         const uint64_t key = static_cast<uint64_t>(static_cast<uint16_t>(*a)) << 32 | static_cast<uint64_t>(static_cast<uint16_t>(*b)) << 16 |
             ins.operands[0];
+        // Flag 0x01, reading: no, if the two have nothing between them, and
+        // the value is left alone. A cashier looks for the register it was
+        // hired for among those of a category in the same temp.
+        if ((ins.operands[1] & 0x05) == 0x01 && !relationships.contains(key)) return Step::False;
         int16_t& r = relationships[key];
         const uint8_t value_source = ins.operands[8];
         const int16_t value_index = static_cast<int16_t>(ins.operand16(9));
@@ -1842,6 +1846,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         Wait w;
         w.kind = WaitKind::Idle;
         w.ticks = 1;
+        w.for_input = true;
         if (m_mode == Mode::Live && !(ins.operands[4] & 1)) {
             // For the ticks in a parameter, a tick at a time (asked to stop
             // in between, it stops then), counting the parameter down; at
@@ -2001,6 +2006,15 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             }
         }
         run_init(*id);
+        // Put down on the ground (at me, or below an object) where one of its
+        // kind lies already, and its Init says it can't share its place: not
+        // made. A flame burning on a tile leaves its ashes there once,
+        // however often it asks.
+        if (const uint8_t by = ins.operands[4]; (by == 5 || by == 7 || by == 8) && is_place_taken(*id)) {
+            take_away(*id);
+            f.stack_object = before;
+            return Step::False;
+        }
         if (m_objects(*id)) pending_mains.push_back(*id);
         if (make_parts) {
             constexpr size_t kCategory = 59;
@@ -2040,7 +2054,17 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         contain(object, 0, -1);
         if (mode == 1) return place_object(object, Put::Away, ref) ? Step::True : Step::False;
         if (mode == 3) return place_object(object, Put::At, ref) ? Step::True : Step::False; // at it, facing its way
-        return place_object(object, Put::Near, ref) ? Step::True : Step::False;
+        if (!place_object(object, Put::Near, ref)) return Step::False;
+        // Mode 7: a routing slot (operands 10-11) of the object it's placed
+        // by. A register puts the cashier it hires behind its counter.
+        if (const VmObject* sim = m_objects(object); mode == 7 && snap_sim && sim && sim->person) {
+            const VmObject* by = m_objects(ref);
+            if (by && !by->person) {
+                const auto& slots = m_library.routing_slots(by->private_group, by->definition[20]);
+                if (const size_t which = ins.operand16(10); which < slots.size()) snap_sim(object, ref, SnapTo::RoutingSlot, slots[which]);
+            }
+        }
+        return Step::True;
     }
     case 0x74: { // Reach/Put: take an object into my hand (mode 0, operand 10), or put what I hold into a slot (temp 0) of one
         if (m_mode != Mode::Live) return m_mode == Mode::Check ? unknown("reaching only happens live") : Step::True;
@@ -2247,16 +2271,20 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!whose && me.person) whose = &me;
         }
         const uint16_t table = ins.opcode == 0x6B ? ins.operands[9] : ins.operands[6];
+        // (With flag 0x04 in operand 2, operand 0 is the parameter the entry
+        // is in: the idle of a waiting Sim, picked among a list's.)
+        uint16_t entry = ins.operand16(0);
+        if (ins.operands[2] & 0x04) entry = static_cast<uint16_t>(at(f.args, entry).value_or(0));
         std::string name;
         if (whose && whose->person && (table == 0x81 || table == 0x82)) {
             for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
-                if (!g || (name = m_library.text(g, table, ins.operand16(0))).empty()) continue;
+                if (!g || (name = m_library.text(g, table, entry)).empty()) continue;
                 // A child's own of the same, where its list has it: a shop's
                 // basket is held by "a2o-marketBasket-carry", whoever it is
                 // that carries it, and a child's arm isn't an adult's.
                 constexpr size_t kAge = 58;
                 if (table == 0x81 && name.starts_with("a2o-") && whose->person_data.size() > kAge && whose->person_data[kAge] == 3) {
-                    const std::string own = m_library.text(g, 0x82, ins.operand16(0));
+                    const std::string own = m_library.text(g, 0x82, entry);
                     if (own == "c2o-" + name.substr(4)) name = own;
                 }
                 break;
@@ -2270,7 +2298,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             std::erase_if(events, [&](const OverlayEvents& e) { return e.name == name; });
             if (ins.operand16(4)) {
                 OverlayEvents o;
-                o.animation = ins.operand16(0);
+                o.animation = entry;
                 o.table = table;
                 o.tree = ins.operand16(4);
                 o.name = name;
@@ -2294,7 +2322,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (const auto it = m_overlay_events.find(whose->id); it != m_overlay_events.end()) {
                 std::vector<OverlayEvents> ended;
                 std::erase_if(it->second, [&](const OverlayEvents& e) {
-                    if (!all && (e.animation != ins.operand16(0) || e.table != table)) return false;
+                    if (!all && (e.animation != entry || e.table != table)) return false;
                     ended.push_back(e);
                     return true;
                 });
@@ -2311,7 +2339,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (o && !o->person) {
                 std::string name;
                 for (uint32_t g : {o->private_group, f.group, f.private_group, f.semi_group, o->semi_group}) {
-                    if (g && !(name = m_library.text(g, table, ins.operand16(0))).empty() && name != ".") break;
+                    if (g && !(name = m_library.text(g, table, entry)).empty() && name != ".") break;
                 }
                 name = name.substr(0, name.find('('));
                 while (!name.empty() && name.back() == ' ') name.pop_back();
@@ -2346,15 +2374,25 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         return Step::True;
     }
     case 0x70: { // Effect Stop/Start
-        // Operands: how (0 start, 2 stop; 0x0E with no effect: stop all on
-        // it), the object (a source and its index), the effect (its index in
-        // the "Effects" list, 0x8F, of the script's groups), and the bone
-        // (an index in the object's "Object bones" list, 0x90).
+        // Operands: how (0 start, 2 stop, 4 stop whatever plays at the bone;
+        // 0x0E with no effect: stop all on it), the object (a source and its
+        // index), the effect (its index in the "Effects" list, 0x8F, of the
+        // script's groups; with flag 0x08 in operand 10, that index is in
+        // temp 0), and the bone (an index in the object's "Object bones"
+        // list, 0x90).
         if (m_mode != Mode::Live || !effect) return Step::True;
         const uint8_t how = ins.operands[0];
         const auto object = get(ins.operands[1], static_cast<int16_t>(ins.operand16(2)), f, me);
         if (!object || !*object) return Step::True;
-        const uint16_t index = ins.operand16(4);
+        std::string bone;
+        if (const VmObject* o = m_objects(*object); o && o->private_group) {
+            bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
+        }
+        if (how == 4) {
+            if (!bone.empty()) effect(*object, false, "", bone);
+            return Step::True;
+        }
+        const uint16_t index = (ins.operands[10] & 0x08) ? static_cast<uint16_t>(me.temps[0]) : ins.operand16(4);
         if (index == 0xFFFF) {
             if (how == 0x0E) effect(*object, false, "", "");
             return Step::True;
@@ -2365,10 +2403,6 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (g && !(name = m_library.text(g, 0x8F, index)).empty()) break;
         }
         if (name.empty()) return Step::True;
-        std::string bone;
-        if (const VmObject* o = m_objects(*object); o && o->private_group) {
-            bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
-        }
         effect(*object, how == 0, name, bone);
         return Step::True;
     }
@@ -2822,6 +2856,33 @@ void SimAntics::count_down_lockouts(std::unordered_map<int16_t, VmObject>& objec
     for (auto& [id, o] : objects) {
         if (o.data.size() > kLockoutCount && o.data[kLockoutCount] > 0)
             o.data[kLockoutCount] = static_cast<int16_t>(std::max(0, o.data[kLockoutCount] - ticks));
+    }
+}
+
+bool SimAntics::is_place_taken(int16_t id) const
+{
+    const VmObject* made = m_objects(id);
+    const auto here = where ? where(id) : std::nullopt;
+    if (!made || !here) return false;
+    // Object data 8, flags: "allow object intersection", "allow object and
+    // person intersection".
+    constexpr size_t kFlags = 8;
+    constexpr int kShares = 1 << 1 | 1 << 2;
+    if (made->data.size() > kFlags && (made->data[kFlags] & kShares) != 0) return false;
+    return std::any_of(object_ids.begin(), object_ids.end(), [&](int16_t other) {
+        const VmObject* o = other == id ? nullptr : m_objects(other);
+        if (!o || o->guid != made->guid || o->container != 0) return false;
+        const auto there = where(other);
+        return there && there->level == here->level && std::floor(there->x) == std::floor(here->x) && std::floor(there->y) == std::floor(here->y);
+    });
+}
+
+void SimAntics::count_person_ticks(std::unordered_map<int16_t, VmObject>& objects, int ticks)
+{
+    for (auto& [id, o] : objects) {
+        if (!o.person || o.person_data.size() <= kTickCounter) continue;
+        int16_t& count = o.person_data[kTickCounter];
+        count = static_cast<int16_t>(std::min(32767, count + ticks)); // (left alone for long, it stays at the most it can hold)
     }
 }
 

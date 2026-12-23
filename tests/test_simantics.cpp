@@ -572,3 +572,138 @@ TEST_CASE("the food dialog waits for the player, and its answer is the units in 
     CHECK(cancelled.done);
     CHECK(!cancelled.result);
 }
+
+TEST_CASE("a second pile of ashes isn't made where one lies, unless the thing says it shares its place")
+{
+    constexpr uint32_t kAshes = 0x6E3C6330;
+    std::vector<uint8_t> make(16, 0);
+    for (int i = 0; i < 4; ++i) make[static_cast<size_t>(i)] = static_cast<uint8_t>(kAshes >> (8 * i));
+    make[4] = 8; // below the object in a local
+    const auto code = script("Burn", 0x8007, 0, 1, {{0x002A, T, F, make}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::map<int16_t, VmObject> objects;
+    objects[1].id = 1;
+    objects[1].private_group = kGroup;
+    objects[1].person = true;
+    std::map<int16_t, SimAntics::Place> places{{1, {2.5f, 2.5f, 0}}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : &it->second;
+    });
+    vm.object_ids = {1};
+    int16_t next = 10, flags = 0;
+    vm.where = [&](int16_t id) -> std::optional<SimAntics::Place> {
+        auto it = places.find(id);
+        return it == places.end() ? std::nullopt : std::optional(it->second);
+    };
+    vm.create_object = [&](uint32_t guid, int16_t) -> std::optional<int16_t> {
+        VmObject& o = objects[next];
+        o.id = next;
+        o.guid = guid;
+        o.data.assign(16, 0);
+        o.data[8] = flags;
+        return next++;
+    };
+    vm.place_object = [&](int16_t id, SimAntics::Put, int16_t) {
+        places[id] = places[1];
+        return true;
+    };
+    vm.remove_object = [&](int16_t id) {
+        objects.erase(id);
+        places.erase(id);
+    };
+    const auto made = [&] { return vm.start(0x1000, objects[1], objects[1], 1).result; };
+    CHECK(made());
+    CHECK(!made());
+    CHECK(objects.size() == 2);
+    places[1].x = 3.5f; // the next tile
+    CHECK(made());
+    flags = 1 << 1; // "allow object intersection"
+    CHECK(made());
+    CHECK(objects.size() == 4);
+}
+
+TEST_CASE("a relationship read that must exist says no and leaves the value alone")
+{
+    // Number 0 between the stack object and me, into temp 0.
+    const std::vector<uint8_t> read{0, 1, 10, 0, 0, 3, 11, 0, 8, 0, 0, 0, 0, 0, 0, 0};
+    const auto code = script("Mine?", 0x8007, 0, 0, {{0x001A, T, F, read}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject clerk, till;
+    clerk.id = 1;
+    clerk.data.assign(16, 0);
+    clerk.data[11] = 1;
+    till.id = 2;
+    till.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &clerk}, {2, &till}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    clerk.temps[0] = 44;
+    CHECK(!vm.start(0x1000, clerk, till, 2).result);
+    CHECK(clerk.temps[0] == 44);
+    vm.relationships[uint64_t{2} << 32 | uint64_t{1} << 16] = 1;
+    CHECK(vm.start(0x1000, clerk, till, 2).result);
+    CHECK(clerk.temps[0] == 1);
+}
+
+TEST_CASE("people's tick counters count up, and stop at the most they can hold")
+{
+    std::unordered_map<int16_t, VmObject> objects;
+    objects[1].person = true;
+    objects[1].person_data.assign(256, 0);
+    objects[1].person_data[SimAntics::kTickCounter] = -10;
+    objects[2].person_data.assign(256, 0); // not a person
+    SimAntics::count_person_ticks(objects, 25);
+    CHECK(objects[1].person_data[SimAntics::kTickCounter] == 15);
+    CHECK(objects[2].person_data[SimAntics::kTickCounter] == 0);
+    SimAntics::count_person_ticks(objects, 32760);
+    CHECK(objects[1].person_data[SimAntics::kTickCounter] == 32767);
+}
+
+TEST_CASE("effects are picked by temp 0 when asked, and stopped by the bone they're at")
+{
+    const std::vector<uint8_t> start{0, 10, 0, 0, 2, 0, 1, 0, 0, 0, 8, 0, 10, 0, 0, 0}; // (not entry 2: flag 0x08)
+    const std::vector<uint8_t> stop{4, 10, 0, 0, 8, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 0};
+    const auto code = script("Burn", 0x8007, 0, 0, {{0x0070, 1, F, start}, {0x0070, T, F, stop}});
+    const auto list = [](std::initializer_list<std::string_view> entries) {
+        std::vector<uint8_t> d(64, 0);
+        add16(d, 0xFFFD);
+        add16(d, static_cast<uint16_t>(entries.size()));
+        for (std::string_view e : entries) {
+            d.push_back(1); // US English
+            d.insert(d.end(), e.begin(), e.end());
+            d.insert(d.end(), {0, 0});
+        }
+        return d;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code},
+                                            {ResourceKey{type_ids::TextList, kGroup, 0x8F, 0}, list({"fireSmall", "fireLarge", "smoke"})},
+                                            {ResourceKey{type_ids::TextList, kGroup, 0x90, 0}, list({"north", "centre"})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject fire;
+    fire.id = 1;
+    fire.private_group = kGroup;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* { return id == 1 ? &fire : nullptr; });
+    std::vector<std::string> seen;
+    vm.effect = [&](int16_t, bool on, const std::string& name, const std::string& bone) { seen.push_back((on ? "+" : "-") + name + "@" + bone); };
+    fire.temps[0] = 1;
+    CHECK(vm.start(0x1000, fire, fire, 1).done);
+    CHECK((seen == std::vector<std::string>{"+fireLarge@centre", "-@centre"}));
+}

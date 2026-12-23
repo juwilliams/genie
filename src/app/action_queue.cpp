@@ -8,6 +8,7 @@
 #include "core/log.h"
 
 #include <unordered_map>
+#include <utility>
 
 namespace genie {
 
@@ -101,7 +102,20 @@ void NeighborhoodView::run_action_queues()
             w.suspended = std::move(w.activity);
             w.activity.reset();
         }
-        if (w.suspended && !w.activity && w.queued && w.queued->continuation) {
+        // At work, and idling: anything else it's asked to do comes first (a
+        // cashier's Sell, once a customer is at the register), then work
+        // goes on.
+        if (w.activity && w.activity->job && !w.suspended && (w.queued || !w.later.empty()) && w.activity->thread && !w.activity->thread->done &&
+            w.activity->thread->wait.for_input && !w.activity->routing && !w.activity->animation_wait) {
+            if (!w.queued) {
+                w.queued = std::move(w.later.front());
+                w.later.pop_front();
+            }
+            log::info("{}: stops for {}", w.activity->name, w.queued->action);
+            w.suspended = std::move(w.activity);
+            w.activity.reset();
+        }
+        if (w.suspended && !w.activity && w.queued && (w.queued->continuation || w.suspended->job)) {
             if (taxi_to_come(w)) continue;
             Walker::Queued next = std::move(*w.queued);
             w.queued.reset();
@@ -121,6 +135,7 @@ void NeighborhoodView::run_action_queues()
                 pose.tree = parent.tree;
                 pose.object = parent.object;
                 pose.instance = parent.instance;
+                pose.job = parent.job;
                 pose.wait_left = parent.wait_left;
                 pose.animation_wait = false;
                 pose.routing = false;
@@ -135,7 +150,7 @@ void NeighborhoodView::run_action_queues()
         if (!w.activity) w.cancelling = false;
         // Something waits: what the Sim is doing ends at its next chance
         // rather than going on (sitting, idling) for ever.
-        if (w.activity && !w.later.empty()) wind_down(w);
+        if (w.activity && !w.activity->job && !w.later.empty()) wind_down(w);
         // What a script queued for a Sim doing nothing (an oven calling back
         // the Sim who left a pastry baking): started now. It waited for an
         // activity to end that never came, and the pastry burned.
@@ -146,6 +161,18 @@ void NeighborhoodView::run_action_queues()
             continue;
         }
         if (busy(w)) continue;
+        // At work: its job's own script, on itself.
+        if (w.job_tree) {
+            Walker::Queued job;
+            job.object = SIZE_MAX;
+            job.hidden = static_cast<int16_t>(w.object_id);
+            job.action = "Work";
+            job.tree = std::exchange(w.job_tree, uint16_t{0});
+            job.autonomous = true;
+            start_queued(w, std::move(job));
+            if (w.activity) w.activity->job = true;
+            continue;
+        }
         w.autonomous = false;
         if (w.later.empty()) continue;
         Walker::Queued next = std::move(w.later.front());
