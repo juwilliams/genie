@@ -197,4 +197,11 @@ TEST_CASE("Notification tray: a long message widens to kMaxWidth, then grows dow
     const auto lines = t.tray.wrap("one two\nthree", 1000);
     CHECK(lines.size() == 2);
     CHECK(lines[0] == "one two");
+
+    // The game's own texts end lines with a lone return (the fridge's food
+    // check); a return and a newline are one line's end.
+    const auto fridge = t.tray.wrap("Fridge\rCurrent Level:  284\rTotal Capacity:  300", 1000);
+    CHECK(fridge.size() == 3);
+    CHECK(fridge[1] == "Current Level:  284");
+    CHECK(t.tray.wrap("one\r\ntwo", 1000).size() == 2);
 }

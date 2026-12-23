@@ -51,8 +51,9 @@ struct ModelMaterial {
     // the game's imposter walls, alpha-tested and then blended with their
     // pre-multiplied edge alpha.
     bool blend_with_opaque = false;
-    // Hide back faces. Imposter walls are modelled as two layers facing
-    // opposite ways; drawing both makes them fight for depth and flicker.
+    // Hide back faces, where the material says so (stdMatCullMode). Imposter
+    // walls too: they are modelled as two layers facing opposite ways, and
+    // drawing both makes them fight for depth and flicker.
     bool cull_back_faces = false;
     // "VertexAlpha" materials: see-through by the geometry's per-vertex
     // alpha. Untextured, so meshes carry that alpha in their first UV.

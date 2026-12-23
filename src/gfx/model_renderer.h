@@ -137,7 +137,7 @@ private:
         float diffuse[3] = {-1, -1, -1};
         int blend_func = -1;
         int bias = 0;
-        bool cull = false;
+        int cull = 0; // the side hidden (gl::BACK, gl::FRONT), 0 for none
         bool blend_on = false;
     };
     static void grow_bounds(Gpu& gpu, const std::vector<float>& vertices);

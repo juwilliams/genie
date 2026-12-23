@@ -270,6 +270,34 @@ TEST_CASE("an object's part follows its joint from the rest pose")
     CHECK(still.vertices == frame.vertices);
 }
 
+TEST_CASE("an object's mirrored animation moves the other door and leaves the rest")
+{
+    // A car, a tile from its origin: sliding doors either side of its
+    // middle, and a wheel. Its left door slides back and out.
+    SimSkeleton skeleton;
+    const auto add = [&](const char* name, float x) {
+        SimSkeleton::Bone b;
+        b.name = name;
+        b.bone_id = static_cast<int32_t>(skeleton.bones.size());
+        b.local.t[0] = x;
+        b.world.m[0][3] = x;
+        skeleton.bones.push_back(b);
+    };
+    add("root_trans", 1);
+    add("l_door", 0);
+    add("r_door", 2);
+    add("wheel", 0);
+    std::vector<SimTransform> pose;
+    for (const auto& b : skeleton.bones) pose.push_back(b.world);
+    pose[1].m[0][3] -= 0.1f;
+    pose[1].m[1][3] -= 0.8f;
+    mirror_object_pose(skeleton, pose);
+    CHECK(std::abs(pose[0].m[0][3] - 1) < 1e-5f);
+    CHECK(std::abs(pose[1].m[0][3]) < 1e-5f && std::abs(pose[1].m[1][3]) < 1e-5f);
+    CHECK(std::abs(pose[2].m[0][3] - 2.1f) < 1e-5f && std::abs(pose[2].m[1][3] + 0.8f) < 1e-5f);
+    CHECK(std::abs(pose[3].m[0][3]) < 1e-5f);
+}
+
 TEST_CASE("audio quality caps how many sounds play at once")
 {
     AudioMixer mixer;

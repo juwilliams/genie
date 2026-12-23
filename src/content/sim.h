@@ -133,6 +133,8 @@ RootPlacement root_placement(const SimSkeleton& skeleton, const Animation& anima
 // it), and where such an animation has the Sim's root.
 std::string mirrored_bone(std::string_view name);
 void mirror_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world);
+// The same for an object's joints, about the object's own middle.
+void mirror_object_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world);
 inline RootPlacement mirrored(RootPlacement r)
 {
     r.x = -r.x;
