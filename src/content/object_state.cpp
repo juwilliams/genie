@@ -144,7 +144,9 @@ std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& 
     if (!read_save_types(lot, version, save_type, guid_of, error)) return out;
     // Object data fields saved per format version.
     size_t data_count = 0;
-    if (version == 0xAD) data_count = 0x58;
+    // (0xAC, the community lots the game shipped, lays them out as 0xAD
+    // does, up to and past the data.)
+    if (version == 0xAD || version == 0xAC) data_count = 0x58;
     else if (version == 0xD8) data_count = 0x72;
     else {
         error = std::format("object save version 0x{:X} not supported", version);

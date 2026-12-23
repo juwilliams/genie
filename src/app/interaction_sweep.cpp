@@ -49,7 +49,7 @@ std::string json(const std::string& s)
 bool left_alone(const std::string& name)
 {
     const std::string n = lower_text(name);
-    for (const char* skip : {"move out", "move in", "sell", "evict", "go to", "take a cab", "call cab", "visit", "delete", "kill"}) {
+    for (const char* skip : {"move out", "move in", "sell", "evict", "go to", "take a cab", "call cab", "transportation", "visit", "delete", "kill"}) {
         if (n.find(skip) != std::string::npos) return true;
     }
     return false;

@@ -315,17 +315,34 @@ void NeighborhoodView::start_live_mode(const LotRecord& lot)
     // again, and the chairs beside it know it as a table.
     // (Objects the lot saved no state for are made older than any: they're
     // set up for the first time so.)
-    constexpr size_t kInit = 0, kObjectVersion = 58, kDefinitionVersion = 49;
+    // The others run their Load (entry 2), as the game does for each object
+    // it reads from a save: a fridge counts the food in the lot's fridges
+    // into the family's food token, which a shop's Buy reads on a community
+    // lot to know there's room for the groceries.
+    constexpr size_t kInit = 0, kLoad = 2, kObjectVersion = 58, kDefinitionVersion = 49;
     size_t upgraded = 0;
     for (const int16_t id : ids) {
         const VmObject& o = m_vm_objects[id];
-        if (o.data.size() <= kObjectVersion || o.definition[kDefinitionVersion] <= o.data[kObjectVersion]) continue;
+        if (o.data.size() <= kObjectVersion || o.definition[kDefinitionVersion] <= o.data[kObjectVersion]) {
+            m_vm.run_entry(id, kLoad, [](const SimAntics::PlanStep&) {});
+            continue;
+        }
         m_vm.run_entry(id, kInit, [](const SimAntics::PlanStep&) {});
         VmObject& after = m_vm_objects[id]; // the script may have made objects
         after.data[kObjectVersion] = static_cast<int16_t>(after.definition[kDefinitionVersion]);
         ++upgraded;
     }
     if (upgraded) log::info("{} objects newer than their save were set up again", upgraded);
+    // A stove sets how good it is to cook on (its function score, object
+    // data 32) as its main script starts, which the game does as the lot
+    // opens; the lot saves it as 0. Lot objects' main scripts don't run
+    // here, so that first step is taken: without it a Sim making toaster
+    // pastries found nothing to cook them on and gave up.
+    size_t scored = 0;
+    for (const int16_t id : ids) {
+        if (m_vm.run_named(id, "Sub - Update Function Scores") || m_vm.run_named(id, "Sub - Update Function Score")) ++scored;
+    }
+    if (scored) log::debug("{} objects set their function scores", scored);
     // A chair's pose isn't saved, so it's drawn as its model rests: pulled
     // out. Its scripts' record (semi-attribute 11: 0 out, 2 in) is made to
     // match, so one saved pushed in at a table pushes itself in again, with
@@ -384,8 +401,28 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         m_vm.neighbor_ids.clear();
         for (const auto& [guid, n] : m_neighbor_ids) m_vm.neighbor_ids.push_back(static_cast<int16_t>(n));
         std::sort(m_vm.neighbor_ids.begin(), m_vm.neighbor_ids.end());
+        // A Sim's own neighbor id (person data 31) is saved on its home lot,
+        // not with the neighborhood's copy: a Sim away from home (shopping,
+        // with its basket put away under that id) has it from here.
+        constexpr size_t kNeighborId = 31;
+        for (const auto& [guid, n] : m_neighbor_ids) {
+            if (auto p = people->second.find(guid); p != people->second.end() && p->second.size() > kNeighborId) p->second[kNeighborId] = static_cast<int16_t>(n);
+        }
         m_relationships = load_relationships(*hood_package);
     }
+    m_vm.community_lot_count = [this] {
+        return static_cast<int>(std::count_if(m_lots.begin(), m_lots.end(), [](const LotRecord& l) { return l.community; }));
+    };
+    m_vm.lot_zoning = [this] {
+        std::vector<std::pair<int16_t, int16_t>> lots;
+        for (const LotRecord& l : m_lots) lots.emplace_back(static_cast<int16_t>(l.id), static_cast<int16_t>(l.community ? 1 : 0));
+        return lots;
+    };
+    m_vm.lot_transition = [this](int16_t sim, int16_t) {
+        if (m_selected < 0) return false;
+        m_trip_leaving = sim;
+        return true;
+    };
     m_vm.neighbor_relationship = [this](int16_t from, int16_t to, int var) -> int16_t {
         const auto rels = m_relationships.find(static_cast<uint16_t>(from));
         if (rels == m_relationships.end()) return 0;
@@ -435,12 +472,44 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         }
     };
     m_hood_characters = characters_by_guid(hood / "Characters");
+    m_neighbor_templates.clear();
+    m_vm.neighbor_guids = [this](int16_t neighbor) -> std::optional<std::pair<uint32_t, uint32_t>> {
+        for (const auto& [g, n] : m_neighbor_ids) {
+            if (n != static_cast<uint16_t>(neighbor)) continue;
+            // From the Sim's own character file: every character's definition
+            // has the same key, so the index holds only one of them.
+            auto [it, fresh] = m_neighbor_templates.try_emplace(g, 0);
+            if (fresh) {
+                if (auto c = m_hood_characters.find(g); c != m_hood_characters.end()) {
+                    std::string error;
+                    if (auto package = DbpfPackage::open(c->second, error)) {
+                        for (const auto& e : package->entries()) {
+                            if (e.key.type != type_ids::ObjectDefinition) continue;
+                            constexpr size_t kTemplate = 64 + 29 * 2;
+                            if (auto d = package->read(e, error); d && d->size() >= kTemplate + 4) {
+                                it->second = static_cast<uint32_t>((*d)[kTemplate] | (*d)[kTemplate + 1] << 8 | (*d)[kTemplate + 2] << 16) |
+                                             static_cast<uint32_t>((*d)[kTemplate + 3]) << 24;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            return std::pair{g, it->second};
+        }
+        return std::nullopt;
+    };
     // Who is whose parent, child, brother or sister and spouse, for the family tree.
     m_family_graph = hood_package ? build_family_graph(load_family_ties(*hood_package), m_neighbor_ids, people->second, m_hood_characters)
                                   : FamilyGraph{};
     // The family's money, for the control panel.
     m_lot_funds = hood_package ? family_funds(*hood_package, static_cast<uint32_t>(lot.id)) : std::nullopt;
     m_lot_family = hood_package ? family_on_lot(*hood_package, static_cast<uint32_t>(lot.id)) : std::nullopt;
+    // Visiting a community lot: it's the visiting family's money and record.
+    if (m_trip && m_trip->at == lot.id) {
+        m_lot_funds = m_trip->funds;
+        m_lot_family = m_trip->family;
+    }
     {
         // The neighborhood's number, from its folder's name ("N001").
         const std::string name = hood.filename().string();
@@ -650,6 +719,27 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         m_vm_objects.emplace(part_id, std::move(part));
     }
     if (!made.empty()) log::debug("Lot {}: {} parts of multi-tile objects made up for scripts", lot.id, made.size());
+    // An object's direction (data 1) is the way the lot stands it, as the
+    // game keeps it, not the saved value, which can be another: the Goths'
+    // dining table was saved facing one way and stood the other, and the
+    // script that works out which side of it a chair is on (and so where a
+    // plate goes) put the plate across the table from the Sim.
+    {
+        constexpr size_t kDirection = 1;
+        constexpr float kEighth = 0.7853982f, kQuarter = 1.5707963f;
+        size_t turned = 0;
+        for (auto& [id, o] : m_vm_objects) {
+            if (o.person || o.data.size() <= kDirection) continue;
+            const auto d = drawn_part(id, lot.id);
+            if (!d) continue;
+            // Eighths clockwise from north (-x here; east is +y), as Get Direction To counts them.
+            const float yaw = std::atan2(d->pickable->local.m[1], d->pickable->local.m[0]);
+            const auto eighths = static_cast<int16_t>(((std::lround((kQuarter - yaw) / kEighth) % 8) + 8) % 8);
+            if (o.data[kDirection] != eighths) ++turned;
+            o.data[kDirection] = eighths;
+        }
+        if (turned) log::debug("Lot {}: {} objects saved facing another way than they stand", lot.id, turned);
+    }
     forget_script_objects();
     m_script_objects.clear();
     m_vm.relationships.clear();
@@ -847,7 +937,8 @@ void NeighborhoodView::set_script_globals()
     g[30] = 1;                      // free will on
     g[34] = static_cast<int16_t>(m_clock.day() % 7 + 1); // day of week
     g[37] = 0;                      // no utility is shut off
-    g[41] = 0;                      // residential
+    // Lot zoning: 0 a home, 1 a community lot (shops check they're on one).
+    g[41] = static_cast<int16_t>(m_selected >= 0 && m_lots[static_cast<size_t>(m_selected)].community ? 1 : 0);
     g[42] = 1;                      // aging on
     g[9] = static_cast<int16_t>(m_lot_family.value_or(0)); // current family
     if (m_lot_funds) {
@@ -1234,6 +1325,7 @@ void NeighborhoodView::load_lots(const DbpfPackage& package, const Neighborhood&
         LotRecord rec;
         rec.id = lot->lot_id;
         rec.name = lot->name;
+        rec.community = lot->lot_type == 1;
         rec.x0 = lot->location_x * NeighborhoodTerrain::kGridSize;
         rec.y0 = lot->location_y * NeighborhoodTerrain::kGridSize;
         const bool quarter = (((turns % 4) + 4) % 4) % 2 == 1;
@@ -1369,9 +1461,80 @@ bool NeighborhoodView::open_lot(int32_t id)
     return false;
 }
 
+void NeighborhoodView::start_trip(int16_t sim)
+{
+    if (m_selected < 0) return;
+    const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
+    if (m_trip && m_trip->at == lot.id) {
+        // Going home from the community lot.
+        log::info("{} goes home from {}", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
+        const int32_t home = m_trip->home;
+        const auto funds = m_lot_funds;
+        for (const MovingSim& s : m_trip->sims) m_shopping_home.push_back(s.guid);
+        leave_lot();
+        end_trip_visit();
+        m_trip.reset();
+        open_lot(home);
+        if (funds && m_lot_funds) m_lot_funds = funds; // less what was spent
+        set_script_globals();
+        return;
+    }
+    Walker* w = walker_by_id(static_cast<uint16_t>(sim));
+    const auto o = m_vm_objects.find(sim);
+    if (!w || o == m_vm_objects.end()) return;
+    MovingSim going;
+    if (const MovingSim* moved = resident_sim(*w)) going = *moved;
+    else going.character = w->character;
+    if (going.character.empty() && !going.body) {
+        log::warn("Sim {} can't travel: no character file to bring it back from", sim);
+        return;
+    }
+    going.guid = o->second.guid;
+    if (going.first_name.empty()) going.first_name = notice_name(sim);
+    Trip trip;
+    trip.home = lot.id;
+    trip.names = going.first_name.empty() ? std::string("The Sim") : going.first_name;
+    trip.sims.push_back(std::move(going));
+    trip.funds = m_lot_funds;
+    trip.family = m_lot_family;
+    m_trip = std::move(trip);
+    log::info("{} leaves {} by taxi: pick a community lot to go to", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
+    leave_lot();
+}
+
+void NeighborhoodView::end_trip_visit()
+{
+    if (!m_trip || m_trip->at == 0 || (m_selected >= 0 && m_lots[static_cast<size_t>(m_selected)].id == m_trip->at)) return;
+    const int32_t at = m_trip->at;
+    // The visitors were added at the end of the lot's contents: those go.
+    if (auto r = m_lot_residents.find(at); r != m_lot_residents.end()) {
+        size_t first = SIZE_MAX;
+        for (const size_t k : r->second) first = std::min(first, k);
+        // (With them go the Sims scripts brought on after: the clerk.)
+        std::erase_if(m_lot_sim_ids[at], [&](const auto& e) { return e.first >= first; });
+        std::erase_if(m_lot_sim_files[at], [&](const auto& e) { return e.first >= first; });
+        if (auto c = m_lot_contents.find(at); c != m_lot_contents.end() && first < c->second.size()) c->second.resize(first);
+        m_lot_residents.erase(r);
+    }
+    m_resident_sims.erase(at);
+    m_trip->at = 0;
+}
+
 void NeighborhoodView::select_lot(int index)
 {
     if (index < 0 || static_cast<size_t>(index) >= m_lots.size()) return;
+    if (m_trip && m_selected < 0) {
+        // On a trip: a community lot has the Sims arrive at its curb; their
+        // home lot has them home again.
+        const LotRecord& to = m_lots[static_cast<size_t>(index)];
+        if (to.id == m_trip->home) {
+            end_trip_visit();
+            m_trip.reset();
+        } else if (to.community && to.id != m_trip->at) {
+            end_trip_visit();
+            if (move_in_family(to.id, m_trip->sims) > 0) m_trip->at = to.id;
+        }
+    }
     if (m_selected < 0) m_saved_camera = m_rig.goal();
     m_selected = index;
     const LotRecord& lot = m_lots[static_cast<size_t>(index)];
@@ -2525,7 +2688,7 @@ void NeighborhoodView::show_walkers()
 {
     // Sims on floors above the one looked at are hidden with that floor.
     for (const Walker& w : m_walkers) {
-        if (w.instance < m_instances.size()) m_instances[w.instance].visible = w.level <= m_view_level;
+        if (w.instance < m_instances.size()) m_instances[w.instance].visible = !w.away && w.level <= m_view_level;
     }
 }
 
@@ -2543,6 +2706,20 @@ bool NeighborhoodView::on_escape()
         drop_build_tool();
         return true;
     }
+    if (m_selected < 0) return false;
+    const int32_t was = m_lots[static_cast<size_t>(m_selected)].id;
+    leave_lot();
+    // Leaving a community lot the Sims went to: they go home.
+    if (m_trip && m_trip->at == was) {
+        log::info("{} goes home", m_trip->names);
+        end_trip_visit();
+        m_trip.reset();
+    }
+    return true;
+}
+
+bool NeighborhoodView::leave_lot()
+{
     if (m_selected < 0) return false;
     if (m_lot_intro) {
         m_lot_intro = false;
@@ -2580,6 +2757,10 @@ std::string NeighborhoodView::status_text() const
         return name_of(m_selected) + doing +
             std::format("   (Esc: back, PgUp/PgDn: floor, Home/End: walls, R: {} roof, P/1/2/3: speed, H: +1 hour{})",
                 m_roofs_shown ? "hide" : "show", walk);
+    }
+    if (m_selected < 0 && m_trip && m_trip->at == 0) {
+        const std::string pick = std::format("{} is in a taxi: open a community lot to go there, or the home lot to stay home", m_trip->names);
+        return m_hovered >= 0 ? name_of(m_hovered) + "   " + pick : pick;
     }
     if (m_hovered >= 0) return name_of(m_hovered) + "   (click to open)";
     return {};
@@ -2708,6 +2889,12 @@ void NeighborhoodView::update(double dt)
     update_script_graphics();
     update_wants(m_selected >= 0 ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0);
     run_action_queues();
+    if (!m_shopping_home.empty() && m_selected >= 0 && !m_walkers.empty()) bring_in_shopping();
+    if (m_trip_leaving) {
+        const int16_t sim = *m_trip_leaving;
+        m_trip_leaving.reset();
+        start_trip(sim);
+    }
     update_doors();
     animate_objects(sim_dt);
     animate_sims(sim_dt);
@@ -2867,6 +3054,9 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
         }
         m_walkers.push_back(std::move(w));
     }
+    // Room for the Sims scripts bring onto the lot (a shop's clerk), made
+    // while the walkers are gone through: adding one mustn't move the rest.
+    m_walkers.reserve(m_walkers.size() + kBroughtSims);
     size_t walkable = 0;
     for (int l = 0; l < m_walk_map.levels(); ++l) {
         for (int x = 0; x < m_walk_map.width(); ++x) {
@@ -3555,8 +3745,19 @@ void NeighborhoodView::start_activity(Walker& w)
     w.pending_tree = 0;
     if (m_selected < 0) return;
     const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
-    if (w.pending_object >= pickables.size()) return;
-    const Pickable& p = pickables[w.pending_object];
+    const int16_t hidden = w.pending_hidden;
+    w.pending_hidden = 0;
+    // An object not on show stands in as one with no model.
+    Pickable unseen;
+    if (w.pending_object >= pickables.size()) {
+        const auto o = m_vm_objects.find(hidden);
+        if (!hidden || o == m_vm_objects.end()) return;
+        unseen.object_id = static_cast<uint16_t>(hidden);
+        const ObjectDefinition* def = m_definitions.find(o->second.guid);
+        unseen.resource = def ? def->name : std::format("object {}", hidden);
+    }
+    const bool shown = w.pending_object < pickables.size();
+    const Pickable& p = shown ? pickables[w.pending_object] : unseen;
     auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
     auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
     if (me == m_vm_objects.end() || owner == m_vm_objects.end() || !owner->second.guid) {
@@ -3565,11 +3766,11 @@ void NeighborhoodView::start_activity(Walker& w)
     }
     set_script_globals();
     Activity a;
-    a.object = w.pending_object;
-    a.instance = m_lot_contents_start + p.offset;
+    a.object = shown ? w.pending_object : SIZE_MAX;
+    a.instance = shown ? m_lot_contents_start + p.offset : 0;
     a.name = w.action;
     a.tree = tree;
-    lab_interaction_started(w, p, w.action);
+    if (shown) lab_interaction_started(w, p, w.action);
     if (w.motives_known) {
         me->second.motives = w.motives;
         me->second.motives_known = true;
@@ -3586,7 +3787,7 @@ void NeighborhoodView::start_activity(Walker& w)
     // Index", person data 21): scripts several entries share tell them
     // apart by it (a bookcase's Study.../Cooking, Mechanical and Cleaning).
     constexpr size_t kCurrentInteraction = 21;
-    if (me->second.person_data.size() > kCurrentInteraction) {
+    if (shown && me->second.person_data.size() > kCurrentInteraction) {
         const auto entries = m_interactions.entries(p.resource, false);
         const MenuEntry* entry = nullptr;
         for (const MenuEntry& e : entries) {
@@ -3631,9 +3832,9 @@ void NeighborhoodView::start_activity(Walker& w)
         return;
     }
     if (thread.done && thread.animations == 0) {
-        log::info("{} on {}: the script ended at once ({}); working it out ahead instead", a.name, p.resource,
-            thread.error.empty() ? "nothing to play" : thread.error);
-        start_planned_activity(w, p, tree, std::move(a));
+        log::info("{} on {}: the script ended at once ({}){}", a.name, p.resource, thread.error.empty() ? "nothing to play" : thread.error,
+            shown ? "; working it out ahead instead" : "");
+        if (shown) start_planned_activity(w, p, tree, std::move(a));
         return;
     }
     log::info("{} on {}: running its script live", a.name, p.resource);
@@ -3762,6 +3963,37 @@ const NeighborhoodView::Pickable* NeighborhoodView::pickable_of(int16_t object_i
         if (static_cast<int16_t>(p.object_id) == object_id) return &p;
     }
     return nullptr;
+}
+
+std::optional<NeighborhoodView::DrawnPart> NeighborhoodView::drawn_part(int16_t id, int32_t lot)
+{
+    const auto pickables = m_lot_pickables.find(lot);
+    if (pickables == m_lot_pickables.end()) return std::nullopt;
+    auto drawn = [&](int16_t object_id) -> const Pickable* {
+        for (const Pickable& p : pickables->second) {
+            if (static_cast<int16_t>(p.object_id) == object_id) return &p;
+        }
+        return nullptr;
+    };
+    if (auto part = m_virtual_parts.find(id); part != m_virtual_parts.end()) id = part->second; // by the part that was saved
+    if (const Pickable* p = drawn(id)) return DrawnPart{p, 0, 0};
+    // Moved by the difference in the parts' sections along the drawn
+    // part's own axes (the section's high byte along its x, the low byte
+    // along its y).
+    const auto o = m_vm_objects.find(id);
+    constexpr size_t kMasterId = 10, kSection = 11;
+    if (o == m_vm_objects.end() || o->second.person || !o->second.private_group || o->second.definition[kMasterId] == 0) return std::nullopt;
+    for (const auto& [other, q] : m_vm_objects) {
+        if (other == id || q.private_group != o->second.private_group || q.definition[kMasterId] != o->second.definition[kMasterId] ||
+            std::abs(other - id) > part_span(o->second.private_group, o->second.definition[kMasterId])) {
+            continue;
+        }
+        if (const Pickable* p = drawn(other)) {
+            return DrawnPart{p, (o->second.definition[kSection] >> 8) - (q.definition[kSection] >> 8),
+                (o->second.definition[kSection] & 0xFF) - (q.definition[kSection] & 0xFF)};
+        }
+    }
+    return std::nullopt;
 }
 
 namespace {
@@ -4065,6 +4297,22 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
             found = true;
         }
     }
+    if (!found && m_vm.where) {
+        // By something not drawn whose place scripts know (a flame: fire
+        // is an unseen marker with effects on it; the far end of a table):
+        // there, facing as the lot does. A fire spreading from a flame was
+        // put nowhere, so it never knew a tile already burned and kept
+        // lighting more.
+        if (const auto at = m_vm.where(ref)) {
+            rx = at->x, ry = at->y, level = at->level;
+            rz = m_walk_map.floor_height(level, rx, ry);
+            found = true;
+            // North is -x here, east +y; an object's front is its +Y.
+            if (const auto o = m_vm_objects.find(ref); o != m_vm_objects.end() && !o->second.person && o->second.data.size() > 1) {
+                ryaw = 1.5707963f - static_cast<float>(o->second.data[1] & 7) * 0.785398f;
+            }
+        }
+    }
     if (!found) {
         hide_script_object(id); // by something not on show: kept out of sight
         return true;
@@ -4094,6 +4342,12 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
         // On the first spot things are put on it (a counter's top), else on top of it.
         const VmObject* o = nullptr;
         if (auto it = m_vm_objects.find(ref); it != m_vm_objects.end()) o = &it->second;
+        // On a part that isn't drawn (the far end of a dining table): its
+        // slots are bones of the drawn part's model, where that model has
+        // them (a plate for the seats at the far end was put out of sight).
+        if (!by && o) {
+            if (const auto d = drawn_part(ref, m_lots[static_cast<size_t>(m_selected)].id)) by = d->pickable;
+        }
         if (!by || !o) {
             hide_script_object(id);
             return true;
@@ -4166,6 +4420,11 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     }
     }
     (void)rz;
+    return show_script_object_at(id, local, level, how != Put::OnSlot);
+}
+
+bool NeighborhoodView::show_script_object_at(int16_t id, const gfx::Mat4& local, int level, bool shadows)
+{
     // Shown: made the first time it's put somewhere, then moved.
     const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
     if (m_script_lot != lot.id) {
@@ -4182,7 +4441,25 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
         const std::string model = script_object_model(o->second);
         if (model.empty()) {
             // Nothing to draw: where it is is kept for the scripts.
-            m_script_places[id] = SimAntics::Place{local.m[12], local.m[13], level};
+            const SimAntics::Place here{local.m[12], local.m[13], level};
+            // One flame to a tile. The game's fire checks a tile is already
+            // burning before it lights it, by what genie doesn't follow yet
+            // (the burning things' flags); without that it lit the same few
+            // tiles again and again, hundreds of flames deep. A second
+            // flame on a tile goes out at once.
+            static const uint32_t kFire = 0x24C95F99;
+            if (o->second.guid == kFire) {
+                for (const auto& [other, at] : m_script_places) {
+                    const auto x = m_vm_objects.find(other);
+                    if (other == id || x == m_vm_objects.end() || x->second.guid != kFire || at.level != here.level ||
+                        std::floor(at.x) != std::floor(here.x) || std::floor(at.y) != std::floor(here.y)) {
+                        continue;
+                    }
+                    m_vm.removing_self.push_back(id);
+                    break;
+                }
+            }
+            m_script_places[id] = here;
             return true;
         }
         const int model_index = model_id(model + "_cres");
@@ -4200,8 +4477,14 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     }
     Pickable& p = pickables[it->second];
     p.local = local;
-    if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * local;
-    if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) m_instances[instance].world = m_lot_world * local;
+    if (p.offset < contents.size()) {
+        contents[p.offset].world = m_lot_world * local;
+        contents[p.offset].shadows = shadows;
+    }
+    if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) {
+        m_instances[instance].world = m_lot_world * local;
+        m_instances[instance].shadows = shadows;
+    }
     if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = level;
     apply_script_material(id);
     place_contents(id, local, level);
@@ -4249,26 +4532,15 @@ void NeighborhoodView::set_up_script_hooks()
         }
         if (const auto put = m_script_places.find(id); put != m_script_places.end()) return put->second;
         // A part of a multi-tile object that isn't drawn itself (the far end
-        // of a dining table): its tile is the drawn part's, moved by the
-        // difference in their sections along the object's own axes (the
-        // section's high byte along its x, the low byte along its y), so the
-        // chairs beside either end find the table.
-        const auto o = m_vm_objects.find(id);
-        const bool part = o != m_vm_objects.end() && !o->second.person && o->second.private_group && o->second.definition[10] != 0;
-        constexpr size_t kMasterId = 10, kSection = 11;
-        for (const auto& [other, q] : m_vm_objects) {
-            if (!part) break;
-            if (other == id || q.private_group != o->second.private_group || q.definition[kMasterId] != o->second.definition[kMasterId] ||
-                std::abs(other - id) > part_span(o->second.private_group, o->second.definition[kMasterId])) {
-                continue;
+        // of a dining table): its tile is the drawn part's, moved along that
+        // part's own axes, so the chairs beside either end find the table.
+        if (m_selected >= 0) {
+            if (const auto d = drawn_part(id, m_lots[static_cast<size_t>(m_selected)].id)) {
+                const gfx::Mat4& m = d->pickable->local;
+                const float x = m.m[12] + static_cast<float>(d->dx) * m.m[0] + static_cast<float>(d->dy) * m.m[4];
+                const float y = m.m[13] + static_cast<float>(d->dx) * m.m[1] + static_cast<float>(d->dy) * m.m[5];
+                return SimAntics::Place{x, y, m_walk_map.level_at(m.m[12], m.m[13], m.m[14])};
             }
-            const Pickable* p = pickable_of(other);
-            if (!p) continue;
-            const int dx = (o->second.definition[kSection] >> 8) - (q.definition[kSection] >> 8);
-            const int dy = (o->second.definition[kSection] & 0xFF) - (q.definition[kSection] & 0xFF);
-            const float x = p->local.m[12] + static_cast<float>(dx) * p->local.m[0] + static_cast<float>(dy) * p->local.m[4];
-            const float y = p->local.m[13] + static_cast<float>(dx) * p->local.m[1] + static_cast<float>(dy) * p->local.m[5];
-            return SimAntics::Place{x, y, m_walk_map.level_at(p->local.m[12], p->local.m[13], p->local.m[14])};
         }
         // Last, where the lot saved it (a part of a tree or a staircase that
         // isn't drawn on its own).
@@ -4306,11 +4578,57 @@ void NeighborhoodView::set_up_script_hooks()
         // How many things it can hold (scripts go round its slots by this),
         // as the lot saves it for objects already there.
         o.data[0x43] = static_cast<int16_t>(m_behaviors.slots(def->group, def->fields[20], 0).size());
+        // When it was made, as the game stamps a new object: year, month and
+        // day (object data 45-47), hour (24) and minute (21), from the clock
+        // scripts read. A meal's Init keeps them and it goes off by its age;
+        // left 0, every meal was a year old as it was made, and spoiled
+        // (flies, stink) before it was eaten.
+        const auto clock = [this](int g) {
+            const auto it = m_vm.globals.find(g);
+            return it == m_vm.globals.end() ? int16_t{0} : it->second;
+        };
+        o.data[45] = clock(8);
+        o.data[46] = clock(7);
+        o.data[47] = clock(1);
+        o.data[24] = clock(0);
+        o.data[21] = clock(5);
         const int16_t id = o.id;
         m_vm_objects.emplace(id, std::move(o));
         m_script_objects.insert(id);
         log::debug("A script made object {} ({})", id, def->name);
         return id;
+    };
+    m_vm.make_parts = [this](int16_t master) {
+        std::vector<int16_t> parts;
+        const auto m = m_vm_objects.find(master);
+        // A master (its own tile -1) with a multi-tile id.
+        if (m == m_vm_objects.end() || m->second.definition[10] == 0 || m->second.definition[11] != 0xFFFF) return parts;
+        const VmObject lead = m->second;
+        for (const uint32_t guid : m_definitions.in_group(lead.private_group)) {
+            const ObjectDefinition* def = m_definitions.find(guid);
+            if (!def || guid == lead.guid || def->fields[10] != lead.definition[10] || def->fields[11] == 0xFFFF) continue;
+            while (m_vm_objects.count(m_next_script_object)) --m_next_script_object;
+            VmObject part = lead;
+            part.id = m_next_script_object--;
+            part.guid = guid;
+            part.definition = def->fields;
+            part.definition_instance = def->instance;
+            part.attributes.assign(lead.attributes.size(), 0);
+            // Which tile it is (x, y) in attributes 1 and 2, as for the parts lots save.
+            if (part.attributes.size() < 3) part.attributes.resize(3, 0);
+            part.attributes[1] = static_cast<int16_t>(def->fields[11] & 0xFF);
+            part.attributes[2] = static_cast<int16_t>(def->fields[11] >> 8);
+            part.data[11] = part.id;
+            part.data[19] = master; // its lead
+            part.data[0x43] = static_cast<int16_t>(m_behaviors.slots(def->group, def->fields[20], 0).size());
+            part.part_of = master;
+            m_virtual_parts[part.id] = master;
+            m_script_objects.insert(part.id);
+            parts.push_back(part.id);
+            m_vm_objects.emplace(part.id, std::move(part));
+        }
+        if (!parts.empty()) log::debug("A script made {} parts of {}", parts.size(), master);
+        return parts;
     };
     m_vm.remove_object = [this](int16_t id) {
         if (!adopt_lot_object(id) || !m_script_objects.erase(id)) return;
@@ -4323,8 +4641,35 @@ void NeighborhoodView::set_up_script_hooks()
         }
         m_script_held.erase(id);
         m_vm_objects.erase(id);
+        // A master goes with its parts.
+        for (auto it = m_virtual_parts.begin(); it != m_virtual_parts.end();) {
+            if (it->second != id || !m_script_objects.erase(it->first)) {
+                ++it;
+                continue;
+            }
+            m_vm_objects.erase(it->first);
+            std::erase(m_vm.object_ids, it->first);
+            it = m_virtual_parts.erase(it);
+        }
+    };
+    m_vm.create_neighbor = [this](int16_t neighbor) { return add_neighbor_sim(neighbor); };
+    m_vm.alter_budget = [this](int amount, bool add, bool test_only, int type) -> std::optional<bool> {
+        if (!m_lot_funds) return std::nullopt;
+        if (!add && *m_lot_funds < amount) return false;
+        if (test_only) return true;
+        *m_lot_funds += add ? amount : -amount;
+        m_vm.globals[13] = static_cast<int16_t>(*m_lot_funds % 10000); // budget, in two halves
+        m_vm.globals[14] = static_cast<int16_t>(std::min<int64_t>(*m_lot_funds / 10000, 32767));
+        log::info("The family {} §{} ({}); §{} left", add ? "gets" : "pays", amount, type, *m_lot_funds);
+        return true;
     };
     m_vm.place_object = [this](int16_t id, SimAntics::Put how, int16_t ref) {
+        // A Sim a script placed (a clerk brought onto the lot, put by the
+        // register): stood on the nearest free tile to what it's placed by.
+        for (Walker& w : m_walkers) {
+            if (w.object_id != static_cast<uint16_t>(id)) continue;
+            return place_walker(w, how, ref);
+        }
         // (A lot object is moved, not drawn a second time.)
         if (!m_script_objects.count(id) && !adopt_lot_object(id)) return true;
         return place_script_object(id, how, ref);
@@ -4388,7 +4733,10 @@ void NeighborhoodView::set_up_script_hooks()
             return;
         }
         const std::string key = std::format("{}:{}", instance, lowercase(name));
-        if (start) start_lot_effect(key, name, bone_world(instance, bone));
+        // Where: the slot the object's model keeps for it, else the bone the
+        // script names (a Sim's hand).
+        const std::string slot = effect_slot(instance, name);
+        if (start) start_lot_effect(key, name, bone_world(instance, slot.empty() ? bone : slot));
         else stop_lot_effect(key, true);
     };
     m_vm.overlay = [this](int16_t sim, const std::string& name) {
@@ -4405,7 +4753,7 @@ void NeighborhoodView::set_up_script_hooks()
     };
     // An interaction a script queues for a Sim (eating what it just got):
     // done once what it's doing ends, unless the player queued something.
-    m_vm.push_interaction = [this](int16_t sim, int16_t object, int row) {
+    m_vm.push_interaction = [this](int16_t sim, int16_t object, int row, bool continuation) {
         Walker* who = nullptr;
         for (Walker& w : m_walkers) {
             if (static_cast<int16_t>(w.object_id) == sim) who = &w;
@@ -4420,21 +4768,27 @@ void NeighborhoodView::set_up_script_hooks()
         for (size_t k = 0; k < pickables.size() && pick == SIZE_MAX; ++k) {
             if (static_cast<int16_t>(pickables[k].object_id) == object) pick = k;
         }
-        if (pick >= pickables.size()) {
-            log::debug("A script queued {} on {}, which isn't on show", entry->name, object);
-            return false;
-        }
+        // Not on show (a travel controller): run where the Sim stands.
+        const int16_t hidden = pick >= pickables.size() ? object : int16_t{0};
         // Onto the end of the Sim's queue (one script may queue several: a
         // book each to put away), once.
-        auto same = [&](const Walker::Queued& q) { return !q.walk && q.object == pick && q.tree == entry->action; };
+        auto same = [&](const Walker::Queued& q) { return !q.walk && q.hidden == hidden && (hidden || q.object == pick) && q.tree == entry->action; };
         if ((who->queued && same(*who->queued)) || std::any_of(who->later.begin(), who->later.end(), same)) return true;
         log::info("A script queued {} on {} for the Sim{}", entry->name, object, who->queued ? " (after what it has queued)" : "");
         Walker::Queued q;
-        q.object = pick;
+        q.object = hidden ? SIZE_MAX : pick;
+        q.hidden = hidden;
         q.action = entry->name;
         q.tree = entry->action;
         q.autonomous = true; // not the player's: shown in the queue as the Sim's own
-        if (who->queued) {
+        // Pushed by an interaction on something not on show, for the same
+        // Sim: that one waits for it, first.
+        q.continuation = continuation && who->activity && who->activity->object == SIZE_MAX && who->activity->thread &&
+            !who->activity->thread->done && !who->suspended;
+        if (q.continuation) {
+            if (who->queued) who->later.push_front(std::move(*who->queued));
+            who->queued = std::move(q);
+        } else if (who->queued) {
             who->later.push_back(std::move(q));
         } else {
             who->queued = std::move(q);
@@ -4444,6 +4798,20 @@ void NeighborhoodView::set_up_script_hooks()
     // Snap: the Sim to one of an object's routing slots (exactly on the
     // spot, turned to its facing when the slot says so), into its seat, or
     // in front of it. Its next animations are played from there.
+    m_vm.snap_self = [this](int16_t id, const BehaviorLibrary::RoutingSlot& slot, bool test_only) -> int {
+        // Moved to where its own model marks the slot, facing the way the
+        // bone does: a car driving on by its drive animation's length.
+        const Pickable* p = pickable_of(id);
+        if (!p) return 2;
+        const auto spots = slot_spots(*p, slot);
+        if (spots.empty() || !spots.front().yaw) return 1;
+        const SlotSpot& to = spots.front();
+        if (to.x < 0 || to.y < 0 || to.x >= static_cast<float>(m_walk_map.width()) || to.y >= static_cast<float>(m_walk_map.height())) return 4;
+        if (test_only) return 0;
+        const int level = m_walk_map.level_at(p->local.m[12], p->local.m[13], p->local.m[14]);
+        const gfx::Mat4 local = gfx::Mat4::translation(to.x, to.y, p->local.m[14]) * gfx::Mat4::rotation_z(*to.yaw);
+        return show_script_object_at(id, local, level) ? 0 : 2;
+    };
     m_vm.snap_sim = [this](int16_t sim, int16_t object, SimAntics::SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot) {
         Walker* w = walker_by_id(static_cast<uint16_t>(sim));
         const Pickable* p = pickable_of(object);
@@ -5419,9 +5787,14 @@ void NeighborhoodView::end_activity(Walker& w)
     const Activity a = std::move(*w.activity);
     w.activity.reset();
     w.action.clear();
-    // Interactions leave the "non-interruptible" mark cleared, as the game does.
-    if (const auto o = m_vm_objects.find(w.object_id); o != m_vm_objects.end() && o->second.person_data.size() > 71) {
+    // Interactions leave the "non-interruptible" mark cleared, as the game does,
+    // and the object they were on ("ci: Current Interaction Object ID", 80):
+    // a pastry baking in the oven asks whether anyone is busy with it, and
+    // took the Sim that had walked off as still there, so nobody was sent
+    // to take it out and it burned.
+    if (const auto o = m_vm_objects.find(w.object_id); o != m_vm_objects.end() && o->second.person_data.size() > 80) {
         o->second.person_data[71] = 0;
+        o->second.person_data[80] = 0;
     }
     if (m_selected >= 0) {
         // The object stays as its last animation left it (a chair pushed
@@ -5508,6 +5881,15 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
             SimAntics::Thread& t = *a.thread;
             if (t.done) {
                 // Seated after the script ended; or getting up, then on to what's next.
+                // A meal over, the Sim gets up from the table after a moment,
+                // as the game's Sims do, rather than holding the last bite's
+                // pose until told to do something else.
+                if (!a.getting_out && a.holding && a.seated && a.name == "Eat" && !w.queued && w.later.empty()) {
+                    constexpr double kLingerSeconds = 2.0;
+                    a.after_end += dt;
+                    if (a.after_end >= kLingerSeconds) get_up(w);
+                    continue;
+                }
                 if (!a.getting_out || !a.animation) continue;
                 const double before = a.time;
                 a.time += dt;
@@ -5518,7 +5900,22 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
             }
             // A script that hasn't shown anything after a while (waiting
             // on something not done yet): fall back on working it out ahead.
-            if (!t.done && t.animations == 0 && a.elapsed > 3.0 && !t.interrupted && !a.routing) {
+            // Not while another Sim is busy with the same object, or about
+            // to be: it waits on them (a shopper at the register while the
+            // clerk rings up).
+            const auto partnered = [&] {
+                for (const Walker& o : m_walkers) {
+                    if (&o == &w) continue;
+                    if (o.activity && o.activity->object == a.object) return true;
+                    if (o.pending_tree && o.pending_object == a.object) return true;
+                    if (o.queued && !o.queued->walk && o.queued->object == a.object) return true;
+                    for (const Walker::Queued& q : o.later) {
+                        if (!q.walk && q.object == a.object) return true;
+                    }
+                }
+                return false;
+            };
+            if (!t.done && t.animations == 0 && a.elapsed > 3.0 && !t.interrupted && !a.routing && a.object != SIZE_MAX && !partnered()) {
                 log::info("{}: its script shows nothing yet; working it out ahead instead", a.name);
                 const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
                 if (a.object < pickables.size()) {
@@ -5770,6 +6167,7 @@ void NeighborhoodView::animate_objects(double dt)
 {
     if (m_selected < 0) return;
     const uint32_t lot = static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id);
+    std::vector<size_t> ended; // the objects (their places in the lot's contents) whose animations ran out
     for (auto& [key, a] : m_animated_objects) {
         if (static_cast<uint32_t>(key >> 32) != lot || a.settled || !a.animation || a.model < 0) continue;
         const double before = a.time;
@@ -5786,6 +6184,7 @@ void NeighborhoodView::animate_objects(double dt)
         } else if (t >= length) {
             t = length;
             a.settled = true; // hold the last pose (an open door stays open)
+            ended.push_back(static_cast<size_t>(key & 0xFFFFFFFFu));
         }
         const Animation& played = a.played ? *a.played : *a.animation;
         const float tick = static_cast<float>(t / Animation::kSecondsPerTick);
@@ -5796,6 +6195,20 @@ void NeighborhoodView::animate_objects(double dt)
             // Its blend shapes too (a sink's water spreading as it fills).
             pose_object_mesh(rest, deltas, a.posed.meshes[m], object_morph_weights(rest, played, tick));
             m_model_renderer.update_vertices(a.model, m, a.posed.meshes[m].vertices);
+        }
+    }
+    // Their events scripts hear they ended, and what those start plays.
+    if (ended.empty() || m_vm.object_events.empty()) return;
+    const auto& pickables = m_lot_pickables[static_cast<int32_t>(lot)];
+    for (size_t offset : ended) {
+        for (const Pickable& p : pickables) {
+            if (p.offset != offset || !p.object_id) continue;
+            for (const SimAntics::PlanStep& st : m_vm.object_animation_ended(static_cast<int16_t>(p.object_id))) {
+                if (st.object_animation.empty()) continue;
+                const Pickable* q = pickable_of(st.object ? st.object : static_cast<int16_t>(p.object_id));
+                if (q) play_object_animation(q->offset, q->resource, st.object_animation, false, st.mirrored);
+            }
+            break;
         }
     }
 }
@@ -5897,10 +6310,56 @@ void NeighborhoodView::script_sound(int16_t object, bool start, const std::strin
     float volume = 1, pan = 0;
     if (found && !heard_at(where, volume, pan)) volume = 0.02f;
     // A loop ("_lp") plays on until a script stops it.
-    const int voice = m_script_sounds.play(name, volume, pan, lowercase(name).ends_with("_lp"));
+    const int voice = m_script_sounds.play(voiced(name, static_cast<uint16_t>(object)), volume, pan, lowercase(name).ends_with("_lp"),
+        skill_level_at_object(object));
     log::debug("Sound {} plays (voice {})", name, voice);
     if (voice) m_script_voices[key] = voice;
     else m_script_voices.erase(key);
+}
+
+int NeighborhoodView::skill_level_at_object(int16_t sim) const
+{
+    auto s = m_vm_objects.find(sim);
+    if (s == m_vm_objects.end() || !s->second.person) return -1;
+    const auto& pd = s->second.person_data;
+    // The object it's on ("ci: Current Interaction Object ID", person data 80).
+    constexpr size_t kCurrentObject = 80;
+    if (pd.size() <= kCurrentObject) return -1;
+    auto o = m_vm_objects.find(pd[kCurrentObject]);
+    if (o == m_vm_objects.end()) return -1;
+    // The skills it trains (its definition's skill flags: cooking, mechanical,
+    // logic, body, creativity, charisma, study, cleaning) and where a Sim's
+    // person data keeps each, 0 to 1000 (study has no skill of its own).
+    constexpr size_t kSkillFlags = 0x59;
+    constexpr int kSkillData[8] = {10, 12, 18, 17, 15, 11, -1, 9};
+    const uint16_t flags = o->second.definition[kSkillFlags];
+    for (size_t bit = 0; bit < 8; ++bit) {
+        if (!(flags & (1u << bit)) || kSkillData[bit] < 0) continue;
+        const size_t at = static_cast<size_t>(kSkillData[bit]);
+        if (pd.size() <= at) return -1;
+        return std::clamp(pd[at] / 100, 0, 10);
+    }
+    return -1;
+}
+
+std::string NeighborhoodView::voiced(const std::string& sound, uint16_t object_id) const
+{
+    if (sound.size() < 4 || lowercase(sound.substr(0, 4)) != "vox_") return sound;
+    const Walker* sim = nullptr;
+    for (const Walker& w : m_walkers) {
+        if (w.object_id == object_id) sim = &w;
+    }
+    auto o = m_vm_objects.find(static_cast<int16_t>(object_id));
+    if (!sim || o == m_vm_objects.end()) return sound;
+    constexpr size_t kGender = 65; // 1 female
+    const auto& pd = o->second.person_data;
+    const char gender = pd.size() > kGender && pd[kGender] == 1 ? 'f' : 'm';
+    const char age = walker_age(*sim);
+    if (age == 'c') return sound + "_ca";
+    if (age == 'p' || age == 'b') return sound + "_" + age;
+    // Each Sim keeps one of the two voices the game has for its age and gender.
+    const char voice = object_id % 2 ? 'b' : 'a';
+    return std::format("{}_{}{}{}", sound, age, gender, voice);
 }
 
 void NeighborhoodView::stop_script_sounds()
@@ -5947,20 +6406,35 @@ gfx::Mat4 NeighborhoodView::bone_world(size_t instance, const std::string& bone)
         return world * at;
     }
     // An object: the node its model names so (a slot for steam over a bath).
-    if (m_selected < 0 || instance < m_lot_contents_start) return world;
-    const size_t offset = instance - m_lot_contents_start;
-    std::shared_ptr<const Model> model;
-    for (const Pickable& p : m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id]) {
-        if (p.offset != offset) continue;
-        std::string error;
-        model = m_models.load(p.resource + "_cres", error);
-        break;
-    }
+    const auto model = lot_model(instance);
     if (!model) return world;
     const auto node = model->nodes.find(lowercase(bone));
     if (node == model->nodes.end()) return world;
     const sg::Transform& t = node->second;
     return world * gfx::Mat4::translation(t.t[0], t.t[1], t.t[2]) * gfx::Mat4::rotation(t.q[0], t.q[1], t.q[2], t.q[3]);
+}
+
+std::shared_ptr<const Model> NeighborhoodView::lot_model(size_t instance)
+{
+    if (m_selected < 0 || instance < m_lot_contents_start) return nullptr;
+    const size_t offset = instance - m_lot_contents_start;
+    for (const Pickable& p : m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id]) {
+        if (p.offset != offset) continue;
+        std::string error;
+        return m_models.load(p.resource + "_cres", error);
+    }
+    return nullptr;
+}
+
+std::string NeighborhoodView::effect_slot(size_t instance, const std::string& effect)
+{
+    const auto model = lot_model(instance);
+    if (!model) return {};
+    const std::string wanted = lowercase(effect);
+    for (const auto& [slot, name] : model->effects) {
+        if (lowercase(name) == wanted) return slot;
+    }
+    return {};
 }
 
 void NeighborhoodView::run_script_events(Walker& w, const Animation& animation, double from, double to)
@@ -6059,8 +6533,14 @@ void NeighborhoodView::place_held_objects(const Walker& w, const SimSkeleton& sk
         const gfx::Mat4 world = m_instances[w.instance].world * at;
         Pickable& p = pickables[shown->second];
         p.local = m_lot_world.inverse() * world;
-        if (p.offset < contents.size()) contents[p.offset].world = world;
-        if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) m_instances[instance].world = world;
+        if (p.offset < contents.size()) {
+            contents[p.offset].world = world;
+            contents[p.offset].shadows = false;
+        }
+        if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) {
+            m_instances[instance].world = world;
+            m_instances[instance].shadows = false;
+        }
         place_contents(id, p.local, w.level);
     }
 }
@@ -6139,7 +6619,12 @@ void NeighborhoodView::play_events(const Animation& animation, double from, doub
         const bool hit = a <= b ? (e.tick > a && e.tick <= b) : (e.tick > a || e.tick <= b);
         if (!hit) continue;
         const std::string sound = e.sound();
-        if (!sound.empty()) m_sound_player(sound, volume, pan);
+        if (sound.empty()) continue;
+        const Walker* sim = nullptr;
+        for (const Walker& w : m_walkers) {
+            if (w.instance == instance) sim = &w;
+        }
+        m_sound_player(sim ? voiced(sound, sim->object_id) : sound, volume, pan);
     }
 }
 

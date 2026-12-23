@@ -22,6 +22,7 @@ struct ModelInstance {
                          // above 1 it also shines, emissive, that many times brighter
     bool visible = true;
     bool ground_only = false; // draw only ground-layer parts (a lot imposter's ground in the lot view)
+    bool shadows = true;      // its drop shadows: off for a plate in a hand or on a table, where they'd be drawn over it
 };
 
 // Draws static scenegraph models with a single directional light. Opaque and

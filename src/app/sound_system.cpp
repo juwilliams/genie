@@ -1,10 +1,13 @@
 #include "app/sound_system.h"
 
 #include "content/dbpf.h"
+#include "content/hash.h"
 #include "core/log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <string_view>
 
 namespace genie {
 
@@ -97,6 +100,72 @@ std::shared_ptr<const PcmSound> SoundSystem::load(const ResourceKey& key)
 bool SoundSystem::has_event(uint32_t event_instance)
 {
     return !m_library.clips(event_instance).empty();
+}
+
+const std::vector<uint32_t>& SoundSystem::named_events(const std::string& name)
+{
+    std::string key = name;
+    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (auto it = m_named.find(key); it != m_named.end()) return it->second;
+    std::vector<uint32_t> events;
+    const auto found = [&](const std::string& n) {
+        const uint32_t e = instance_hash(n);
+        return has_event(e) || m_library.audio(e, 0) ? std::optional<uint32_t>(e) : std::nullopt;
+    };
+    // A voice named for the Sim who speaks ("vox_..A_afb": an adult woman's
+    // second voice) falls back to the first voice, then to the bare name.
+    const bool child = key.size() > 3 && key.ends_with("_ca") && key.starts_with("vox"); // children have one voice
+    const bool voiced = key.size() > 5 && key[key.size() - 5] == '_' && std::string_view("bpctae").find(key[key.size() - 4]) != std::string_view::npos
+        && (key[key.size() - 3] == 'm' || key[key.size() - 3] == 'f') && key.starts_with("vox");
+    if (auto e = found(key)) {
+        events.push_back(*e);
+    } else if (child) {
+        events = named_events(key.substr(0, key.size() - 3));
+    } else if (voiced) {
+        if (key.back() != 'a') {
+            if (auto e = found(key.substr(0, key.size() - 1) + "a")) events.push_back(*e);
+        }
+        if (events.empty()) events = named_events(key.substr(0, key.size() - 5));
+    } else {
+        // Variants the game picks among: _a, _b, ... (at random, or by skill).
+        // Both _a and _b, as a lone "_a" is as likely another sound's name.
+        for (char c = 'a'; c <= 'z'; ++c) {
+            auto e = found(key + "_" + c);
+            if (!e) break;
+            events.push_back(*e);
+        }
+        if (events.size() < 2) events.clear();
+        // What the object is made of (a chair creaks as wood, rustles as cloth).
+        for (const char* material : {"wood", "cloth", "metal"}) {
+            if (!events.empty()) break;
+            if (auto e = found(key + "_" + material)) events.push_back(*e);
+        }
+        // A baby's or toddler's voice: its age letter again ("vox_..P_p").
+        if (events.empty() && !key.empty()) {
+            if (auto e = found(key + "_" + key.back())) events.push_back(*e);
+        }
+        if (events.empty()) log::debug("No sound for {}", name);
+    }
+    return m_named.emplace(std::move(key), std::move(events)).first->second;
+}
+
+int SoundSystem::play_named(const std::string& name, AudioMixer::Bus bus, float volume, float pan, bool loop, int level)
+{
+    const auto& events = named_events(name);
+    if (events.empty()) return 0;
+    if (level >= 0 && events.size() > 1) {
+        // The piece for the player's level (a for a beginner, k for a master),
+        // played on until the script stops it or the level changes.
+        const size_t at = std::min(static_cast<size_t>(level), events.size() - 1);
+        return play_event(events[at], bus, volume, pan, true);
+    }
+    // Sims' voices go on the voice bus (the options' voice volume and mute).
+    if (bus == AudioMixer::Bus::Effects && name.size() > 3 && std::tolower(static_cast<unsigned char>(name[0])) == 'v'
+        && std::tolower(static_cast<unsigned char>(name[1])) == 'o' && std::tolower(static_cast<unsigned char>(name[2])) == 'x') {
+        bus = AudioMixer::Bus::Voice;
+    }
+    std::uniform_int_distribution<size_t> pick(0, events.size() - 1);
+    return play_event(events[pick(m_rng)], bus, volume, pan, loop);
 }
 
 int SoundSystem::play_clip(const ResourceKey& key, AudioMixer::Bus bus, float volume, float pan, bool loop, float pitch)
