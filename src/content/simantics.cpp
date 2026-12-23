@@ -533,7 +533,20 @@ std::vector<SimAntics::PlanStep> SimAntics::object_animation_ended(int16_t objec
     return out;
 }
 
-void SimAntics::end_overlay(VmObject& sim, const OverlayEvents& o)
+void SimAntics::overlay_ran_out(int16_t sim, const std::string& animation)
+{
+    const auto it = m_overlay_events.find(sim);
+    VmObject* o = m_objects(sim);
+    if (it == m_overlay_events.end() || !o) return;
+    auto& events = it->second;
+    const auto e = std::find_if(events.begin(), events.end(), [&](const OverlayEvents& x) { return x.name == animation; });
+    if (e == events.end()) return;
+    const OverlayEvents ended = *e;
+    events.erase(e);
+    end_overlay(*o, ended, false);
+}
+
+void SimAntics::end_overlay(VmObject& sim, const OverlayEvents& o, bool stopped)
 {
     // The overlay's script hears event 9999 (the global constants' "ended",
     // 0x124 #2), with its fifth parameter 1: stopped rather than run out
@@ -541,7 +554,7 @@ void SimAntics::end_overlay(VmObject& sim, const OverlayEvents& o)
     // on a scratch thread, as the animations' own events are.
     if (!m_objects(o.stack_object)) return; // (gone since: another lot)
     std::vector<Frame> stack;
-    if (!push(stack, o.tree, o.private_group, o.semi_group, o.stack_object, {9999, 0, 0, 0, 1})) return;
+    if (!push(stack, o.tree, o.private_group, o.semi_group, o.stack_object, {9999, 0, 0, 0, static_cast<int16_t>(stopped ? 1 : 0)})) return;
     Thread scratch;
     scratch.me = sim.id;
     Thread* const outer = m_thread;
@@ -2003,7 +2016,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         const auto target = get(ins.operands[3], static_cast<int16_t>(ins.operands[4] | ins.operands[5] << 8), f, me);
         if (!target || !*target) return Step::False;
         const bool put = ins.operands[10] != 0;
-        const int slot = put ? std::max<int>(0, me.temps[0]) : 0;
+        // Into the slot in temp 0 with flag 0x01 of operand 9, else the one
+        // operand 6 says: a wall phone's handset is hung in its slot 0,
+        // whatever temp 0 was left with (it floated beside the phone).
+        const int slot = !put ? 0 : (ins.operands[9] & 0x01) ? std::max<int>(0, me.temps[0]) : ins.operands[6];
         if (!put) {
             const VmObject* o = m_objects(*target);
             if (!o || o->person) return Step::False;
@@ -2178,55 +2194,62 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // (operand 9 of an overlay, 6 of a stop: 0x81 adults, 0x82
         // children) in the running script's groups. An object's (0x86) is
         // played by Animate Object as well.
-        if (ins.opcode == 0x6C && m_mode == Mode::Live) {
-            // Animate Stop on a Sim (operands 3-5), and which (operand 7): 0
-            // the one named (operands 0-1, list at 6), 1 all overlays, 3
-            // every animation. An overlay with an events script hears it ended.
-            const auto target = get(ins.operands[3], static_cast<int16_t>(ins.operand16(4)), f, me);
-            VmObject* sim = target && *target > 0 ? m_objects(*target) : nullptr;
-            auto it = sim && sim->person ? m_overlay_events.find(sim->id) : m_overlay_events.end();
-            const uint8_t which = ins.operands[7];
-            if (it != m_overlay_events.end() &&
-                (which == 1 || which == 3 || (which == 0 && it->second.animation == ins.operand16(0) && it->second.table == ins.operands[6]))) {
-                const OverlayEvents ended = it->second;
-                m_overlay_events.erase(it);
-                end_overlay(*sim, ended);
-            }
-        }
         // Whose: the Sim named (operands 6-8 of an overlay, 3-5 of a stop),
         // most often the one running the script. A taxi's own script has the
         // driver it brought sit at the wheel.
-        const VmObject* whose = nullptr;
+        VmObject* whose = nullptr;
         if ((ins.opcode == 0x6B || ins.opcode == 0x6C) && m_mode == Mode::Live) {
             const size_t who = ins.opcode == 0x6B ? 6 : 3;
             const auto named = get(ins.operands[who], static_cast<int16_t>(ins.operand16(who + 1)), f, me);
             whose = named && *named > 0 ? m_objects(*named) : nullptr;
-            if ((!whose || !whose->person) && me.person) whose = &me;
+            // (An object named is meant: bitten, a pastry's own animations
+            // stop, and not the breathing of the Sim eating it.)
+            if (!whose && me.person) whose = &me;
         }
-        if (whose && whose->person && overlay) {
-            const uint16_t table = ins.opcode == 0x6B ? ins.operands[9] : ins.operands[6];
-            if (table == 0x81 || table == 0x82) {
-                std::string name;
-                if (ins.opcode == 0x6B) {
-                    for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
-                        if (g && !(name = m_library.text(g, table, ins.operand16(0))).empty()) break;
-                    }
-                }
-                // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
-                name = name.substr(0, name.find('('));
-                while (!name.empty() && name.back() == ' ') name.pop_back();
-                if (ins.opcode == 0x6B && !name.empty()) {
-                    OverlayEvents o;
-                    o.animation = ins.operand16(0);
-                    o.table = table;
-                    o.tree = ins.operand16(4);
-                    o.private_group = f.private_group;
-                    o.semi_group = f.semi_group;
-                    o.stack_object = f.stack_object;
-                    if (o.tree) m_overlay_events[whose->id] = o;
-                    else m_overlay_events.erase(whose->id);
-                }
-                if (ins.opcode == 0x6C || !name.empty()) overlay(whose->id, name);
+        const uint16_t table = ins.opcode == 0x6B ? ins.operands[9] : ins.operands[6];
+        std::string name;
+        if (whose && whose->person && (table == 0x81 || table == 0x82)) {
+            for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
+                if (g && !(name = m_library.text(g, table, ins.operand16(0))).empty()) break;
+            }
+            // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
+            name = name.substr(0, name.find('('));
+            while (!name.empty() && name.back() == ' ') name.pop_back();
+        }
+        if (ins.opcode == 0x6B && !name.empty()) {
+            auto& events = m_overlay_events[whose->id];
+            std::erase_if(events, [&](const OverlayEvents& e) { return e.name == name; });
+            if (ins.operand16(4)) {
+                OverlayEvents o;
+                o.animation = ins.operand16(0);
+                o.table = table;
+                o.tree = ins.operand16(4);
+                o.name = name;
+                o.private_group = f.private_group;
+                o.semi_group = f.semi_group;
+                o.stack_object = f.stack_object;
+                events.push_back(std::move(o));
+            }
+            // Operand 2: 0x01 left for right (a plate carried in the left
+            // hand), 0x20 looping. Its priority is operand 11, or in newer
+            // scripts, which leave that 0xFF, operand 12.
+            const int priority = ins.operands[11] != 0xFF ? ins.operands[11] : ins.operands[12];
+            if (overlay) overlay(whose->id, {name, (ins.operands[2] & 0x01) != 0, (ins.operands[2] & 0x20) != 0, priority});
+        }
+        if (ins.opcode == 0x6C && whose && whose->person) {
+            // Which (operand 7): 1 all overlays, 3 every animation, else the
+            // one named (operands 0-1, list at 6). One with an events script
+            // hears it ended.
+            const bool all = ins.operands[7] == 1 || ins.operands[7] == 3;
+            if (stop_overlay && (all || !name.empty())) stop_overlay(whose->id, all ? std::string() : name);
+            if (const auto it = m_overlay_events.find(whose->id); it != m_overlay_events.end()) {
+                std::vector<OverlayEvents> ended;
+                std::erase_if(it->second, [&](const OverlayEvents& e) {
+                    if (!all && (e.animation != ins.operand16(0) || e.table != table)) return false;
+                    ended.push_back(e);
+                    return true;
+                });
+                for (const OverlayEvents& e : ended) end_overlay(*whose, e, true);
             }
         }
         // An object's overlay: from the object list (0x86), on the object at
@@ -2438,6 +2461,12 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // Played mirrored, left for right: with flag 0x01 in operand 8 if
         // temp 3 says so, else with flag 0x01 in operand 2.
         step.mirrored = (ins.operands[8] & 0x01) ? me.temps[3] != 0 : (ins.operands[2] & 0x01) != 0;
+        // "CT - Anim - Serve" asks for its hand-over with the flip of the
+        // serving that follows, but "a2o-serve-trans-mirror" is drawn from the
+        // right hand to the left, the way a mirrored serving needs it (and
+        // "Event - Serve - Trans" moves the plate): flipped with it, her arms
+        // would go the other way from the plate.
+        if (step.sim_animation == "a2o-serve-trans-mirror") step.mirrored = !step.mirrored;
         // The IK object: at 9 where its id is, at 10-11 which (usually the
         // stack object: the espresso machine whose lever a hand reaches for).
         if (const auto ik = get(ins.operands[9], static_cast<int16_t>(ins.operand16(10)), f, me); ik && *ik > 0) step.ik_object = *ik;

@@ -348,9 +348,20 @@ public:
         Near,    // the nearest free tile around `ref`
     };
     std::function<bool(int16_t id, Put how, int16_t ref)> place_object;
-    // Sets (or with "" stops) the pose a Sim keeps over whatever it does
-    // (Animate Overlay: how it holds what it carries), live only.
-    std::function<void(int16_t sim, const std::string& animation)> overlay;
+    // An animation laid over whatever a Sim does (Animate Overlay: how it
+    // holds what it carries, breathing at the table), live only. A Sim has
+    // several at once, the higher priority on top.
+    struct SimOverlay {
+        std::string animation;
+        bool mirrored = false; // left for right: held in the other hand
+        bool loop = false;     // else it plays once and is over
+        int priority = 0;
+    };
+    std::function<void(int16_t sim, const SimOverlay& overlay)> overlay;
+    // One of them (by its animation's name) or, with "", all of them stopped.
+    std::function<void(int16_t sim, const std::string& animation)> stop_overlay;
+    // One that played once ran out: its events script hears so.
+    void overlay_ran_out(int16_t sim, const std::string& animation);
     // An object's overlay (Animate Overlay on an object): its id and the animation's name.
     std::function<void(int16_t object, const std::string& animation)> object_overlay;
     // Effect Stop/Start (live only): an object's or Sim's effect started or
@@ -488,10 +499,11 @@ private:
     // it (the diary's writing overlay puts the pen away then).
     struct OverlayEvents {
         uint16_t animation = 0, table = 0, tree = 0;
+        std::string name;
         uint32_t private_group = 0, semi_group = 0;
         int16_t stack_object = 0;
     };
-    std::unordered_map<int16_t, OverlayEvents> m_overlay_events; // by Sim
+    std::unordered_map<int16_t, std::vector<OverlayEvents>> m_overlay_events; // by Sim
     // Inventories of tokens (Manage Inventory): the lot's, the neighborhood's,
     // a Sim's (what she has cooked, the fridge's food). Each token has a
     // GUID and numbered properties. Kept while the lot is open.
@@ -513,7 +525,7 @@ private:
     };
     std::unordered_map<int16_t, TempToken> m_temp_tokens;
     Step manage_inventory(const BehaviorInstruction& ins, Frame& f, VmObject& me);
-    void end_overlay(VmObject& sim, const OverlayEvents& o);
+    void end_overlay(VmObject& sim, const OverlayEvents& o, bool stopped);
     // A function's entry in an object's function table, from the number scripts use.
     static size_t function_entry(uint16_t function);
     // Planning (see plan()).

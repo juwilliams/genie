@@ -238,39 +238,6 @@ void NeighborhoodView::cut_counter_top(ModelMesh& mesh, const std::string& mask)
     mesh.material.alpha_ref = 0.5f;
 }
 
-int NeighborhoodView::model_variant(const std::string& cres_name, const std::vector<bool>& keep, const std::string& cutout)
-{
-    std::string key = cres_name + "#";
-    for (bool k : keep) key += k ? '1' : '0';
-    if (!cutout.empty()) key += "#cut:" + cutout;
-    if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
-    std::string error;
-    int id = -1;
-    if (auto model = m_models.load(cres_name, error)) {
-        const Model trimmed = trimmed_model(*model, keep, cutout);
-        id = m_model_renderer.add(trimmed);
-        note_glows(id, trimmed);
-        note_bounds(id, trimmed);
-        note_mirror(id, trimmed);
-        m_variant_recipes[id] = {keep, cutout};
-    }
-    m_model_ids[key] = id;
-    return id;
-}
-
-Model NeighborhoodView::trimmed_model(const Model& model, const std::vector<bool>& keep, const std::string& cutout)
-{
-    Model trimmed = model;
-    trimmed.meshes.clear();
-    size_t k = 0;
-    for (const ModelMesh& mesh : model.meshes) {
-        if (is_wall_shadow(mesh.part) && !(k < keep.size() && keep[k++])) continue;
-        trimmed.meshes.push_back(mesh);
-        if (!cutout.empty() && is_counter_top(mesh.part)) cut_counter_top(trimmed.meshes.back(), cutout);
-    }
-    return trimmed;
-}
-
 void NeighborhoodView::note_glows(int id, const Model& model)
 {
     // One light per glow mesh, at the middle of its bounds.
@@ -1075,6 +1042,49 @@ std::shared_ptr<const Animation> NeighborhoodView::animation(const std::string& 
     return out;
 }
 
+namespace {
+// An animation made for a seated Sim: a dining chair's "DN", a lounge
+// chair's "LN", "sit".
+bool made_seated(const std::string& name)
+{
+    return name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos;
+}
+
+// An overlay at one moment, mirrored the other way than what it's laid over.
+struct OverlayPose {
+    Animation pose;
+    bool replace = false; // it moves what the other animation moves too
+    bool mirrored = false;
+};
+
+// The bones such an overlay moves, as they're named on the side it moves them.
+std::unordered_set<std::string> overlaid_bones(const Animation& base, const Animation& overlay, bool mirrored, bool base_mirrored, bool replace)
+{
+    std::unordered_set<std::string> out;
+    for (const AnimationChannel& c : overlay.channels) {
+        if (!overlay.sim_target(c.target)) continue;
+        const std::string bone = mirrored ? mirrored_bone(c.name) : c.name;
+        const std::string in_base = base_mirrored ? mirrored_bone(bone) : bone;
+        const bool moved = std::any_of(base.channels.begin(), base.channels.end(), [&](const AnimationChannel& b) {
+            return b.attribute == c.attribute && b.name == in_base && base.sim_target(b.target);
+        });
+        if (replace || !moved) out.insert(bone);
+    }
+    return out;
+}
+
+// `overlay` without what a script's own animation moves (its bones by name,
+// for the side it plays on).
+Animation leaving(Animation overlay, const std::unordered_set<std::string>& moved, bool other_side)
+{
+    std::unordered_set<uint32_t> hashes;
+    for (const std::string& bone : moved) hashes.insert(crc32_mpeg2(other_side ? mirrored_bone(bone) : bone));
+    std::erase_if(overlay.channels, [&](const AnimationChannel& c) { return hashes.contains(crc32_mpeg2(c.name)); });
+    std::erase_if(overlay.ik_chains, [&](const Animation::IkChain& c) { return hashes.contains(c.begin) || hashes.contains(c.end); });
+    return overlay;
+}
+} // namespace
+
 void NeighborhoodView::animate_sims(double dt)
 {
     m_animation_time += dt;
@@ -1094,41 +1104,50 @@ void NeighborhoodView::animate_sims(double dt)
         for (Walker& w : m_walkers) {
             if (w.instance == i && w.walking() && sim.walk) walker = &w;
             if (w.instance == i && w.activity && w.activity->animation) doing = &*w.activity;
-            if (w.instance == i && w.carry) carrier = &w;
+            if (w.instance == i && !w.overlays.empty()) carrier = &w;
             if (w.instance == i && w.seat_pose) riding = &w;
         }
         if (riding && doing && doing->time < doing->animation->seconds()) riding = nullptr;
         if (riding) doing = nullptr, walker = nullptr, carrier = nullptr;
         const std::shared_ptr<const Animation>& base = riding ? riding->seat_pose : doing ? doing->animation : walker ? sim.walk : sim.animation;
         const Animation* shown = base.get();
+        const bool base_mirrored = doing && doing->mirrored;
+        std::optional<Animation> laid;     // `base` with the overlays on
+        std::vector<OverlayPose> other_way; // those mirrored where it isn't (or the reverse): posed apart
         if (carrier) {
             const bool holding = std::any_of(m_script_held.begin(), m_script_held.end(),
                 [&](const auto& held) { return held.second == static_cast<int16_t>(carrier->object_id); });
-            if (!holding) {
-                carrier->carry = nullptr;
-            } else {
-                // On a walk or a stance the arm holds it out; a script's own
-                // animation moves the arm itself where it moves it at all.
-                // Once the script's animation is over and the Sim holds its
-                // last pose, an overlay that moves (writing in a diary over
-                // sitting with it open) plays on, looping on its own clock.
-                const bool over = doing && carrier->carry->duration_ticks > 1 && doing->time >= base->seconds();
-                if (carrier->carry_whole_body && !over) {
-                    // Not yet: the script's own animation is still playing.
-                } else if (sim.carried_base != base || sim.carried_pose != carrier->carry || sim.carried_over != over) {
-                    sim.carried_base = base;
-                    sim.carried_pose = carrier->carry;
-                    sim.carried_over = over;
-                    sim.carried = std::make_shared<const Animation>(over ? carrier->carry->over(*base, static_cast<float>(base->duration_ticks))
-                                                                         : base->with(*carrier->carry, !doing));
+            if (!holding) std::erase_if(carrier->overlays, [](const Walker::Overlay& o) { return o.carry; });
+            // On a walk or a stance an overlay moves what it keys; a
+            // script's own animation comes first where it moves it at all.
+            // Once that's over and the Sim holds its last pose, an overlay
+            // that moves (breathing at the table between bites, writing in a
+            // diary) plays on, on its own clock. So it does under one that
+            // moves only part of the Sim (chewing: the head and the face).
+            const bool part = doing && !doing->layer_bones.empty();
+            const bool finished = doing && doing->time >= base->seconds();
+            for (const Walker::Overlay& o : carrier->overlays) {
+                const bool over = (finished || (part && !o.whole_body)) && o.animation->duration_ticks > 1;
+                if (o.whole_body && !over) continue; // the script's own animation is still playing
+                const double long_ = std::max(o.animation->seconds(), 1e-3f);
+                const double at = o.loop || o.whole_body ? std::fmod(m_animation_time - o.since, long_) : std::min(m_animation_time - o.since, long_);
+                const float at_tick = static_cast<float>(at / Animation::kSecondsPerTick);
+                const bool replace = !doing || over;
+                Animation held = o.animation->held_at(at_tick);
+                if (over && !finished) held = leaving(std::move(held), doing->layer_bones, doing->layer_mirrored != o.mirrored);
+                if (o.mirrored != base_mirrored) {
+                    other_way.push_back({std::move(held), replace, o.mirrored});
+                    continue;
                 }
-                if (!carrier->carry_whole_body || over) shown = sim.carried.get();
+                Animation next = shown->with(held, replace);
+                if (over && !o.whole_body && !made_seated(o.name)) stand_root_up(sim.rig.skeleton, *o.animation, next);
+                laid = std::move(next);
+                shown = &*laid;
             }
         }
         const Animation& anim = *shown;
         const double length = std::max(anim.seconds(), 1e-3f);
-        double t = doing ? std::min(doing->time, length) : std::fmod(walker ? walker->walk_time : m_animation_time + sim.phase, length);
-        if (carrier && carrier->carry && sim.carried_over && shown == sim.carried.get()) t = std::fmod(m_animation_time - carrier->carry_since, length);
+        const double t = doing ? std::min(doing->time, length) : std::fmod(walker ? walker->walk_time : m_animation_time + sim.phase, length);
         const float tick = static_cast<float>(t / Animation::kSecondsPerTick);
         // Hand targets keyed from a node of the animation's IK object.
         IkObjectFrame ik_object;
@@ -1170,6 +1189,25 @@ void NeighborhoodView::animate_sims(double dt)
         } else if (doing && doing->mirrored) {
             mirror_pose(sim.rig.skeleton, pose);
         }
+        for (const OverlayPose& o : other_way) {
+            // The bones it moves, and those under them, as it has them on the
+            // other side; the rest as they are.
+            const Animation with = anim.with(o.pose, true);
+            std::vector<SimTransform> over = pose_skeleton(sim.rig.skeleton, with, tick, Animation::Skeletons::Sim);
+            if (o.mirrored) mirror_pose(sim.rig.skeleton, over);
+            const auto bones = overlaid_bones(*base, o.pose, o.mirrored, base_mirrored, o.replace);
+            const std::vector<SimTransform> under = pose;
+            const size_t n = std::min(pose.size(), sim.rig.skeleton.bones.size());
+            std::vector<char> from_over(n, 0);
+            for (size_t b = 0; b < n; ++b) {
+                const auto& bone = sim.rig.skeleton.bones[b];
+                const int parent = bone.parent >= 0 && static_cast<size_t>(bone.parent) < b ? bone.parent : -1;
+                from_over[b] = bones.contains(bone.name) || (parent >= 0 && from_over[static_cast<size_t>(parent)]);
+                if (parent < 0) continue;
+                const std::vector<SimTransform>& from = from_over[b] ? over : under;
+                pose[b] = pose[static_cast<size_t>(parent)] * (from[static_cast<size_t>(parent)].inverse() * from[b]);
+            }
+        }
         const auto by_bone = joint_transforms(sim.rig.skeleton, pose);
         sim.last_pose = pose;
         for (const Walker& w : m_walkers) {
@@ -1177,7 +1215,7 @@ void NeighborhoodView::animate_sims(double dt)
         }
         for (size_t m = 0; m < sim.model.meshes.size() && m < sim.rig.meshes.size(); ++m) {
             if (sim.rig.meshes[m].positions.empty()) continue;
-            skin_sim_mesh(sim.rig.meshes[m], by_bone, sim.model.meshes[m]);
+            skin_sim_mesh(sim.rig.meshes[m], by_bone, sim.model.meshes[m], shape_weights(sim.rig.meshes[m], anim, tick));
             m_model_renderer.update_vertices(id, m, sim.model.meshes[m].vertices);
         }
         if (doing) {
@@ -1815,6 +1853,20 @@ TileKey tile_of(const float p[3])
 
 // Puts `object` at `at` (a node of its container's model, in the model's
 // space) on `container`.
+// What an object's saved root bones do to its model, which is made as it
+// rests: nothing for most.
+gfx::Mat4 saved_root_pose(const LotObject& object, const Model& model)
+{
+    const auto rest = model.nodes.find("root_rot");
+    if (object.roots.size() != 2 || rest == model.nodes.end()) return {};
+    auto matrix = [](const float* t, const float* q) { return gfx::Mat4::translation(t[0], t[1], t[2]) * gfx::Mat4::rotation(q[0], q[1], q[2], q[3]); };
+    const float back[4] = {-rest->second.q[0], -rest->second.q[1], -rest->second.q[2], rest->second.q[3]};
+    const float none[3] = {}, still[4] = {0, 0, 0, 1};
+    const float away[3] = {-rest->second.t[0], -rest->second.t[1], -rest->second.t[2]};
+    return matrix(object.roots[0].position, object.roots[0].rotation) * matrix(object.roots[1].position, object.roots[1].rotation) *
+        matrix(none, back) * matrix(away, still);
+}
+
 void place_on(LotObject& object, const LotObject& container, const sg::Transform& at)
 {
     const float* a = container.rotation;
@@ -1832,6 +1884,81 @@ void place_on(LotObject& object, const LotObject& container, const sg::Transform
 }
 
 } // namespace
+
+namespace {
+// Puts `material` on the meshes of `model` in group `part` (all for an
+// empty one); true if any changed.
+bool use_material(Model& model, const std::string& part, const ModelMaterial& material)
+{
+    bool changed = false;
+    for (ModelMesh& mesh : model.meshes) {
+        if (!part.empty() && lowercase(mesh.part) != part) continue;
+        const bool same = mesh.material.texture == material.texture && mesh.material.diffuse[0] == material.diffuse[0] &&
+            mesh.material.diffuse[1] == material.diffuse[1] && mesh.material.diffuse[2] == material.diffuse[2];
+        if (same) continue;
+        // (Which side shows is the mesh's own.)
+        const bool cull = mesh.material.cull_back_faces;
+        mesh.material = material;
+        mesh.material.cull_back_faces = cull;
+        changed = true;
+    }
+    return changed;
+}
+} // namespace
+
+int NeighborhoodView::model_variant(const std::string& cres_name, const std::vector<bool>& keep, const std::string& cutout, const Materials& materials)
+{
+    std::string key = cres_name + "#";
+    for (bool k : keep) key += k ? '1' : '0';
+    if (!cutout.empty()) key += "#cut:" + cutout;
+    for (const auto& [part, material] : materials) key += "#" + part + "=" + lowercase(material);
+    if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
+    std::string error;
+    int id = -1;
+    if (auto model = m_models.load(cres_name, error)) {
+        const VariantRecipe recipe{keep, cutout, materials};
+        const Model trimmed = made_model(*model, recipe);
+        id = m_model_renderer.add(trimmed);
+        note_glows(id, trimmed);
+        note_bounds(id, trimmed);
+        note_mirror(id, trimmed);
+        m_variant_recipes[id] = recipe;
+    }
+    m_model_ids[key] = id;
+    return id;
+}
+
+Model NeighborhoodView::made_model(const Model& model, const VariantRecipe& recipe)
+{
+    Model whole = model;
+    for (const auto& [part, material] : recipe.materials) {
+        if (const auto m = m_models.shared_material(material)) use_material(whole, part, *m);
+    }
+    Model trimmed = whole;
+    trimmed.meshes.clear();
+    size_t k = 0;
+    for (ModelMesh& mesh : whole.meshes) {
+        if (is_wall_shadow(mesh.part) && !(k < recipe.keep.size() && recipe.keep[k++])) continue;
+        trimmed.meshes.push_back(std::move(mesh));
+        if (!recipe.cutout.empty() && is_counter_top(trimmed.meshes.back().part)) cut_counter_top(trimmed.meshes.back(), recipe.cutout);
+    }
+    return trimmed;
+}
+
+NeighborhoodView::Materials NeighborhoodView::saved_materials(const std::string& resource,
+    const std::vector<std::pair<std::string, std::string>>& saved, const Model& model)
+{
+    Materials out;
+    if (starts_with_ci(resource, "lighting")) return out;
+    for (const auto& [part, material] : saved) {
+        const std::string group = lowercase(part);
+        const auto mesh = std::find_if(model.meshes.begin(), model.meshes.end(), [&](const ModelMesh& m) { return lowercase(m.part) == group; });
+        if (mesh == model.meshes.end()) continue;
+        const auto m = m_models.shared_material(material);
+        if (m && (m->texture != mesh->material.texture || m->visible != mesh->material.visible)) out[group] = material;
+    }
+    return out;
+}
 
 std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRecord& lot)
 {
@@ -1937,6 +2064,7 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
     // keeps it where the container's slot is. The saved state names the
     // container and slot; the container's SLOT names the bone in its model.
     size_t in_slots = 0;
+    std::unordered_set<size_t> slotted; // (indices into `all`)
     std::unordered_map<size_t, std::string> cutouts; // counter (index into `all`) -> the mask of the sink in it
     {
         std::string state_error;
@@ -1975,6 +2103,7 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
                 at = node->second;
             }
             place_on(all[i].object, c, at);
+            slotted.insert(i);
             result[i] = Placed;
             if (const auto held = m_models.load(all[i].object.resource + "_cres", error); held && !held->cutout.empty()) {
                 cutouts[held_by->second] = held->cutout;
@@ -2274,19 +2403,25 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
             }
             const auto cutout = cutouts.find(i);
             const std::string& mask = cutout != cutouts.end() ? cutout->second : std::string{};
+            const Materials materials = saved_materials(o.resource, o.materials, *model);
             if (std::any_of(model->meshes.begin(), model->meshes.end(), [](const ModelMesh& m) { return is_wall_shadow(m.part); })) {
                 const std::vector<bool> keep = wall_edges ? wall_shadows_to_keep(*model, local, *wall_edges)
                                                           : std::vector<bool>{};
                 wall_shadows += keep.size();
                 wall_shadows_kept += static_cast<size_t>(std::count(keep.begin(), keep.end(), true));
-                const int variant = model_variant(o.resource + "_cres", keep, mask);
+                const int variant = model_variant(o.resource + "_cres", keep, mask, materials);
                 if (variant >= 0) id = variant;
-            } else if (!mask.empty()) {
-                const int variant = model_variant(o.resource + "_cres", {}, mask);
+            } else if (!mask.empty() || !materials.empty()) {
+                const int variant = model_variant(o.resource + "_cres", {}, mask, materials);
                 if (variant >= 0) id = variant;
             }
         }
-        out.push_back({id, to_view * lot.world * local});
+        // What sits in another's slot shows as it was saved sitting there.
+        gfx::Mat4 pose;
+        if (slotted.contains(i)) {
+            if (const auto model = m_models.load(o.resource + "_cres", error)) pose = saved_root_pose(o, *model);
+        }
+        out.push_back({id, to_view * lot.world * local * pose});
         ++placed;
         if (opening) {
             opening_content[i] = out.size() - 1;
@@ -2295,7 +2430,7 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
             // Hung on a wall (paintings, mirrors, wall lamps, shelves): hides when its wall is cut.
             hanging[out.size() - 1] = {o.position[0], o.position[1], o.position[2], object_yaw(o), low, high};
         }
-        if (!opening) pickables.push_back({out.size() - 1, o.resource, local, static_cast<uint16_t>(all[i].instance)});
+        if (!opening) pickables.push_back({out.size() - 1, o.resource, local, static_cast<uint16_t>(all[i].instance), pose});
         if (!m_lot_mailbox.contains(lot.id) && lowercase(o.resource).find("mailbox") != std::string::npos) m_lot_mailbox[lot.id] = out.size() - 1;
         // What Sims walk around. Stairs are walked over, from their foot to their head.
         if (lowercase(o.resource).find("staircase") != std::string::npos) {
@@ -2902,6 +3037,7 @@ void NeighborhoodView::update(double dt)
     update_doors();
     animate_objects(sim_dt);
     ride_along();
+    end_overlays();
     animate_sims(sim_dt);
     if (m_selected_sim >= 0) m_plumbob_spin += static_cast<float>(dt) * 1.6f;
     place_plumbob();
@@ -4121,11 +4257,12 @@ void NeighborhoodView::forget_script_objects()
             if (pickable >= pickables.size() || pickables[pickable].object_id != static_cast<uint16_t>(id)) continue;
             Pickable& p = pickables[pickable];
             p.local = adopted->second.local;
+            p.as_saved = true;
             auto& contents = m_lot_contents[m_script_lot];
-            if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * p.local;
+            if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * p.local * p.saved_pose;
             if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size() && m_selected >= 0 &&
                 m_script_lot == m_lots[static_cast<size_t>(m_selected)].id) {
-                m_instances[instance].world = m_lot_world * p.local;
+                m_instances[instance].world = m_lot_world * p.local * p.saved_pose;
             }
             auto& levels = m_lot_levels[m_script_lot];
             if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = adopted->second.level;
@@ -4143,82 +4280,68 @@ void NeighborhoodView::forget_script_objects()
     m_script_held_pose.clear();
     m_script_graphic.clear();
     m_script_material.clear();
+    // What scripts changed the looks of, as the lot has it.
+    for (const auto& [key, model] : m_looks_before) {
+        const auto contents = m_lot_contents.find(static_cast<int32_t>(key >> 32));
+        const size_t offset = key & 0xFFFFFFFF;
+        if (contents == m_lot_contents.end() || offset >= contents->second.size()) continue;
+        contents->second[offset].model = model;
+        const size_t instance = m_lot_contents_start + offset;
+        if (m_selected >= 0 && contents->first == m_lots[static_cast<size_t>(m_selected)].id && instance < m_instances.size()) m_instances[instance].model = model;
+    }
+    m_looks_before.clear();
     // Their sounds stop with them.
     stop_script_sounds();
 }
 
-namespace {
-// Puts `material` on the meshes of `model` in group `part` (all for an
-// empty one); true if any changed.
-bool use_material(Model& model, const std::string& part, const ModelMaterial& material)
-{
-    bool changed = false;
-    for (ModelMesh& mesh : model.meshes) {
-        if (!part.empty() && lowercase(mesh.part) != part) continue;
-        const bool same = mesh.material.texture == material.texture && mesh.material.diffuse[0] == material.diffuse[0] &&
-            mesh.material.diffuse[1] == material.diffuse[1] && mesh.material.diffuse[2] == material.diffuse[2];
-        if (same) continue;
-        // (Which side shows is the mesh's own.)
-        const bool cull = mesh.material.cull_back_faces;
-        mesh.material = material;
-        mesh.material.cull_back_faces = cull;
-        changed = true;
-    }
-    return changed;
-}
-} // namespace
-
-int NeighborhoodView::material_model_id(const std::string& resource, const std::string& part, const std::string& material)
-{
-    const std::string key = resource + "_cres|" + part + "=" + lowercase(material);
-    if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
-    std::string error;
-    int id = -1;
-    const auto model = m_models.load(resource + "_cres", error);
-    const auto m = model ? m_models.shared_material(material) : std::nullopt;
-    if (model && m) {
-        Model changed = *model;
-        use_material(changed, part, *m);
-        id = m_model_renderer.add(changed);
-        note_glows(id, changed);
-        note_bounds(id, changed);
-        note_mirror(id, changed);
-    } else {
-        log::debug("{} can't be shown in {}: {}", resource, material, model ? "no such material" : error);
-    }
-    m_model_ids[key] = id;
-    return id;
-}
-
 void NeighborhoodView::apply_script_material(int16_t id)
 {
-    const auto mat = m_script_material.find(id);
+    const auto worn = m_script_material.find(id);
     const auto shown = m_script_pickables.find(id);
-    if (mat == m_script_material.end() || shown == m_script_pickables.end() || m_script_lot == 0) return;
-    auto& pickables = m_lot_pickables[m_script_lot];
-    auto& contents = m_lot_contents[m_script_lot];
+    if (worn == m_script_material.end() || shown == m_script_pickables.end() || m_script_lot == 0) return;
+    const auto& pickables = m_lot_pickables[m_script_lot];
     if (shown->second >= pickables.size()) return;
-    const Pickable& p = pickables[shown->second];
+    for (const auto& [part, material] : worn->second) wear_material(m_script_lot, pickables[shown->second], part, material);
+}
+
+void NeighborhoodView::wear_material(int32_t lot, const Pickable& p, const std::string& part, const std::string& material)
+{
+    auto& contents = m_lot_contents[lot];
+    const auto m = m_models.shared_material(material);
+    if (p.offset >= contents.size() || !m) return;
+    // Made as the one it shows is, but for this.
+    VariantRecipe recipe;
+    if (const auto was = m_variant_recipes.find(contents[p.offset].model); was != m_variant_recipes.end()) {
+        recipe = was->second;
+    } else {
+        std::string error;
+        const auto model = m_models.load(p.resource + "_cres", error);
+        if (!model) return;
+        const auto walls = std::count_if(model->meshes.begin(), model->meshes.end(), [](const ModelMesh& mesh) { return is_wall_shadow(mesh.part); });
+        recipe.keep.assign(static_cast<size_t>(walls), true);
+    }
+    if (part.empty()) recipe.materials.clear();
+    recipe.materials[part] = material;
+    const int model = model_variant(p.resource + "_cres", recipe.keep, recipe.cutout, recipe.materials);
+    if (model < 0) return;
+    contents[p.offset].model = model;
+
     const size_t instance = m_lot_contents_start + p.offset;
-    const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_script_lot)) << 32 | p.offset;
+    const bool showing = m_selected >= 0 && m_lots[static_cast<size_t>(m_selected)].id == lot && instance < m_instances.size();
+    const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(lot)) << 32 | p.offset;
     if (auto a = m_animated_objects.find(key); a != m_animated_objects.end() && a->second.model >= 0) {
         // Posed by an animation (a piece held in the hand): its own copy,
         // recoloured.
-        const auto m = m_models.shared_material(mat->second.second);
-        if (!m) return;
-        use_material(a->second.rest, mat->second.first, *m);
-        if (!use_material(a->second.posed, mat->second.first, *m)) return;
+        use_material(a->second.rest, part, *m);
+        if (!use_material(a->second.posed, part, *m)) return;
         m_model_renderer.remove(a->second.model);
         a->second.model = m_model_renderer.add(a->second.posed);
         note_bounds(a->second.model, a->second.posed);
         note_glows(a->second.model, a->second.posed);
-        if (instance < m_instances.size()) m_instances[instance].model = a->second.model;
+        if (showing) m_instances[instance].model = a->second.model;
         return;
     }
-    const int model = material_model_id(p.resource, mat->second.first, mat->second.second);
-    if (model < 0) return;
-    if (p.offset < contents.size()) contents[p.offset].model = model;
-    if (instance < m_instances.size()) m_instances[instance].model = model;
+    if (showing) m_instances[instance].model = model;
 }
 
 bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot)
@@ -4241,7 +4364,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
             const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id)) << 32 | offset;
             const auto moving = m_animated_objects.find(key);
             const bool carried = moving != m_animated_objects.end() && moving->second.animation && moving->second.name.ends_with("-carry");
-            if (held_posed || carried) reset_object_pose(offset);
+            if (held_posed || carried) reset_object_pose(offset, true);
         }
     }
     m_script_places.erase(id);
@@ -4493,18 +4616,30 @@ bool NeighborhoodView::show_script_object_at(int16_t id, const gfx::Mat4& local,
         if (m_plumbob_instance != SIZE_MAX && m_plumbob_instance >= at) ++m_plumbob_instance;
         if (levels.content_level.size() < contents.size()) levels.content_level.resize(contents.size(), -1);
         if (levels.content_spots.size() < contents.size()) levels.content_spots.resize(contents.size());
-        pickables.push_back({offset, model, local, static_cast<uint16_t>(id)});
+        pickables.push_back({offset, model, local, static_cast<uint16_t>(id), {}});
         it = m_script_pickables.emplace(id, pickables.size() - 1).first;
         log::debug("Showing {} ({}) at ({:.1f}, {:.1f})", id, model, local.m[12], local.m[13]);
     }
     Pickable& p = pickables[it->second];
     p.local = local;
+    // Back where the lot had it: as it was saved there, not as the hand
+    // held it (a wall phone's handset, hung up again upside down; the
+    // scripts pose only a table phone's).
+    p.as_saved = false;
+    if (const auto was = m_adopted.find(id); was != m_adopted.end()) {
+        const auto moving = m_animated_objects.find(static_cast<uint64_t>(static_cast<uint32_t>(lot.id)) << 32 | p.offset);
+        const bool plays = moving != m_animated_objects.end() && moving->second.animation && moving->second.animation->duration_ticks > 1;
+        p.as_saved = !plays && std::equal(std::begin(local.m), std::end(local.m), std::begin(was->second.local.m),
+                                   [](float a, float b) { return std::abs(a - b) < 0.01f; });
+        if (p.as_saved) reset_object_pose(p.offset, true);
+    }
+    const gfx::Mat4 shown = p.as_saved ? local * p.saved_pose : local;
     if (p.offset < contents.size()) {
-        contents[p.offset].world = m_lot_world * local;
+        contents[p.offset].world = m_lot_world * shown;
         contents[p.offset].shadows = shadows;
     }
     if (const size_t instance = m_lot_contents_start + p.offset; instance < m_instances.size()) {
-        m_instances[instance].world = m_lot_world * local;
+        m_instances[instance].world = m_lot_world * shown;
         m_instances[instance].shadows = shadows;
     }
     if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = level;
@@ -4771,23 +4906,25 @@ void NeighborhoodView::set_up_script_hooks()
         if (start) start_lot_effect(key, name, bone_world(instance, slot.empty() ? bone : slot));
         else stop_lot_effect(key, true);
     };
-    m_vm.overlay = [this](int16_t sim, const std::string& name) {
+    m_vm.overlay = [this](int16_t sim, const SimAntics::SimOverlay& o) {
         for (Walker& w : m_walkers) {
             if (w.object_id != static_cast<uint16_t>(sim)) continue;
-            const auto anim = name.empty() ? nullptr : animation(name + "_anim");
-            if (w.seated_in && m_script_objects.count(w.seated_in) && (!anim || anim->moves_sim_root())) {
+            const auto anim = animation(o.animation + "_anim");
+            if (!anim) continue;
+            if (w.seated_in && m_script_objects.count(w.seated_in) && anim->moves_sim_root()) {
                 w.seat_pose = anim;
-                if (anim) {
-                    log::debug("{}: Sim {} sits that way in {}", name, sim, w.seated_in);
-                    continue;
-                }
+                log::debug("{}: Sim {} sits that way in {}", o.animation, sim, w.seated_in);
+                continue;
             }
-            // (One that moves the whole body, writing in a diary sitting
-            // down, plays only over the pose the script left her in.)
-            w.carry = anim;
-            w.carry_whole_body = anim && anim->moves_sim_root();
-            w.carry_since = m_animation_time;
-            if (w.carry) log::debug("{}: held that way while carrying", name);
+            lay_over(w, anim, lowercase(o.animation), o.mirrored, o.loop, o.priority);
+        }
+    };
+    m_vm.stop_overlay = [this](int16_t sim, const std::string& name) {
+        for (Walker& w : m_walkers) {
+            if (w.object_id != static_cast<uint16_t>(sim)) continue;
+            if (w.seated_in && m_script_objects.count(w.seated_in)) w.seat_pose = nullptr;
+            const std::string lower = lowercase(name);
+            std::erase_if(w.overlays, [&](const Walker::Overlay& o) { return lower.empty() || o.name == lower; });
         }
     };
     // An interaction a script queues for a Sim (eating what it just got):
@@ -4925,9 +5062,27 @@ void NeighborhoodView::set_up_script_hooks()
     // Change Material: shown on objects scripts made (a chess piece made
     // white). The lot's own objects keep the look they were saved with.
     m_vm.change_material = [this](int16_t id, const std::string& material, const std::string& part) {
-        if (!m_script_objects.count(id)) return;
-        m_script_material[id] = {part, material};
-        apply_script_material(id);
+        if (!m_models.shared_material(material)) {
+            log::debug("Object {} can't be shown in {}: no such material", id, material);
+            return;
+        }
+        if (m_script_objects.count(id)) {
+            Materials& worn = m_script_material[id];
+            if (part.empty()) worn.clear();
+            worn[part] = material;
+            apply_script_material(id);
+            return;
+        }
+        // One of the lot's own where it stands: a sink left dirty or cleaned,
+        // the weights on an exercise machine.
+        if (m_selected < 0) return;
+        const Pickable* p = pickable_of(id);
+        if (!p || starts_with_ci(p->resource, "lighting")) return;
+        const int32_t lot = m_lots[static_cast<size_t>(m_selected)].id;
+        const auto& contents = m_lot_contents[lot];
+        if (p->offset >= contents.size()) return;
+        m_looks_before.try_emplace(static_cast<uint64_t>(static_cast<uint32_t>(lot)) << 32 | p->offset, contents[p->offset].model);
+        wear_material(lot, *p, part, material);
     };
     m_vm.snap_sim_into = [this](int16_t sim, int16_t object, int slot) {
         Walker* w = walker_by_id(static_cast<uint16_t>(sim));
@@ -5427,6 +5582,41 @@ gfx::Mat4 NeighborhoodView::sim_root_world(const Walker& w) const
     return r.found ? world * root_matrix(r) : world;
 }
 
+void NeighborhoodView::lay_over(Walker& w, std::shared_ptr<const Animation> anim, const std::string& name, bool mirrored, bool loop, int priority)
+{
+    Walker::Overlay o;
+    o.name = name;
+    o.mirrored = mirrored;
+    o.loop = loop;
+    o.priority = priority;
+    o.carry = name.find("carry") != std::string::npos;
+    // (One that moves the whole body, writing in a diary sitting down,
+    // plays only over the pose the script left her in.)
+    o.whole_body = anim->moves_sim_root();
+    o.since = m_animation_time;
+    o.animation = std::move(anim);
+    // In place of itself; and one way to hold things at a time.
+    std::erase_if(w.overlays, [&](const Walker::Overlay& was) { return was.name == o.name || (was.carry && o.carry); });
+    const auto at = std::upper_bound(w.overlays.begin(), w.overlays.end(), o.priority, [](int p, const Walker::Overlay& x) { return p < x.priority; });
+    log::debug("{}{}: laid over what the Sim does (priority {}{})", name, mirrored ? " (mirrored)" : "", priority, loop ? "" : ", once");
+    w.overlays.insert(at, std::move(o));
+}
+
+void NeighborhoodView::end_overlays()
+{
+    for (Walker& w : m_walkers) {
+        // Played once through: gone, and its script hears so (what it does
+        // then may lay another).
+        std::vector<std::string> ended;
+        std::erase_if(w.overlays, [&](const Walker::Overlay& o) {
+            if (o.loop || o.animation->duration_ticks <= 1 || m_animation_time - o.since < o.animation->seconds()) return false;
+            ended.push_back(o.name);
+            return true;
+        });
+        for (const std::string& name : ended) m_vm.overlay_ran_out(static_cast<int16_t>(w.object_id), name);
+    }
+}
+
 void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Animation> next, const std::string& name, bool mirrored,
     int16_t ik_object, int16_t ik_jig, int ik_jig_slot)
 {
@@ -5440,10 +5630,7 @@ void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Anim
     // A carry pose ("a2o-plateDinner-carry": the arm holding a plate out)
     // stays on while the Sim holds something.
     if (name.ends_with("-carry") && !next->moves_sim_root()) {
-        w.carry = next;
-        w.carry_whole_body = false;
-        w.carry_since = m_animation_time;
-        log::debug("{}: held that way while carrying", name);
+        lay_over(w, next, name, mirrored, true, 2);
     }
     // An animation that leaves the Sim's body alone (eating, chewing: arms
     // and head only) plays over the pose the last one left, from the same
@@ -5457,8 +5644,7 @@ void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Anim
         // One made for a seated Sim (a dining chair's "DN", a lounge
         // chair's "LN", "sit") keys its spine from the seated root, as the
         // game plays it: left on it (stood up, it hunched over).
-        const bool seated = name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos;
-        if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end() && !seated) stand_root_up(sim->second.rig.skeleton, *next, layered);
+        if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end() && !made_seated(name)) stand_root_up(sim->second.rig.skeleton, *next, layered);
         a.animation = std::make_shared<const Animation>(std::move(layered));
         a.animation_name = name;
         // It plays left for right as its own script says, whatever the pose
@@ -5858,6 +6044,8 @@ void NeighborhoodView::end_activity(Walker& w)
     const Activity a = std::move(*w.activity);
     w.activity.reset();
     w.action.clear();
+    // What it held goes on being held; how it sat or wrote doesn't.
+    std::erase_if(w.overlays, [](const Walker::Overlay& o) { return !o.carry; });
     // Interactions leave the "non-interruptible" mark cleared, as the game does,
     // and the object they were on ("ci: Current Interaction Object ID", 80):
     // a pastry baking in the oven asks whether anyone is busy with it, and
@@ -6165,16 +6353,10 @@ bool NeighborhoodView::start_object_animation(size_t offset, const std::string& 
             it = m_animated_objects.emplace(key, std::move(a)).first;
         } else {
             // Made as the copy it showed was: without its wall shadows
-            // where no wall stands (else they'd show as dark panes beside it).
+            // where no wall stands (else they'd show as dark panes beside
+            // it), in the materials it wears (a white chess piece in the hand).
             const auto recipe = m_variant_recipes.find(m_instances[instance].model);
-            a.rest = recipe != m_variant_recipes.end() ? trimmed_model(*model, recipe->second.keep, recipe->second.cutout) : *model;
-            // In the material a script gave it (a white chess piece in the hand).
-            for (const auto& [id, k] : m_script_pickables) {
-                const auto& pickables = m_lot_pickables[m_script_lot];
-                const auto mat = m_script_material.find(id);
-                if (k >= pickables.size() || pickables[k].offset != offset || mat == m_script_material.end()) continue;
-                if (const auto m = m_models.shared_material(mat->second.second)) use_material(a.rest, mat->second.first, *m);
-            }
+            a.rest = recipe != m_variant_recipes.end() ? made_model(*model, recipe->second) : *model;
             a.posed = a.rest;
             a.model = m_model_renderer.add(a.posed);
             note_bounds(a.model, a.posed);
@@ -6184,7 +6366,17 @@ bool NeighborhoodView::start_object_animation(size_t offset, const std::string& 
     }
     AnimatedObject& a = it->second;
     if (a.model < 0) return false;
+    // Posed by the animation now, not as the lot saved it.
+    {
+        auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+        const auto p = std::find_if(pickables.begin(), pickables.end(), [&](const Pickable& q) { return q.offset == offset && q.object_id; });
+        if (p != pickables.end() && p->as_saved) {
+            m_instances[instance].world = m_instances[instance].world * p->saved_pose.inverse();
+            p->as_saved = false;
+        }
+    }
     m_instances[instance].model = a.model;
+    hold_shape(a);
     a.animation = anim;
     a.played = a.overlay ? std::make_shared<const Animation>(anim->topped_by(*a.overlay)) : anim;
     a.time = 0;
@@ -6217,19 +6409,34 @@ void NeighborhoodView::overlay_script_object(int16_t id, const std::string& name
     a.settled = false;
 }
 
-void NeighborhoodView::reset_object_pose(size_t offset)
+void NeighborhoodView::hold_shape(AnimatedObject& a)
+{
+    if (!a.animation) return;
+    const Animation& played = a.played ? *a.played : *a.animation;
+    const double length = a.animation->seconds();
+    const double t = a.loop && length > 0 ? std::fmod(a.time, length) : std::min(a.time, length);
+    a.shape.resize(a.rest.meshes.size());
+    for (size_t m = 0; m < a.rest.meshes.size(); ++m) {
+        a.shape[m] = object_morph_weights(a.rest.meshes[m], played, static_cast<float>(t / Animation::kSecondsPerTick), a.shape[m]);
+    }
+}
+
+void NeighborhoodView::reset_object_pose(size_t offset, bool keep_shape)
 {
     if (m_selected < 0) return;
     const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id)) << 32 | offset;
     auto it = m_animated_objects.find(key);
     if (it == m_animated_objects.end() || it->second.model < 0) return;
     AnimatedObject& a = it->second;
+    if (keep_shape) hold_shape(a);
+    else a.shape.clear();
     a.animation = nullptr;
     a.overlay = a.played = nullptr;
     a.settled = true;
     for (size_t m = 0; m < a.rest.meshes.size(); ++m) {
         if (a.rest.meshes[m].joints.empty() && a.rest.meshes[m].morphs.empty()) continue;
-        a.posed.meshes[m].vertices = a.rest.meshes[m].vertices;
+        if (keep_shape && m < a.shape.size()) pose_object_mesh(a.rest.meshes[m], {}, a.posed.meshes[m], a.shape[m]);
+        else a.posed.meshes[m].vertices = a.rest.meshes[m].vertices;
         m_model_renderer.update_vertices(a.model, m, a.posed.meshes[m].vertices);
     }
 }
@@ -6264,7 +6471,7 @@ void NeighborhoodView::animate_objects(double dt)
             const ModelMesh& rest = a.rest.meshes[m];
             if (rest.joints.empty() && rest.morphs.empty()) continue;
             // Its blend shapes too (a sink's water spreading as it fills).
-            pose_object_mesh(rest, deltas, a.posed.meshes[m], object_morph_weights(rest, played, tick));
+            pose_object_mesh(rest, deltas, a.posed.meshes[m], object_morph_weights(rest, played, tick, m < a.shape.size() ? a.shape[m] : std::vector<float>()));
             m_model_renderer.update_vertices(a.model, m, a.posed.meshes[m].vertices);
         }
     }

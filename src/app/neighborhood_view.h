@@ -389,17 +389,24 @@ private:
     // The model without the wall-shadow parts that `keep` doesn't list (one
     // flag per wall-shadow part, in mesh order); -1 if unavailable.
     // `cutout`: a sink's mask, cutting the hole for it in a counter's top.
-    int model_variant(const std::string& cres_name, const std::vector<bool>& keep, const std::string& cutout = {});
-    // A variant's model made from the whole one (see model_variant).
-    Model trimmed_model(const Model& model, const std::vector<bool>& keep, const std::string& cutout);
+    // `materials`: what its mesh groups (lower case, "" for all) wear in
+    // place of their own.
+    using Materials = std::map<std::string, std::string>;
+    int model_variant(const std::string& cres_name, const std::vector<bool>& keep, const std::string& cutout = {}, const Materials& materials = {});
     // What each variant left out, by its model id: an object that starts
     // moving gets its own copy made the same way (no wall shadows where no
     // wall stands, the hole in the counter still cut).
     struct VariantRecipe {
         std::vector<bool> keep;
         std::string cutout;
+        Materials materials;
     };
     std::unordered_map<int, VariantRecipe> m_variant_recipes;
+    // A variant's model made from the whole one.
+    Model made_model(const Model& model, const VariantRecipe& recipe);
+    // What a lot saved an object wearing, less what changes nothing or isn't
+    // to be had. Not a lamp's: genie lights those itself.
+    Materials saved_materials(const std::string& resource, const std::vector<std::pair<std::string, std::string>>& saved, const Model& model);
     void cut_counter_top(ModelMesh& mesh, const std::string& mask);
     int pick_lot(float nx, float ny) const;
     void select_lot(int index);
@@ -594,9 +601,6 @@ private:
         float height = 1.7f;                   // top of the head (hair included), standing
         float phase = 0; // seconds, so Sims don't breathe in step
         float posed_top = 1.7f; // top of the posed body, for the plumbob over a sitting Sim
-        // What it's posed by, with its carry pose on (made again when either changes).
-        std::shared_ptr<const Animation> carried_base, carried_pose, carried;
-        bool carried_over = false; // `carried` is the carry pose over the base's last frame
         // Its limbs' IK at the last pose (for the animation lab), in the
         // space of `ik_space` (its animation's, mirrored when `ik_mirrored`).
         std::vector<IkTrace> ik_trace;
@@ -641,6 +645,10 @@ private:
         std::string resource;
         gfx::Mat4 local;   // model space -> lot space
         uint16_t object_id = 0; // the game's id for it on the lot
+        // How the lot saved its model posed (the handset lifted onto its
+        // phone's cradle), until something moves it.
+        gfx::Mat4 saved_pose{};
+        bool as_saved = true; // shown so
     };
     std::unordered_map<int32_t, std::vector<Pickable>> m_lot_pickables;
     // Where the lot saved each object, drawn or not (the parts of a tree or
@@ -919,11 +927,20 @@ private:
         uint16_t object_id = 0; // the Sim's id on the lot
         bool household = true;  // one of the lot's family, so it can be picked
         bool away = false;      // out of the world: made by a script and not yet placed
-        // How it holds what it carries (a plate held out flat): an arm pose
-        // a script set, kept on the Sim's walk and stance while it holds something.
-        std::shared_ptr<const Animation> carry;
-        double carry_since = 0; // when it was set (animation time): an overlay loops on its own clock
-        bool carry_whole_body = false; // it moves the Sim's root too: played only over a finished pose
+        // What scripts laid over whatever it does (Animate Overlay), lowest
+        // priority first: how it holds what it carries (a plate held out
+        // flat, for as long as it holds something), breathing at the table.
+        struct Overlay {
+            std::shared_ptr<const Animation> animation;
+            std::string name; // lower case
+            bool mirrored = false;
+            bool loop = false;
+            int priority = 0;
+            bool carry = false;      // a way to hold something
+            bool whole_body = false; // it moves the Sim's root too: played only over a finished pose
+            double since = 0;        // when it was set (animation time): it plays on its own clock
+        };
+        std::vector<Overlay> overlays;
         std::filesystem::path character; // its character file
         bool motives_known = false;
         std::array<float, 16> motives{};
@@ -1059,13 +1076,16 @@ private:
     // scripts change it (a chess piece is made, then told it's a rook).
     void update_script_graphics();
     // The material scripts gave each object they made (Change Material):
-    // the mesh group (lowercase, empty for all) and the material's name.
-    std::unordered_map<int16_t, std::pair<std::string, std::string>> m_script_material;
+    // each mesh group's (lowercase, empty for all) material's name.
+    std::unordered_map<int16_t, Materials> m_script_material;
     // Shows an object scripts made in the material they gave it, if any.
     void apply_script_material(int16_t id);
-    // A copy of a model with one material on a group of its meshes (all for
-    // an empty group); -1 when the model or the material can't be found.
-    int material_model_id(const std::string& resource, const std::string& part, const std::string& material);
+    // Shows an object (by its offset in the lot's contents) with a material
+    // on a group of its meshes, besides what it already wears.
+    void wear_material(int32_t lot, const Pickable& p, const std::string& part, const std::string& material);
+    // The lot's own objects scripts changed the materials of: the model each
+    // had before, by lot and offset (as m_animated_objects).
+    std::unordered_map<uint64_t, int> m_looks_before;
     // Runs the script events of the animation a Sim's script waits on,
     // between two times (seconds) of it.
     void run_script_events(Walker& w, const Animation& animation, double from, double to);
@@ -1127,6 +1147,8 @@ private:
     // slot (its seat), keeping the way it faces; false if it can't.
     bool snap_into(Walker& w, int16_t object, int slot);
     // Sims sitting in a vehicle go where their seats go.
+    void lay_over(Walker& w, std::shared_ptr<const Animation> anim, const std::string& name, bool mirrored, bool loop, int priority);
+    void end_overlays(); // those that play once and are through
     void ride_along();
     // Takes the turn the Sim's last animation ended with into its heading.
     void settle_heading(Walker& w);
@@ -1234,6 +1256,10 @@ private:
         // A script's overlay (Animate Overlay on an object), over whatever
         // it plays, and the two together as played.
         std::shared_ptr<const Animation> overlay, played;
+        // Each mesh's morphs as the animations before this one left them:
+        // what one leaves alone stays (a pastry eaten up is still gone when
+        // it's then put straight on its plate).
+        std::vector<std::vector<float>> shape;
     };
     std::unordered_map<uint64_t, AnimatedObject> m_animated_objects; // by lot id << 32 | offset
     // Starts an object (by its offset in the open lot's contents) playing an
@@ -1249,7 +1275,8 @@ private:
     // An object model's skeleton name (its root node), "" if it has none.
     const std::string& skeleton_name(const std::string& resource);
     std::unordered_map<std::string, std::string> m_skeleton_names;
-    void reset_object_pose(size_t offset);
+    void reset_object_pose(size_t offset, bool keep_shape = false);
+    static void hold_shape(AnimatedObject& a); // as what it plays has it now
 
     // The animation lab's state and records (animation_lab.cpp).
     std::optional<LabRequest> m_lab_request; // waiting for the lot and its Sims

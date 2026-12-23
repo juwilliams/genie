@@ -102,6 +102,7 @@ struct EffectsPlayer::Visual {
         float age = 0, life = 1;
         float size_k = 1, alpha_k = 1, turn = 0;
         Vec3 tint{1, 1, 1};
+        float walk = 0; // until it turns next
     };
     struct Emitter {
         const FxParticles* p = nullptr;
@@ -113,6 +114,7 @@ struct EffectsPlayer::Visual {
     struct Meta {
         Vec3 pos, vel;
         float age = 0, life = 1, phase = 0;
+        float walk = 0;
         std::unique_ptr<Visual> child;
     };
     struct MetaEmitter {
@@ -161,6 +163,51 @@ EffectsPlayer::~EffectsPlayer() = default;
 
 namespace {
 
+// Turns `v` by `angle` about an axis square to it, picked at random: about up
+// for one that goes along the ground (`flat`).
+Vec3 turned(std::mt19937& g, const Vec3& v, float angle, bool flat)
+{
+    const float c = std::cos(angle), s = std::sin(angle);
+    if (flat) return {v.x * c - v.y * s, v.x * s + v.y * c, v.z};
+    const float len = length(v);
+    if (len < 1e-6f) return v;
+    // Two directions square to v, and a random one in their plane.
+    const Vec3 n = v * (1 / len);
+    Vec3 a = std::fabs(n.z) < 0.9f ? Vec3{n.y, -n.x, 0} : Vec3{0, n.z, -n.y};
+    a = a * (1 / length(a));
+    const Vec3 b = gfx::cross(n, a);
+    const float r = random(g, 0, kTau);
+    return v * c + (a * std::cos(r) + b * std::sin(r)) * (len * s);
+}
+
+// What wandering, a pull and drag do to how something goes, over dt.
+// `walk`: the seconds until it turns next.
+void steer(const FxEmitter& e, const Vec3& pos, Vec3& vel, float& walk, float age_part, float dt, std::mt19937& g, bool flat)
+{
+    if (e.walk.on) {
+        walk -= dt;
+        if (walk <= 0) {
+            walk = std::max(0.02f, random(g, e.walk.time[0], e.walk.time[1]));
+            const float speed = random(g, e.walk.speed[0], e.walk.speed[1]);
+            const float angle = kTau * (e.walk.turn_offset + random(g, -e.walk.turn, e.walk.turn));
+            Vec3 way = vel;
+            if (length(way) < 1e-4f) {
+                // Not going anywhere yet: any way will do.
+                const float a = random(g, 0, kTau);
+                way = {std::cos(a), std::sin(a), 0};
+            }
+            vel = turned(g, way * (speed / length(way)), angle, flat);
+        }
+    }
+    if (e.pull.on) {
+        const Vec3 to = v3(e.pull.spot) - pos;
+        const float far = length(to);
+        // Steady within its range, easing off at the spot itself.
+        if (e.pull.range <= 0 || far <= e.pull.range) vel = vel + to * (e.pull.strength.at(age_part) / std::max(far, 0.05f) * dt);
+    }
+    if (e.drag > 0) vel = vel * std::exp(-e.drag * dt);
+}
+
 // Moves a particle emitter on by dt: ages and moves its particles, and
 // starts new ones as its rate says.
 void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, bool spawning = true)
@@ -170,6 +217,7 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, b
     for (auto& q : e.live) {
         q.age += dt;
         q.vel = q.vel + force * dt;
+        steer(p, q.pos, q.vel, q.walk, q.age / q.life, dt, g, false);
         q.pos = q.pos + q.vel * dt;
     }
     std::erase_if(e.live, [](const auto& q) { return q.age >= q.life; });
@@ -179,8 +227,10 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, b
         e.delay -= dt;
         return;
     }
-    // Flag bit 0: the rate is how many may be alive at once.
-    const bool counted = (p.flags & 1) != 0;
+    // Flag bit 0: the rate is how many may be alive at once. Bit 1: so many
+    // are kept alive.
+    const bool kept = (p.flags & 2) != 0;
+    const bool counted = kept || (p.flags & 1) != 0;
     const size_t cap = counted ? static_cast<size_t>(std::max(1.0f, std::round(first(p.rate) * e.emit_scale))) : kMaxParticles;
     auto spawn = [&] {
         if (e.live.size() >= cap) return;
@@ -194,6 +244,7 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, b
         q.tint = {1 + random(g, -p.color_vary[0], p.color_vary[0]), 1 + random(g, -p.color_vary[1], p.color_vary[1]),
             1 + random(g, -p.color_vary[2], p.color_vary[2])};
         q.turn = p.rotate_offset;
+        if (p.walk.on) q.walk = random(g, p.walk.time[0], p.walk.time[1]);
         e.live.push_back(q);
     };
     if (has_trigger(p)) {
@@ -209,6 +260,10 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, b
     e.clock += dt;
     const float period = std::max(p.rate_time, 0.01f);
     if (p.rate_cycles > 0 && e.clock > period * static_cast<float>(p.rate_cycles)) return;
+    if (kept) {
+        while (e.live.size() < cap) spawn();
+        return;
+    }
     const float t = std::fmod(e.clock, period) / period;
     e.carry += std::max(0.0f, p.rate.at(t)) * e.emit_scale * dt;
     for (int guard = 0; e.carry >= 1 && guard < 200; ++guard) {
@@ -410,6 +465,7 @@ void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool o
         };
         for (auto& m : e.live) {
             m.age += dt;
+            if (dt > 0) steer(mp, m.pos, m.vel, m.walk, m.age / m.life, dt, m_random, true);
             const Vec3 next = m.pos + m.vel * dt;
             if (wet(next)) {
                 m.pos = next;

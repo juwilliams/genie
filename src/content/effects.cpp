@@ -107,12 +107,28 @@ void wiggles(BinaryReader& r, FxEmitter& e)
     }
 }
 
-void colliders(BinaryReader& r)
+void walk(BinaryReader& r, FxWalk& w)
+{
+    w.time = vec2(r);
+    w.speed = vec2(r);
+    w.turn = r.f32();
+    w.turn_offset = r.f32();
+}
+
+void pull(BinaryReader& r, FxPull& p)
+{
+    p.spot = vec3(r);
+    p.strength = curve(r);
+    p.range = r.f32();
+}
+
+// How many shapes its particles bump into (the shapes themselves aren't kept).
+uint32_t colliders(BinaryReader& r)
 {
     const uint32_t n = r.u32();
     if (!sane(r, n, 4)) {
         r.skip(r.remaining() + 1);
-        return;
+        return 0;
     }
     for (uint32_t i = 0; i < n && r.ok(); ++i) {
         const uint32_t flags = r.u32();
@@ -126,6 +142,7 @@ void colliders(BinaryReader& r)
         str(r);
         str(r);
     }
+    return n;
 }
 
 bool read_particles(BinaryReader& r, FxParticles& p, std::string& error)
@@ -161,20 +178,21 @@ bool read_particles(BinaryReader& r, FxParticles& p, std::string& error)
     p.frame_start = r.u8();
     p.frame_count = r.u8();
     p.force = vec3(r);
-    r.skip(8);
-    vec3(r);
-    r.skip(8);
-    r.f32(); // screw
+    r.skip(8);  // wind, a pull to a spot
+    vec3(r);    // that spot
+    p.drag = r.f32();
+    r.f32();    // stretched the way it goes
+    r.f32();    // screw
     wiggles(r, p);
     r.skip(4); // bloom
     colliders(r);
     str(r);
     r.skip(32); // terrain interaction
     r.skip(8);
-    r.skip(8 + 8 + 8); // random walk
-    vec3(r);
-    curve(r);
-    r.f32();
+    walk(r, p.walk);
+    p.walk.on = (p.flags >> 20) & 1;
+    pull(r, p.pull);
+    p.pull.on = (p.flags >> 26) & 1;
     return r.ok();
 }
 
@@ -197,18 +215,22 @@ bool read_meta_particles(BinaryReader& r, FxMetaParticles& m, std::string& error
     m.alpha_vary = r.f32();
     m.base = str(r);
     m.alignment = r.u8();
-    r.skip(12 + 8 + 12 + 4);
+    r.skip(12 + 8 + 12);
+    m.drag = r.f32();
     r.f32(); // screw
     wiggles(r, m);
     r.skip(4);
-    colliders(r);
+    const bool walled = colliders(r) > 0;
     r.skip(32);
     r.skip(8);
-    r.skip(2 * (8 + 8 + 12)); // random walks
-    r.skip(12 + 12);
-    r.skip(12);
-    curve(r);
+    walk(r, m.walk);
+    // What shapes keep in (fish in their tank) would swim off through them.
+    m.walk.on = ((m.flags >> 56) & 1) && !walled;
     r.f32();
+    r.skip(8 + 8 + 12); // another way of wandering
+    r.skip(12 + 12);
+    pull(r, m.pull);
+    m.pull.on = ((m.flags >> 59) & 1) && !walled;
     const uint32_t tractors = r.u32();
     if (!sane(r, tractors, 28)) return false;
     r.skip(static_cast<size_t>(tractors) * 28);

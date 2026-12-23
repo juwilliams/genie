@@ -37,13 +37,23 @@ std::optional<LotObject> LotObject::parse(std::span<const uint8_t> data, std::st
                 break;
             }
             for (int32_t j = 0; j < overrides && r.ok(); ++j) {
-                r.var_string();
-                r.var_string();
+                std::string material = r.var_string();
+                std::string part = r.var_string();
+                if (!part.empty()) obj.materials.emplace_back(std::move(part), std::move(material));
             }
         }
         for (float& v : obj.position) v = r.f32();
         for (float& v : obj.rotation) v = r.f32();
         if (!r.ok()) break;
+        // Its model's nodes, the object's own first, as they were posed.
+        const uint32_t nodes = r.u32();
+        for (uint32_t i = 0; i < nodes && r.ok(); ++i) {
+            LotObject::Bone bone;
+            bone.name = r.var_string();
+            for (float& v : bone.position) v = r.f32();
+            for (float& v : bone.rotation) v = r.f32();
+            if (r.ok() && (bone.name == "root_trans" || bone.name == "root_rot")) obj.roots.push_back(std::move(bone));
+        }
         return obj;
     }
     if (error.empty()) error = "lot object truncated";

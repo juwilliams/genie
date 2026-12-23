@@ -448,7 +448,7 @@ int ModelRenderer::add(const Model& model, bool clamp)
     Gpu gpu;
     for (size_t m = 0; m < model.meshes.size(); ++m) {
         const ModelMesh& mesh = model.meshes[m];
-        if (mesh.indices.empty() || mesh.vertices.empty()) continue;
+        if (mesh.indices.empty() || mesh.vertices.empty() || !mesh.material.visible) continue;
         Part p;
         p.mesh = m;
         p.vertex_floats = mesh.vertices.size();
