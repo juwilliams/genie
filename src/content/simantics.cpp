@@ -714,6 +714,38 @@ void SimAntics::run_object_threads(int ticks, const std::function<void(int16_t o
     }
 }
 
+SimAntics::LotRun SimAntics::take_lot_run()
+{
+    LotRun run;
+    std::swap(run.object_ids, object_ids);
+    std::swap(run.relationships, relationships);
+    std::swap(run.timers, timers);
+    std::swap(run.object_threads, object_threads);
+    std::swap(run.pending_mains, pending_mains);
+    std::swap(run.removing_self, removing_self);
+    std::swap(run.object_events, object_events);
+    std::swap(run.posed_by_maker, m_posed_by_maker);
+    std::swap(run.left_inside, m_left_inside);
+    std::swap(run.overlay_events, m_overlay_events);
+    std::swap(run.temp_tokens, m_temp_tokens);
+    return run;
+}
+
+void SimAntics::put_lot_run(LotRun run)
+{
+    object_ids = std::move(run.object_ids);
+    relationships = std::move(run.relationships);
+    timers = std::move(run.timers);
+    object_threads = std::move(run.object_threads);
+    pending_mains = std::move(run.pending_mains);
+    removing_self = std::move(run.removing_self);
+    object_events = std::move(run.object_events);
+    m_posed_by_maker = std::move(run.posed_by_maker);
+    m_left_inside = std::move(run.left_inside);
+    m_overlay_events = std::move(run.overlay_events);
+    m_temp_tokens = std::move(run.temp_tokens);
+}
+
 void SimAntics::finish_removals()
 {
     if (m_thread) return; // (never from inside a running script)

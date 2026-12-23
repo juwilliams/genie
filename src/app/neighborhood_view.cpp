@@ -351,6 +351,7 @@ void NeighborhoodView::start_live_mode(const LotRecord& lot)
 void NeighborhoodView::load_vm_objects(const LotRecord& lot)
 {
     m_vm_objects.clear();
+    m_vm.take_lot_run(); // (another lot's: over, unless it was kept)
     std::string error;
     const auto states = load_object_states(*lot.package, error);
     if (states.empty()) {
@@ -371,7 +372,6 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     }
     // Whom the lot's Sims know, for the Relationships panel.
     m_neighbor_ids.clear();
-    m_relationships.clear();
     if (hood_package) {
         m_neighbor_ids = load_neighbor_ids(*hood_package);
         m_vm.neighbor_ids.clear();
@@ -384,7 +384,10 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         for (const auto& [guid, n] : m_neighbor_ids) {
             if (auto p = people->second.find(guid); p != people->second.end() && p->second.size() > kNeighborId) p->second[kNeighborId] = static_cast<int16_t>(n);
         }
-        m_relationships = load_relationships(*hood_package);
+        if (m_relationships_of != hood) {
+            m_relationships = load_relationships(*hood_package);
+            m_relationships_of = hood;
+        }
     }
     m_vm.community_lot_count = [this] {
         return static_cast<int>(std::count_if(m_lots.begin(), m_lots.end(), [](const LotRecord& l) { return l.community; }));
@@ -494,6 +497,11 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             if (c >= '0' && c <= '9') n = n * 10 + (c - '0');
         }
         m_hood_number = static_cast<int16_t>(n > 0 && n < 32768 ? n : 1);
+    }
+    if (m_lot_states.contains(lot.id)) {
+        set_up_script_hooks();
+        restore_lot_state(lot);
+        return;
     }
     std::unordered_map<int16_t, std::array<float, 16>> motives;
     size_t defined = 0, sims = 0;
@@ -1244,6 +1252,8 @@ void NeighborhoodView::load_decorations(const DbpfPackage& package)
     m_animated_sims.clear();
     m_animated_objects.clear();
     m_lot_contents.clear();
+    m_lot_states.clear();
+    m_relationships_of.clear();
     m_lot_residents.clear();
     m_resident_sims.clear();
     m_previews.clear();
@@ -1520,16 +1530,12 @@ void NeighborhoodView::start_trip(int16_t sim)
         // Going home from the community lot.
         log::info("{} goes home from {}", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
         const int32_t home = m_trip->home;
-        const auto funds = m_lot_funds;
         for (const MovingSim& s : m_trip->sims) {
             m_shopping_home.push_back(s.guid);
             m_to_arrive.push_back(s.guid);
         }
         leave_lot();
-        end_trip_visit();
-        m_trip.reset();
-        open_lot(home);
-        if (funds && m_lot_funds) m_lot_funds = funds; // less what was spent
+        open_lot(home); // (which ends the trip)
         set_script_globals();
         return;
     }
@@ -1551,6 +1557,10 @@ void NeighborhoodView::start_trip(int16_t sim)
     trip.sims.push_back(std::move(going));
     trip.funds = m_lot_funds;
     trip.family = m_lot_family;
+    send_off(sim);
+    trip.sims.back().motives = o->second.motives;
+    // (The neighborhood's copy, which it's made from on the community lot.)
+    if (auto people = m_person_data.find(m_hood_folder); people != m_person_data.end()) people->second[o->second.guid] = o->second.person_data;
     m_trip = std::move(trip);
     log::info("{} leaves {} by taxi: pick a community lot to go to", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
     leave_lot();
@@ -1582,8 +1592,13 @@ void NeighborhoodView::select_lot(int index)
         // home lot has them home again.
         const LotRecord& to = m_lots[static_cast<size_t>(index)];
         if (to.id == m_trip->home) {
+            // (Left with Escape rather than by taxi: what they bought comes
+            // home all the same.)
+            if (m_trip->at != 0 && m_shopping_home.empty()) {
+                for (const MovingSim& s : m_trip->sims) m_shopping_home.push_back(s.guid);
+            }
             end_trip_visit();
-            m_trip.reset();
+            m_trip_over = std::exchange(m_trip, std::nullopt);
         } else if (to.community && to.id != m_trip->at) {
             end_trip_visit();
             if (move_in_family(to.id, m_trip->sims) > 0) {
@@ -1593,6 +1608,7 @@ void NeighborhoodView::select_lot(int index)
         }
     }
     if (m_selected < 0) m_saved_camera = m_rig.goal();
+    keep_lot_state();
     m_selected = index;
     const LotRecord& lot = m_lots[static_cast<size_t>(index)];
     gfx::OrbitCamera goal = m_rig.goal();
@@ -1615,14 +1631,16 @@ void NeighborhoodView::load_lot_contents(const LotRecord& lot)
     if (cached == m_lot_contents.end()) cached = m_lot_contents.emplace(lot.id, build_lot_contents(lot)).first;
     m_instances.insert(m_instances.end(), cached->second.begin(), cached->second.end());
     m_lot_world = gfx::Mat4::game_to_view() * lot.world;
-    // Objects animated on an earlier visit keep their own model copies.
+    // Objects animated on an earlier visit keep their own model copies (and,
+    // on a lot kept as it was left, how they're posed).
+    const bool kept = m_lot_states.contains(lot.id);
     for (auto& [key, a] : m_animated_objects) {
         if (static_cast<int32_t>(key >> 32) != lot.id) continue;
         const size_t i = m_lot_contents_start + static_cast<size_t>(key & 0xFFFFFFFFu);
         if (i < m_instances.size()) m_instances[i].model = a.model;
-        reset_object_pose(static_cast<size_t>(key & 0xFFFFFFFFu));
+        if (!kept) reset_object_pose(static_cast<size_t>(key & 0xFFFFFFFFu));
     }
-    if (auto doors = m_lot_doors.find(lot.id); doors != m_lot_doors.end())
+    if (auto doors = m_lot_doors.find(lot.id); doors != m_lot_doors.end() && !kept)
         for (Door& d : doors->second) d.open = 0;
     load_lot_ground(lot);
     set_up_walkers(lot);
@@ -1633,7 +1651,7 @@ void NeighborhoodView::load_lot_contents(const LotRecord& lot)
     if (m_selected_sim >= 0 && static_cast<size_t>(m_selected_sim) < m_walkers.size()) level = m_walkers[static_cast<size_t>(m_selected_sim)].level;
     set_view_level(level);
     if (m_view_level < 0) m_view_level = 0;
-    restore_buy_changes(lot);
+    if (!kept) restore_buy_changes(lot);
     show_lot_view();
 }
 
@@ -2881,6 +2899,7 @@ bool NeighborhoodView::leave_lot()
         m_wall_mode = m_intro_wall_mode;
         m_roofs_shown = m_wall_mode == WallMode::Roof;
     }
+    keep_lot_state();
     unload_lot_contents();
     m_selected = -1;
     set_camera_limits();
@@ -3226,11 +3245,12 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
             for (int y = 0; y < m_walk_map.height(); ++y) walkable += m_walk_map.walkable(l, x, y) ? 1 : 0;
         }
     }
+    const bool kept = m_lot_states.contains(lot.id);
     load_vm_objects(lot);
-    start_live_mode(lot);
+    if (!kept) start_live_mode(lot);
     // A family moved in from the bin has no saved state on the lot yet, but
     // it is the household: its Sims can be picked.
-    if (auto residents = m_lot_residents.find(lot.id); residents != m_lot_residents.end()) {
+    if (auto residents = m_lot_residents.find(lot.id); residents != m_lot_residents.end() && !kept) {
         for (Walker& w : m_walkers) {
             const size_t k = w.instance - m_lot_contents_start;
             if (std::find(residents->second.begin(), residents->second.end(), k) == residents->second.end()) continue;
@@ -3251,6 +3271,8 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
             float mood = 0;
             for (int m : {5, 6, 7, 8, 9, 13, 14, 15}) mood += w.motives[static_cast<size_t>(m)];
             w.motives[3] = mood / 8; // overall mood
+            // (One on a trip has those it set off with.)
+            if (const MovingSim* moved = resident_sim(w); moved && moved->motives) w.motives = *moved->motives;
             w.motives_known = true;
         }
         // With no saved object on the lot, each is made a person object

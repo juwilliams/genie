@@ -684,6 +684,7 @@ private:
     // The open lot's neighbourhood: Sims' neighbor ids by GUID, their relationships, and character files by GUID.
     std::unordered_map<uint32_t, uint16_t> m_neighbor_ids;
     std::unordered_map<uint16_t, std::vector<std::pair<uint16_t, Relationship>>> m_relationships;
+    std::filesystem::path m_relationships_of; // the neighborhood they were read for: they go on from there
     std::unordered_map<uint32_t, std::filesystem::path> m_hood_characters;
     // Each neighbor's template GUID (what an NPC was made from), read from
     // its character file when a script first asks.
@@ -722,8 +723,15 @@ private:
         std::optional<uint32_t> family;
     };
     std::optional<Trip> m_trip;
+    std::optional<Trip> m_trip_over; // for the lot they're home on, as it opens
     std::optional<int16_t> m_trip_leaving; // a Sim set off: the lot closes once this update is done
     void start_trip(int16_t sim);
+    // The Sim out of what it was doing and of the taxi, which goes, so that
+    // the lot can be kept without either.
+    void send_off(int16_t sim);
+    // Before the community lot closes: what the trip has changed of the Sims
+    // on it (needs, skills) and of the family's money.
+    void note_trip();
     void end_trip_visit(); // the visitors leave the community lot (closed by then)
     // Sims (their GUIDs) home from a trip: what they bought comes in with
     // them (lot_residents.cpp), once their lot is open.
@@ -1317,6 +1325,41 @@ private:
     std::unordered_map<std::string, std::string> m_skeleton_names;
     void reset_object_pose(size_t offset, bool keep_shape = false);
     static void hold_shape(AnimatedObject& a); // as what it plays has it now
+
+    // A household's lot as it was left (lot_state.cpp), to go on from there
+    // when it's opened again: the game keeps a lot by saving it, genie for
+    // as long as it runs. What's drawn of it stays in the lot's contents.
+    struct LotState {
+        std::unordered_map<int16_t, VmObject> objects;
+        SimAntics::LotRun run;
+        size_t contents_start = 0; // where the lot's contents were among the instances
+        std::vector<Walker> walkers;
+        int selected_sim = -1;
+        std::optional<int64_t> funds;
+        std::unordered_set<int16_t> script_objects;
+        int32_t script_lot = 0;
+        std::unordered_map<int16_t, size_t> script_pickables;
+        std::unordered_map<int16_t, int16_t> script_held;
+        std::unordered_map<int16_t, std::string> script_held_bone;
+        std::set<int16_t> script_held_posed;
+        std::unordered_map<int16_t, std::pair<std::string, bool>> script_held_pose;
+        std::unordered_map<int16_t, int16_t> script_graphic;
+        std::unordered_map<int16_t, Materials> script_material;
+        std::unordered_map<uint64_t, int> looks_before;
+        std::unordered_map<int16_t, int16_t> virtual_parts;
+        std::vector<int16_t> used_objects;
+        std::unordered_map<int16_t, AdoptedObject> adopted;
+        std::unordered_map<int16_t, SimAntics::Place> script_places;
+        std::unordered_map<std::string, std::string> effect_bones;
+        std::shared_ptr<HoodEffects> effects;
+        std::vector<Arrival> arrivals;
+        std::vector<std::string> sounds; // that were playing, as m_script_voices names them
+    };
+    std::unordered_map<int32_t, LotState> m_lot_states;
+    void swap_lot_state(LotState& s); // the open lot's for `s`, all but its Sims
+    void keep_lot_state();            // before the open lot closes
+    void restore_lot_state(const LotRecord& lot);
+    void rename_lot_effects(const std::function<std::string(const std::string&)>& rename); // their keys
 
     // The animation lab's state and records (animation_lab.cpp).
     std::optional<LabRequest> m_lab_request; // waiting for the lot and its Sims

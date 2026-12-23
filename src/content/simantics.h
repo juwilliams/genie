@@ -466,6 +466,14 @@ public:
     // Every object on the lot, by id, smallest first: what "set to next" walks.
     std::vector<int16_t> object_ids;
 
+    // Everything under way on the open lot: its objects' threads and timers,
+    // their relationships and what's yet to be taken away. Taken when a lot
+    // is left, for the next one to start with none of it (its objects have
+    // the same ids), and put back when the lot is opened again.
+    struct LotRun;
+    LotRun take_lot_run();
+    void put_lot_run(LotRun run);
+
 private:
     int16_t m_main_starting = 0;         // the object whose main is taking its first step
     std::set<int16_t> m_posed_by_maker;  // new objects animated before their mains started
@@ -556,6 +564,19 @@ private:
     AnimationNames m_names;
     size_t m_plan_limit = 0;
     bool m_stop = false;
+};
+
+struct SimAntics::LotRun {
+    std::vector<int16_t> object_ids;
+    std::unordered_map<uint64_t, int16_t> relationships;
+    std::vector<Timer> timers;
+    std::map<int16_t, Thread> object_threads;
+    std::vector<int16_t> pending_mains, removing_self;
+    std::map<int16_t, ObjectEvents> object_events;
+    std::set<int16_t> posed_by_maker;
+    std::vector<std::pair<int16_t, int16_t>> left_inside;
+    std::unordered_map<int16_t, std::vector<OverlayEvents>> overlay_events;
+    std::unordered_map<int16_t, TempToken> temp_tokens;
 };
 
 } // namespace genie
