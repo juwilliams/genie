@@ -706,11 +706,34 @@ void SimAntics::finish_removals()
     const std::vector<int16_t> gone = std::move(removing_self);
     removing_self.clear();
     for (const int16_t id : gone) {
-        if (!m_objects(id)) continue;
-        contain(id, 0, -1);
-        if (!remove_object) continue;
-        remove_object(id);
-        if (!m_objects(id)) object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), id), object_ids.end());
+        if (m_objects(id)) take_away(id);
+    }
+    // What was left in something taken away goes with it (a half-eaten pastry
+    // on the plate she cleans up), unless a script has moved it since.
+    for (size_t k = 0; k < m_left_inside.size(); ++k) { // (it may hold things too)
+        const auto [id, container] = m_left_inside[k];
+        const VmObject* o = m_objects(id);
+        if (!o || o->person || o->container != container) continue;
+        // (A new object may have been given the old one's id.)
+        const VmObject* holder = m_objects(container);
+        if (holder && std::find(holder->slot_contents.begin(), holder->slot_contents.end(), id) != holder->slot_contents.end()) continue;
+        take_away(id);
+    }
+    m_left_inside.clear();
+}
+
+void SimAntics::take_away(int16_t id)
+{
+    contain(id, 0, -1);
+    if (!remove_object) return;
+    const VmObject* o = m_objects(id);
+    const std::vector<int16_t> inside = o ? o->slot_contents : std::vector<int16_t>{};
+    remove_object(id);
+    // Gone if the engine took it away (it only takes away what scripts made).
+    if (m_objects(id)) return;
+    object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), id), object_ids.end());
+    for (const int16_t child : inside) {
+        if (child) m_left_inside.emplace_back(child, id);
     }
 }
 
@@ -2153,12 +2176,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!me.person && std::find(removing_self.begin(), removing_self.end(), me.id) == removing_self.end()) removing_self.push_back(me.id);
             return Step::True;
         }
-        contain(target, 0, -1);
-        if (remove_object && target != me.id) {
-            remove_object(target);
-            // Gone if the engine took it away (it only takes away what scripts made).
-            if (!m_objects(target)) object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), target), object_ids.end());
-        }
+        take_away(target);
         return Step::True;
     }
     case 0x32: { // Add/Change the Action String: an entry the check offers, about the stack object

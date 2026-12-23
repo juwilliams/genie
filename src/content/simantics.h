@@ -278,6 +278,9 @@ public:
     };
     std::map<int16_t, ObjectEvents> object_events;
     void finish_removals();
+    // Takes an object away if the engine will let it go. What's still in it
+    // is taken away by finish_removals.
+    void take_away(int16_t id);
     // Moves a Sim's needs on by their changes over `hours` of game time.
     static void advance_motives(VmObject& sim, double hours);
     // Object data 25: while above 0, Find Best Object For Function passes
@@ -447,6 +450,7 @@ public:
     std::vector<int16_t> object_ids;
 
 private:
+    std::vector<std::pair<int16_t, int16_t>> m_left_inside; // left in something taken away, and what that was
     enum class Mode { Check, Plan, Live };
     // What an instruction did: its result, or that it waits (live only) or
     // started another script (whose result comes back to it).

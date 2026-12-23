@@ -1101,7 +1101,7 @@ private:
     std::unordered_map<uint32_t, std::optional<SimSkeleton>> m_rig_skeletons; // by private group
     // Moves what sits in an object's slots (food on a platter) along with it,
     // the object now at `local` (in the lot's space).
-    void place_contents(int16_t id, const gfx::Mat4& local, int level, int depth = 0);
+    void place_contents(int16_t id, const gfx::Mat4& local, int level, bool held = false, int depth = 0);
     // Parts of multi-tile objects the lot didn't save, made up for scripts: the saved part each goes with.
     std::unordered_map<int16_t, int16_t> m_virtual_parts;
     std::vector<int16_t> m_used_objects; // whose use count (object data 62) was last set above 0
@@ -1149,6 +1149,7 @@ private:
     // Sims sitting in a vehicle go where their seats go.
     void lay_over(Walker& w, std::shared_ptr<const Animation> anim, const std::string& name, bool mirrored, bool loop, int priority);
     void end_overlays(); // those that play once and are through
+    void leave_seat(Walker& w); // out of the seat it was snapped into, for the scripts too
     void ride_along();
     // Takes the turn the Sim's last animation ended with into its heading.
     void settle_heading(Walker& w);
@@ -1166,6 +1167,8 @@ private:
     // Where on `holder` (whose model is `resource`) its slot `k` puts things,
     // from the model's own bone; identity for a slot with no bone.
     std::optional<gfx::Mat4> container_slot(const VmObject& holder, const std::string& resource, size_t k);
+    // The same where the object shown as `p` has it now, as it's animated.
+    std::optional<gfx::Mat4> posed_container_slot(const VmObject& holder, const Pickable& p, int slot);
     // The bone of an object's container slot (container_slot_bone), read
     // from its SLOT and bone names once: the lab marks a chess board's
     // slots every frame, and reading them each time cost 50 ms a frame.

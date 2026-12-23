@@ -506,3 +506,30 @@ TEST_CASE("Dialog's text notifications reach the tray with their strings, and th
     }
     CHECK(me.temps[2] == 7);
 }
+
+TEST_CASE("what is left in something taken away goes with it, unless it was moved")
+{
+    ResourceIndex index;
+    BehaviorLibrary library(index);
+    // A plate with a pastry (which has a crumb on it) and a fork; a table.
+    std::map<int16_t, VmObject> objects;
+    for (int16_t id : {1, 2, 3, 4, 5}) objects[id].id = id;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : &it->second;
+    });
+    vm.object_ids = {1, 2, 3, 4, 5};
+    vm.remove_object = [&](int16_t id) { objects.erase(id); };
+    vm.contain(2, 1, 0);
+    vm.contain(3, 2, 0);
+    vm.contain(4, 1, 1);
+    vm.take_away(1);
+    CHECK(!objects.count(1));
+    CHECK(objects.count(2)); // (until the script that asked has run on)
+    vm.contain(4, 5, 0);
+    vm.finish_removals();
+    CHECK(!objects.count(2));
+    CHECK(!objects.count(3));
+    CHECK(objects.count(4));
+    CHECK((vm.object_ids == std::vector<int16_t>{4, 5}));
+}
