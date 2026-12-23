@@ -533,3 +533,42 @@ TEST_CASE("what is left in something taken away goes with it, unless it was move
     CHECK(objects.count(4));
     CHECK((vm.object_ids == std::vector<int16_t>{4, 5}));
 }
+
+TEST_CASE("the food dialog waits for the player, and its answer is the units in temp 0")
+{
+    std::vector<uint8_t> food(16, 0);
+    food[5] = 0x0E; // the food dialog, its amounts in locals 0-3
+    const auto code = script("Buy", 0x8007, 0, 4, {{0x0024, T, F, food}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, stand;
+    me.id = 1;
+    stand.id = 2;
+    stand.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &stand}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    // Nobody to ask: answered at once.
+    CHECK(vm.start(0x1000, me, stand, 2).done);
+
+    vm.asks_player = [](int16_t sim) { return sim == 1; };
+    auto bought = vm.start(0x1000, me, stand, 2);
+    CHECK(!bought.done);
+    CHECK(bought.wait.kind == SimAntics::WaitKind::Food);
+    me.temps[0] = 30;
+    vm.finish_wait(bought, true);
+    CHECK(bought.done);
+    CHECK(bought.result);
+    CHECK(me.temps[0] == 30);
+
+    auto cancelled = vm.start(0x1000, me, stand, 2);
+    vm.finish_wait(cancelled, false);
+    CHECK(cancelled.done);
+    CHECK(!cancelled.result);
+}

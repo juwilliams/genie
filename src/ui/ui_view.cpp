@@ -243,7 +243,7 @@ void View::draw_text(const Element& e, const gfx::FRect& box, bool hovered)
     const bool left = align.starts_with("left") || (button && e.get("style").value_or("") == "radiocheck");
     const bool right = !left && align.starts_with("right");
     if (upright.find("center") != std::string_view::npos || button || one_line_box) y = box.y + (box.h - block_h) / 2;
-    else if (upright.find("bottom") != std::string_view::npos) y = box.y + box.h - block_h;
+    else if (upright.find("bottom") != std::string_view::npos) y = box.y + box.h - gutter - block_h;
 
     for (auto line : lines) {
         // Wrapped text that runs past the bottom of its box is cut off.
@@ -350,6 +350,9 @@ void View::draw_element(const Element& e, float ox, float oy)
                     m_renderer->draw(*tex, &src, dst, tint);
                 }
             }
+        } else if (is_bitmap(e) && std::min(dst.w, dst.h) == 1) {
+            // A bitmap with no picture, a pixel thin, is a rule: a line in its color.
+            if (auto c = e.get_color("fillcolor")) m_renderer->fill_rect(dst, gfx::Color{c->r, c->g, c->b, c->a});
         }
     }
 

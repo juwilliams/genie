@@ -4,9 +4,11 @@
 #include "content/object_state.h"
 #include "content/resource_index.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <optional>
 #include <span>
 #include <string>
@@ -168,7 +170,7 @@ public:
         bool returns_true = false; // run for the engine: true to its caller whatever it returns
     };
     // What a live thread is waiting for; the engine does it, then calls finish_wait.
-    enum class WaitKind { None, Animate, Ticks, Idle, Route };
+    enum class WaitKind { None, Animate, Ticks, Idle, Route, Food };
     struct Wait {
         WaitKind kind = WaitKind::None;
         PlanStep animation; // Animate: the Sim's and/or the object's animation
@@ -176,6 +178,7 @@ public:
         int slot = -1;      // Route: its routing slot; -1 a spot by it
         std::optional<BehaviorLibrary::RoutingSlot> spot; // Route: that slot, when the object has it
         int ticks = 0;      // Ticks, Idle: how many game ticks
+        std::array<int, 4> food{}; // Food (the player asked how much to buy): the units the family has, a unit's cost, the delivery's, the fridges' room
         bool rerun = false; // the instruction runs again afterwards (it waits for something to change)
         uint16_t event_tree = 0; // Animate: the script the animation's events call (0 for none)
         // Animate, for a reach that plays its own animation: what it takes
@@ -235,6 +238,8 @@ public:
     // Makes an object (create_object) in Sim `sim`'s hand, set up by its
     // Init, its main to start; its id.
     std::optional<int16_t> make_in_hand(uint32_t guid, int16_t sim);
+    // The same out of the world: a controller that's never on show.
+    std::optional<int16_t> make_away(uint32_t guid);
     // Runs an object's entry `entry` of its function table (33: "Start
     // Live Mode", which the game runs for every object as a lot is played:
     // a dining chair at a table pushes itself in) to its end, on a scratch
@@ -396,6 +401,10 @@ public:
     // Snap Into for a Sim: into container slot `slot` of `object` (a seat),
     // keeping the way it faces. False when it can't.
     std::function<bool(int16_t sim, int16_t object, int slot)> snap_sim_into;
+    // Whether the player answers the dialogs of the Sim `sim`'s scripts (one
+    // of the family's, with the game's panels up): WaitKind::Food waits for
+    // it. Without it they're answered at once.
+    std::function<bool(int16_t sim)> asks_player;
     // Queues interaction `interaction` (its row in the object's interaction
     // table) of `object` for the Sim `sim` to do next; false if it can't.
     // (continuation: pushed by the Sim's own interaction at its priority,
@@ -450,6 +459,8 @@ public:
     std::vector<int16_t> object_ids;
 
 private:
+    int16_t m_main_starting = 0;         // the object whose main is taking its first step
+    std::set<int16_t> m_posed_by_maker;  // new objects animated before their mains started
     std::vector<std::pair<int16_t, int16_t>> m_left_inside; // left in something taken away, and what that was
     enum class Mode { Check, Plan, Live };
     // What an instruction did: its result, or that it waits (live only) or

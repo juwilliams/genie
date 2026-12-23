@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/family_tree_popup.h"
+#include "app/food_dialog.h"
 #include "app/neighborhood_view.h"
 #include "app/notification_tray.h"
 #include "app/wants_panel.h"
@@ -68,6 +69,10 @@ public:
     bool family_tree_open() const { return m_family_tree && m_family_tree->is_open(); }
     // Opens it for the picked Sim, as the Family Tree button does; false with no Sim picked.
     bool open_family_tree();
+    // The shops' "Buy Food" dialog; like the family tree it takes the mouse
+    // while it's open. Null when the game has none.
+    FoodDialog* food_dialog() { return m_food_dialog.get(); }
+    bool food_dialog_open() const { return m_food_dialog && m_food_dialog->is_open(); }
     // Draws the catalog's pictures: an object's model, or a covering's
     // material, as `size` x `size` RGBA, top row first.
     using Thumbnailer = std::function<bool(const BuyItem& item, int size, std::vector<uint8_t>& rgba)>;
@@ -212,9 +217,10 @@ private:
     std::unique_ptr<ui::View> m_relations, m_career, m_simology, m_rewards;
     // The Relationships panel's Family Tree button's popup.
     std::unique_ptr<FamilyTreePopup> m_family_tree;
+    std::unique_ptr<FoodDialog> m_food_dialog;
     std::unique_ptr<NotificationTray> m_notifications;
     // The tray shows (and takes the mouse) in live mode, as the game's.
-    bool tray_shown() const { return m_notifications && m_loaded && !side_panel() && !family_tree_open(); }
+    bool tray_shown() const { return m_notifications && m_loaded && !side_panel() && !family_tree_open() && !food_dialog_open(); }
     std::function<const FamilyGraph*()> m_family_source;
     std::unique_ptr<ui::View> m_options, m_buy, m_build, m_option_page;
     uint32_t m_option_page_id = 0;

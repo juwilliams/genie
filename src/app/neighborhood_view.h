@@ -321,6 +321,16 @@ public:
         Notice notice;
     };
     std::vector<NoticeEvent> take_notices();
+    // A shop's food dialog a Sim of the family is at, for the HUD to put up:
+    // time stands still until it's answered. (Only once asks_for_food(true)
+    // says there is a panel for it; else what fills the fridge is bought.)
+    struct FoodRequest {
+        int have = 0, unit_cost = 0, delivery = 0, room = 0;
+    };
+    void asks_for_food(bool panel) { m_food_panel = panel; }
+    std::optional<FoodRequest> food_request() const;
+    // The units to buy; negative when cancelled.
+    void answer_food(int units);
     // Puts up one of the game's own (not a script's); returns its script_id.
     int post_notice(Notice notice);
     // The lot's neighbourhood's family trees, for the family tree popup.
@@ -716,6 +726,21 @@ private:
     // Sims (their GUIDs) home from a trip: what they bought comes in with
     // them (lot_residents.cpp), once their lot is open.
     std::vector<uint32_t> m_shopping_home;
+    // Sims (their GUIDs) who come by taxi once the lot is open, and those on
+    // their way: where to stand if the taxi can't bring them.
+    struct Arrival {
+        uint16_t sim = 0;
+        int level = 0;
+        float x = 0, y = 0, z = 0, yaw = 0;
+        double since = 0; // m_animation_time when the taxi was sent for
+        int16_t controller = 0; // the travel controller running it
+    };
+    std::vector<uint32_t> m_to_arrive;
+    std::vector<Arrival> m_arrivals;
+    bool m_food_panel = false; // asks_for_food
+    int16_t m_starting_hidden = 0; // the Sim whose script on something not on show is starting
+    void arrive_by_taxi();
+    void update_arrivals();
     void bring_in_shopping();
     bool hook_notices();
     bool m_notices_hooked = hook_notices(); // after m_vm, which it hooks
@@ -1003,6 +1028,10 @@ private:
     void start_social(Walker& w);
     void adjust_motive(Walker& w, size_t motive, float change);
     Walker* walker_by_id(uint16_t id);
+    // The taxi the Sim is to get out of isn't on the road yet (it sets off a
+    // few ticks after it's made): its Get Out, which waits for a car that moves
+    // to stop, isn't for now.
+    bool taxi_to_come(const Walker& w) const;
     char walker_age(const Walker& w) const;
     uint32_t walker_guid(const Walker& w) const;
     Relationship* relationship(uint32_t from, uint32_t to, bool create);

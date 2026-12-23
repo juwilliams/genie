@@ -217,6 +217,73 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
     return id;
 }
 
+void NeighborhoodView::arrive_by_taxi()
+{
+    // The travel controller's "Sub - Return Home", which the game runs for a
+    // Sim back on its lot, and whose taxi (made for arriving, constant
+    // 0x5306) it makes for a community lot too: the taxi drives up with the
+    // Sim in it, and the Sim gets out.
+    static constexpr uint32_t kTravelController = 0xAD522EB2;
+    constexpr uint16_t kReturnHome = 0x2005;
+    const std::vector<uint32_t> sims = std::move(m_to_arrive);
+    m_to_arrive.clear();
+    for (const uint32_t guid : sims) {
+        const auto w = std::find_if(m_walkers.begin(), m_walkers.end(), [&](const Walker& x) {
+            const auto o = m_vm_objects.find(static_cast<int16_t>(x.object_id));
+            return x.object_id && o != m_vm_objects.end() && o->second.guid == guid;
+        });
+        if (w == m_walkers.end()) continue;
+        const auto controller = m_vm.make_away(kTravelController);
+        if (!controller) return;
+        // Only its one script: its main sends a taxi to take a Sim away.
+        std::erase(m_vm.pending_mains, *controller);
+        log::info("Sim {} arrives by taxi", w->object_id);
+        m_arrivals.push_back({w->object_id, w->level, w->x, w->y, w->z, w->yaw, m_animation_time, *controller});
+        place_walker(*w, SimAntics::Put::Away, 0);
+        Walker::Queued arrive;
+        arrive.object = SIZE_MAX;
+        arrive.hidden = *controller;
+        arrive.action = "Arrive";
+        arrive.tree = kReturnHome;
+        arrive.autonomous = true;
+        start_queued(*w, std::move(arrive));
+    }
+}
+
+bool NeighborhoodView::taxi_to_come(const Walker& w) const
+{
+    constexpr double kPatience = 10; // seconds: then it's left to the script
+    const auto a = std::find_if(m_arrivals.begin(), m_arrivals.end(), [&](const Arrival& x) { return x.sim == w.object_id; });
+    if (a == m_arrivals.end() || !w.queued || !w.queued->hidden || m_animation_time - a->since > kPatience) return false;
+    return !m_script_pickables.contains(w.queued->hidden);
+}
+
+void NeighborhoodView::update_arrivals()
+{
+    std::erase_if(m_arrivals, [&](const Arrival& a) {
+        Walker* w = walker_by_id(a.sim);
+        if (m_selected < 0) return true;
+        if (!w) {
+            m_vm.take_away(a.controller);
+            return true;
+        }
+        if (w->activity || w->suspended) return false; // on its way still
+        if (w->away) {
+            // No way in for a taxi: the Sim is just there.
+            log::info("Sim {} couldn't be brought by taxi", a.sim);
+            leave_seat(*w);
+            w->seat_pose = nullptr;
+            w->away = false;
+            w->level = a.level;
+            w->x = a.x, w->y = a.y, w->z = a.z, w->yaw = a.yaw;
+            place_walker(*w);
+            show_walkers();
+        }
+        m_vm.take_away(a.controller);
+        return true;
+    });
+}
+
 void NeighborhoodView::bring_in_shopping()
 {
     // The game has a Sim home from shopping carry it in: the lot's
@@ -309,6 +376,7 @@ bool NeighborhoodView::place_walker(Walker& w, SimAntics::Put how, int16_t ref)
     w.path.clear();
     w.next = 0;
     w.away = false;
+    place_walker(w); // drawn there at once: a clerk stands waiting, not walking
     show_walkers();
     log::debug("Sim {} placed at ({:.1f}, {:.1f}) by {}", w.object_id, w.x, w.y, ref);
     return true;

@@ -1,4 +1,4 @@
-add_executable(genie_tests test_main.cpp test_config.cpp test_content.cpp test_ui_script.cpp test_textures.cpp test_scenegraph.cpp test_live.cpp test_simantics.cpp test_audio.cpp test_camera.cpp test_install.cpp test_cas.cpp test_render.cpp test_reia.cpp test_pie_menu.cpp test_build.cpp test_ambience.cpp test_options.cpp test_cursors.cpp test_action_queue.cpp test_wants.cpp test_empty_lots.cpp test_hood_decorations.cpp test_effects.cpp test_family_ties.cpp test_notifications.cpp)
+add_executable(genie_tests test_main.cpp test_config.cpp test_content.cpp test_ui_script.cpp test_textures.cpp test_scenegraph.cpp test_live.cpp test_simantics.cpp test_audio.cpp test_camera.cpp test_install.cpp test_cas.cpp test_render.cpp test_reia.cpp test_pie_menu.cpp test_build.cpp test_ambience.cpp test_options.cpp test_cursors.cpp test_action_queue.cpp test_wants.cpp test_empty_lots.cpp test_hood_decorations.cpp test_effects.cpp test_family_ties.cpp test_notifications.cpp test_food_dialog.cpp)
 target_link_libraries(genie_tests PRIVATE genie::core)
 add_test(NAME genie_tests COMMAND genie_tests)
 

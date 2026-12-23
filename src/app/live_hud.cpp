@@ -451,6 +451,13 @@ bool LiveHud::load(std::string& error)
         log::warn("Family tree unavailable: {}", tree_error);
         m_family_tree.reset();
     }
+    // The food dialog; without it shops sell what fills the fridge.
+    m_food_dialog = std::make_unique<FoodDialog>(m_renderer, m_resources, m_font, m_styles, m_language);
+    m_food_dialog->set_sound_handler(m_sound);
+    if (std::string food_error; !m_food_dialog->load(food_error)) {
+        log::warn("Buy Food dialog unavailable: {}", food_error);
+        m_food_dialog.reset();
+    }
     // The notification tray; without it notices are dropped.
     m_notifications = std::make_unique<NotificationTray>(m_renderer, m_resources, m_font, m_styles, m_language);
     m_notifications->set_sound_handler(m_sound);
@@ -1401,6 +1408,7 @@ void LiveHud::draw(int width, int height)
     if (m_wants_panel && !side_panel() && m_info.sim) m_wants_panel->draw_card(width, height);
     // The family tree popup, over the rest.
     if (family_tree_open()) m_family_tree->draw(width, height);
+    if (food_dialog_open()) m_food_dialog->draw(width, height);
     // The tooltip of the button under the mouse.
     const std::string tip = tooltip();
     if (!tip.empty() && m_font) {
@@ -1551,6 +1559,10 @@ bool LiveHud::mouse_move(float x, float y)
     if (!m_loaded) return false;
     m_mouse_x = x;
     m_mouse_y = y;
+    if (food_dialog_open()) {
+        m_food_dialog->mouse_move(x, y);
+        return true;
+    }
     if (family_tree_open()) {
         m_family_tree->mouse_move(x, y);
         return true;
@@ -1589,6 +1601,10 @@ std::optional<std::pair<bool, size_t>> LiveHud::want_slot_at(float x, float y) c
 bool LiveHud::mouse_down(float x, float y)
 {
     if (!m_loaded) return false;
+    if (food_dialog_open()) {
+        m_food_dialog->mouse_down(x, y);
+        return true;
+    }
     if (family_tree_open()) {
         m_family_tree->mouse_down(x, y);
         return true;
@@ -1623,6 +1639,10 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
 {
     using C = NeighborhoodView::HudCommand;
     if (!m_loaded) return false;
+    if (food_dialog_open()) {
+        m_food_dialog->mouse_up(x, y);
+        return true;
+    }
     if (family_tree_open()) {
         m_family_tree->mouse_up(x, y);
         return true;
@@ -1773,6 +1793,7 @@ bool LiveHud::mouse_up(float x, float y, std::optional<NeighborhoodView::HudComm
 
 std::string LiveHud::tooltip() const
 {
+    if (food_dialog_open()) return m_food_dialog->tooltip();
     if (family_tree_open()) return m_family_tree->tooltip();
     // An action in the queue: its name.
     if (m_queue_hover >= 0 && static_cast<size_t>(m_queue_hover) < m_info.queue.size()) return m_info.queue[static_cast<size_t>(m_queue_hover)].name;

@@ -310,6 +310,12 @@ void NeighborhoodView::start_live_mode(const LotRecord& lot)
         if (m_vm.run_named(id, "Sub - Update Function Scores") || m_vm.run_named(id, "Sub - Update Function Score")) ++scored;
     }
     if (scored) log::debug("{} objects set their function scores", scored);
+    // A shop's register brings its clerk as its main script starts. Without
+    // it there was nobody behind the counter until a Sim came to pay.
+    for (const int16_t id : ids) {
+        const VmObject& o = m_vm_objects[id];
+        if (o.private_group && m_behaviors.find_by_name(o.private_group, "CT - Create Clerk")) m_vm.pending_mains.push_back(id);
+    }
     // A chair's pose isn't saved, so it's drawn as its model rests: pulled
     // out. Its scripts' record (semi-attribute 11: 0 out, 2 in) is made to
     // match, so one saved pushed in at a table pushes itself in again, with
@@ -1512,7 +1518,10 @@ void NeighborhoodView::start_trip(int16_t sim)
         log::info("{} goes home from {}", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
         const int32_t home = m_trip->home;
         const auto funds = m_lot_funds;
-        for (const MovingSim& s : m_trip->sims) m_shopping_home.push_back(s.guid);
+        for (const MovingSim& s : m_trip->sims) {
+            m_shopping_home.push_back(s.guid);
+            m_to_arrive.push_back(s.guid);
+        }
         leave_lot();
         end_trip_visit();
         m_trip.reset();
@@ -1574,7 +1583,10 @@ void NeighborhoodView::select_lot(int index)
             m_trip.reset();
         } else if (to.community && to.id != m_trip->at) {
             end_trip_visit();
-            if (move_in_family(to.id, m_trip->sims) > 0) m_trip->at = to.id;
+            if (move_in_family(to.id, m_trip->sims) > 0) {
+                m_trip->at = to.id;
+                for (const MovingSim& s : m_trip->sims) m_to_arrive.push_back(s.guid);
+            }
         }
     }
     if (m_selected < 0) m_saved_camera = m_rig.goal();
@@ -3019,16 +3031,23 @@ void NeighborhoodView::update(double dt)
     // Time runs in live mode only (a lot is open).
     // (The animation lab can hold time still, step it or slow it.)
     lab_update();
-    const double sim_dt = lab_time_step(m_selected >= 0 ? m_clock.advance(dt) : 0.0);
+    // (And it stands still while the player is asked something.)
+    const bool asked = food_request().has_value();
+    const double sim_dt = lab_time_step(m_selected >= 0 && !asked ? m_clock.advance(dt) : 0.0);
+    const double minutes = m_selected >= 0 && !asked ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0;
     sweep_update(sim_dt);
     // A lot has the game's day and night; the neighbourhood has its own light.
     m_lighting = m_selected >= 0 ? gfx::lighting_at(m_clock.hour()) : gfx::neighborhood_lighting();
     move_walkers(sim_dt);
-    advance_activities(sim_dt, m_selected >= 0 ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0);
+    advance_activities(sim_dt, minutes);
     update_script_graphics();
-    update_wants(m_selected >= 0 ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0);
+    update_wants(minutes);
+    // (Before the queues are run: its Get Out, queued as it starts, comes
+    // before the script goes on, or that would send another taxi.)
+    if (!m_to_arrive.empty() && m_selected >= 0 && !m_walkers.empty()) arrive_by_taxi();
     run_action_queues();
-    if (!m_shopping_home.empty() && m_selected >= 0 && !m_walkers.empty()) bring_in_shopping();
+    update_arrivals();
+    if (!m_shopping_home.empty() && m_arrivals.empty() && m_selected >= 0 && !m_walkers.empty()) bring_in_shopping();
     if (m_trip_leaving) {
         const int16_t sim = *m_trip_leaving;
         m_trip_leaving.reset();
@@ -3952,7 +3971,9 @@ void NeighborhoodView::start_activity(Walker& w)
     if (me->second.person_data.size() > kCurrentObject) me->second.person_data[kCurrentObject] = owner_copy.id;
     const std::vector<int16_t> args = std::move(w.pending_args);
     w.pending_args.clear();
+    m_starting_hidden = shown ? 0 : me->first;
     SimAntics::Thread thread = m_vm.start(tree, me->second, owner_copy, owner_copy.id, args);
+    m_starting_hidden = 0;
     // (A few hand-overs in a row at most: scripts that hand back and forth stop.)
     static int handing_over = 0;
     if (thread.done && thread.animations == 0 && thread.error.empty() && w.queued && handing_over < 4) {
@@ -4820,6 +4841,10 @@ void NeighborhoodView::set_up_script_hooks()
         }
     };
     m_vm.create_neighbor = [this](int16_t neighbor) { return add_neighbor_sim(neighbor); };
+    m_vm.asks_player = [this](int16_t id) {
+        const Walker* w = walker_by_id(id);
+        return m_food_panel && w && w->household;
+    };
     m_vm.alter_budget = [this](int amount, bool add, bool test_only, int type) -> std::optional<bool> {
         if (!m_lot_funds) return std::nullopt;
         if (!add && *m_lot_funds < amount) return false;
@@ -4959,8 +4984,10 @@ void NeighborhoodView::set_up_script_hooks()
         q.autonomous = true; // not the player's: shown in the queue as the Sim's own
         // Pushed by an interaction on something not on show, for the same
         // Sim: that one waits for it, first.
-        q.continuation = continuation && who->activity && who->activity->object == SIZE_MAX && who->activity->thread &&
-            !who->activity->thread->done && !who->suspended;
+        // (It may do so as it starts, before it's the Sim's activity.)
+        const bool from_hidden = m_starting_hidden == sim ||
+            (who->activity && who->activity->object == SIZE_MAX && who->activity->thread && !who->activity->thread->done);
+        q.continuation = continuation && from_hidden && !who->suspended;
         if (q.continuation) {
             if (who->queued) who->later.push_front(std::move(*who->queued));
             who->queued = std::move(q);
@@ -5113,6 +5140,33 @@ void NeighborhoodView::set_up_script_hooks()
     };
 }
 
+std::optional<NeighborhoodView::FoodRequest> NeighborhoodView::food_request() const
+{
+    if (m_selected < 0) return std::nullopt;
+    for (const Walker& w : m_walkers) {
+        if (!w.activity || !w.activity->thread || w.activity->thread->done) continue;
+        const SimAntics::Wait& wait = w.activity->thread->wait;
+        if (wait.kind == SimAntics::WaitKind::Food) return FoodRequest{wait.food[0], wait.food[1], wait.food[2], wait.food[3]};
+    }
+    return std::nullopt;
+}
+
+void NeighborhoodView::answer_food(int units)
+{
+    for (Walker& w : m_walkers) {
+        if (!w.activity || !w.activity->thread || w.activity->thread->done) continue;
+        SimAntics::Thread& t = *w.activity->thread;
+        if (t.wait.kind != SimAntics::WaitKind::Food) continue;
+        if (auto me = m_vm_objects.find(t.me); me != m_vm_objects.end() && !me->second.temps.empty()) {
+            me->second.temps[0] = static_cast<int16_t>(std::clamp(units, 0, 32767));
+        }
+        log::info("{}: {}", w.activity->name, units < 0 ? "no food bought" : std::format("{} units of food", units));
+        m_vm.finish_wait(t, units >= 0);
+        follow_script(w);
+        return;
+    }
+}
+
 void NeighborhoodView::follow_script(Walker& w)
 {
     constexpr double kTicksPerSecond = 30.0;
@@ -5162,6 +5216,7 @@ void NeighborhoodView::follow_script(Walker& w)
                 return;
             }
             break;
+        case SimAntics::WaitKind::Food: return; // until answer_food
         case SimAntics::WaitKind::None: break;
         }
         m_vm.finish_wait(t, !(t.wait.kind == SimAntics::WaitKind::Route && a.no_route));
@@ -6276,6 +6331,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
                 follow_script(w);
                 continue;
             }
+            if (t.wait.kind == SimAntics::WaitKind::Food) continue; // until answer_food
             if (a.wait_left > 0) {
                 a.wait_left -= dt;
                 if (a.wait_left > 0) continue;
