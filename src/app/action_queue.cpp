@@ -7,17 +7,34 @@
 
 #include "core/log.h"
 
+#include <unordered_map>
+
 namespace genie {
 
 bool NeighborhoodView::busy(const Walker& w) const
 {
-    return w.activity || w.walking() || w.face || w.pending_tree != 0 || w.social_with != 0 || w.queued;
+    return w.activity || w.suspended || w.walking() || w.face || w.pending_tree != 0 || w.social_with != 0 || w.queued;
 }
 
 void NeighborhoodView::start_queued(Walker& w, Walker::Queued action)
 {
     w.autonomous = action.autonomous;
     w.cancelling = false;
+    if (action.hidden) {
+        // Nothing to walk to: its script starts here (and takes the Sim
+        // where it goes).
+        if (w.activity) end_activity(w);
+        w.path.clear();
+        w.next = 0;
+        w.face = false;
+        w.action = action.action;
+        w.pending_tree = action.tree;
+        w.pending_args = std::move(action.args);
+        w.pending_object = SIZE_MAX;
+        w.pending_hidden = action.hidden;
+        start_activity(w);
+        return;
+    }
     if (action.sim) approach_sim(w, action.sim, action.action);
     else if (action.walk) walk_to(w, action.level, action.x, action.y);
     else go_to_object(action.object, action.action, action.tree, static_cast<int>(&w - m_walkers.data()), std::move(action.args));
@@ -77,16 +94,90 @@ void NeighborhoodView::wind_down(Walker& w)
 void NeighborhoodView::run_action_queues()
 {
     for (Walker& w : m_walkers) {
+        // What an interaction pushed for the Sim to do first: it waits,
+        // and the Sim does that now.
+        if (w.activity && !w.suspended && w.queued && w.queued->continuation) {
+            log::info("{}: waits for {}", w.activity->name, w.queued->action);
+            w.suspended = std::move(w.activity);
+            w.activity.reset();
+            Walker::Queued next = std::move(*w.queued);
+            w.queued.reset();
+            start_queued(w, std::move(next));
+            continue;
+        }
+        // Done (or it couldn't be): the interaction that waited goes on,
+        // the Sim staying as that left it (in its seat).
+        const bool child_done = !w.activity || (w.activity->thread && w.activity->thread->done && w.activity->holding);
+        if (w.suspended && child_done && !w.walking() && !w.face && w.pending_tree == 0 && !w.queued) {
+            Activity parent = std::move(*w.suspended);
+            w.suspended.reset();
+            if (w.activity) {
+                Activity& pose = *w.activity;
+                pose.thread = std::move(parent.thread);
+                pose.name = parent.name;
+                pose.tree = parent.tree;
+                pose.object = parent.object;
+                pose.instance = parent.instance;
+                pose.wait_left = parent.wait_left;
+                pose.animation_wait = false;
+                pose.routing = false;
+                pose.no_route = false;
+                w.action = parent.name;
+            } else {
+                w.activity = std::move(parent);
+                w.action = w.activity->name;
+            }
+            log::info("{}: goes on", w.activity->name);
+        }
         if (!w.activity) w.cancelling = false;
         // Something waits: what the Sim is doing ends at its next chance
         // rather than going on (sitting, idling) for ever.
         if (w.activity && !w.later.empty()) wind_down(w);
+        // What a script queued for a Sim doing nothing (an oven calling back
+        // the Sim who left a pastry baking): started now. It waited for an
+        // activity to end that never came, and the pastry burned.
+        if (!w.activity && w.queued && !w.walking() && !w.face && w.pending_tree == 0 && w.social_with == 0) {
+            Walker::Queued next = std::move(*w.queued);
+            w.queued.reset();
+            start_queued(w, std::move(next));
+            continue;
+        }
         if (busy(w)) continue;
         w.autonomous = false;
         if (w.later.empty()) continue;
         Walker::Queued next = std::move(w.later.front());
         w.later.pop_front();
         start_queued(w, std::move(next));
+    }
+    count_uses();
+}
+
+void NeighborhoodView::count_uses()
+{
+    constexpr size_t kUseCount = 62;
+    std::unordered_map<int16_t, int16_t> uses;
+    if (m_selected >= 0) {
+        const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+        for (const Walker& w : m_walkers) {
+            size_t at = SIZE_MAX;
+            // (A Sim its script left where it is, in a seat, isn't using it
+            // any more: a taxi's rider, once in.)
+            if (w.activity) at = w.activity->thread && w.activity->thread->done ? SIZE_MAX : w.activity->object;
+            else if (w.pending_tree != 0) at = w.pending_object;
+            if (at < pickables.size()) ++uses[static_cast<int16_t>(pickables[at].object_id)];
+            else if (!w.activity && w.pending_tree != 0 && w.pending_hidden) ++uses[w.pending_hidden];
+        }
+    }
+    for (const int16_t id : m_used_objects) {
+        auto o = m_vm_objects.find(id);
+        if (o != m_vm_objects.end() && o->second.data.size() > kUseCount && !uses.count(id)) o->second.data[kUseCount] = 0;
+    }
+    m_used_objects.clear();
+    for (const auto& [id, n] : uses) {
+        auto o = m_vm_objects.find(id);
+        if (o == m_vm_objects.end() || o->second.person || o->second.data.size() <= kUseCount) continue;
+        o->second.data[kUseCount] = n;
+        m_used_objects.push_back(id);
     }
 }
 

@@ -87,6 +87,8 @@ public:
 
     // Leaves the lot view if one is open. Returns false if there was nothing to leave.
     bool on_escape();
+    // Back to the neighbourhood from the open lot; false if none is open.
+    bool leave_lot();
     // Text for the on-screen label: the lot under the cursor or the open lot.
     std::string status_text() const;
     bool in_lot_view() const { return m_selected >= 0; }
@@ -150,6 +152,9 @@ public:
     // (later calls are ignored). Returns how many Sims were placed (those
     // without a body are left out).
     size_t move_in_family(int32_t lot, const std::vector<MovingSim>& sims);
+    // A neighbor brought onto the open lot by a script (lot_residents.cpp):
+    // its Sim, out of sight until placed. Its object id.
+    std::optional<int16_t> add_neighbor_sim(int16_t neighbor);
     // A new empty lot from the Lots & Houses bin (lot_placement.cpp): while
     // an `a` x `b` lot (as the bin names it; 0 x 0 for none) is carried, its
     // footprint follows the mouse over the neighborhood, green where it can
@@ -212,7 +217,8 @@ public:
     // not) and give its voice (0 for none), stop a voice, and whether a
     // voice still plays.
     struct ScriptSounds {
-        std::function<int(const std::string& name, float volume, float pan, bool loop)> play;
+        // level: the player's skill (0 to 10) for sounds that go by it, else -1.
+        std::function<int(const std::string& name, float volume, float pan, bool loop, int level)> play;
         std::function<void(int voice)> stop;
         std::function<bool(int voice)> playing;
     };
@@ -411,6 +417,7 @@ private:
         // The GUIDs of the household living there (its family record's
         // members): its Sims are the ones the player picks and plays.
         std::vector<uint32_t> household;
+        bool community = false;
     };
     void load_lot_contents(const LotRecord& lot);
     // Floors, walls (with holes for `openings`) and roofs, as models for each
@@ -658,6 +665,9 @@ private:
     std::unordered_map<uint32_t, uint16_t> m_neighbor_ids;
     std::unordered_map<uint16_t, std::vector<std::pair<uint16_t, Relationship>>> m_relationships;
     std::unordered_map<uint32_t, std::filesystem::path> m_hood_characters;
+    // Each neighbor's template GUID (what an NPC was made from), read from
+    // its character file when a script first asks.
+    std::unordered_map<uint32_t, uint32_t> m_neighbor_templates;
     FamilyGraph m_family_graph;
     // A career's job at one level, by (career GUID << 8 | level).
     std::optional<HudInfo::Job> job(uint32_t career, int level, bool female) const;
@@ -679,6 +689,26 @@ private:
     int script_notice(const SimAntics::Notification& n);
     std::string fill_notice_tokens(const SimAntics::Notification& n);
     std::string notice_name(int16_t object, bool full = false);
+    // A trip by taxi: who's going, from which lot, and the community lot
+    // they're at (0 while the player picks one).
+    struct Trip {
+        int32_t home = 0;
+        int32_t at = 0;
+        std::vector<MovingSim> sims;
+        std::string names;
+        // The family's money and record, as they go: what's spent on the
+        // trip comes off it, and is what they have when they're home.
+        std::optional<int64_t> funds;
+        std::optional<uint32_t> family;
+    };
+    std::optional<Trip> m_trip;
+    std::optional<int16_t> m_trip_leaving; // a Sim set off: the lot closes once this update is done
+    void start_trip(int16_t sim);
+    void end_trip_visit(); // the visitors leave the community lot (closed by then)
+    // Sims (their GUIDs) home from a trip: what they bought comes in with
+    // them (lot_residents.cpp), once their lot is open.
+    std::vector<uint32_t> m_shopping_home;
+    void bring_in_shopping();
     bool hook_notices();
     bool m_notices_hooked = hook_notices(); // after m_vm, which it hooks
     void start_live_mode(const LotRecord& lot);
@@ -827,6 +857,7 @@ private:
         double elapsed = 0;          // seconds since it started
         double since_interrupted = 0;
         bool getting_out = false;    // after a script that left the Sim seated (or lying down): getting up
+        double after_end = 0;        // seconds seated since its script ended
         bool routing = false;        // walking to (or turning at) a spot the script asked for
         bool no_route = false;       // the last spot the script asked for couldn't be reached
         // The get-in that seated the Sim (or laid it down), while it's there.
@@ -882,6 +913,7 @@ private:
         int level = 0;
         uint16_t object_id = 0; // the Sim's id on the lot
         bool household = true;  // one of the lot's family, so it can be picked
+        bool away = false;      // out of the world: made by a script and not yet placed
         // How it holds what it carries (a plate held out flat): an arm pose
         // a script set, kept on the Sim's walk and stance while it holds something.
         std::shared_ptr<const Animation> carry;
@@ -901,8 +933,11 @@ private:
         // The interaction to start on arriving (pending_tree 0: none).
         uint16_t pending_tree = 0;
         size_t pending_object = 0;
+        int16_t pending_hidden = 0; // or an object not on show (pending_object SIZE_MAX)
         std::vector<int16_t> pending_args; // its action script's arguments
         std::optional<Activity> activity;
+        // An interaction waiting for one it pushed (a trip, for the Sim to get in).
+        std::optional<Activity> suspended;
         // What to do once the interaction being done has wound down.
         struct Queued {
             bool walk = false; // to a spot, else to an object
@@ -914,6 +949,8 @@ private:
             float x = 0, y = 0;
             bool autonomous = false; // free will (or a script's) rather than the player's
             uint16_t sim = 0;        // a social with this Sim (its id on the lot), `action` naming it
+            int16_t hidden = 0;      // on this object, which isn't on show (`object` unused)
+            bool continuation = false; // what's going on now waits for it
         };
         std::optional<Queued> queued;
         // The rest of the action queue (action_queue.cpp): done in turn once
@@ -923,8 +960,12 @@ private:
         bool cancelling = false; // what it's doing now was cancelled: winding down
         uint16_t social_with = 0; // on its way to a social (`action`) with this Sim
     };
+    // A Sim placed by a script: out of the world, or stood on the free tile
+    // nearest what it's placed by, facing it.
+    bool place_walker(Walker& w, SimAntics::Put how, int16_t ref);
     LotWalkMap m_walk_map;
     std::vector<Walker> m_walkers;
+    static constexpr size_t kBroughtSims = 16; // room kept for Sims scripts bring onto the lot
     int m_selected_sim = -1; // index into m_walkers
     void set_up_walkers(const LotRecord& lot);
     void move_walkers(double dt);
@@ -970,6 +1011,7 @@ private:
     void wind_down(Walker& w);
     // Starts the next queued action of each Sim that's free; once a frame.
     void run_action_queues();
+    void count_uses();
     // Cancels the picked Sim's queued action `index` (0: what it's doing now).
     void cancel_action(size_t index);
     std::vector<HudInfo::Action> action_queue(const Walker& w) const;
@@ -1037,7 +1079,14 @@ private:
     void place_contents(int16_t id, const gfx::Mat4& local, int level, int depth = 0);
     // Parts of multi-tile objects the lot didn't save, made up for scripts: the saved part each goes with.
     std::unordered_map<int16_t, int16_t> m_virtual_parts;
+    std::vector<int16_t> m_used_objects; // whose use count (object data 62) was last set above 0
     bool place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot = 0);
+    // Shows (or moves) a script's object at `local` on `level`.
+    // `shadows`: its drop shadow, only on the floor. On a table or a counter
+    // (and in a hand, place_held_objects) the shadow, pulled toward the
+    // camera to lie over the floor, was drawn over the object itself (a
+    // plate's middle went dark).
+    bool show_script_object_at(int16_t id, const gfx::Mat4& local, int level, bool shadows = true);
     void hide_script_object(int16_t id);
     void forget_script_objects();
     // A lot object a script moves (a newspaper picked up, a cup left out):
@@ -1055,6 +1104,15 @@ private:
     std::string script_object_model(const VmObject& o);
     int16_t m_next_script_object = 32000;
     const Pickable* pickable_of(int16_t object_id) const;
+    // The drawn object a part of a multi-tile object is shown by: the part
+    // itself, else a drawn part of the same object (the far end of a dining
+    // table isn't drawn; the near end's model has both ends' slots), with
+    // how many tiles along that part's own axes the asked-for part is.
+    struct DrawnPart {
+        const Pickable* pickable = nullptr;
+        int dx = 0, dy = 0;
+    };
+    std::optional<DrawnPart> drawn_part(int16_t object_id, int32_t lot);
     // Where a container slot of an object is on the lot (its model's bone
     // for the slot, else the object's own place); nullopt if it isn't on show.
     std::optional<std::array<float, 2>> slot_place(int16_t object, int slot);
@@ -1272,6 +1330,13 @@ private:
     std::unordered_map<std::string, int> m_script_voices; // "<object id>:<sound>": its voice
     // A script's sound on an object started (again, unless it still plays) or stopped.
     void script_sound(int16_t object, bool start, const std::string& name);
+    // A Sim's voice: the game's "vox_..." sounds come in one for each age,
+    // gender and voice ("vox_..A_afb"; children "_ca", toddlers "_p", babies
+    // "_b"); other names are left as they are.
+    std::string voiced(const std::string& sound, uint16_t object_id) const;
+    // A Sim's level (0 to 10) in the skill the object it's using trains (a
+    // piano's Creativity), or -1: a piano plays the piece for it.
+    int skill_level_at_object(int16_t sim) const;
     void stop_script_sounds();
     // A click in the lot view: picks a Sim, or sends the picked one to the
     // clicked spot. False when the click did neither.
@@ -1414,6 +1479,11 @@ private:
     // it was last posed; an object's, as its model has it. The instance
     // itself when there's no such bone.
     gfx::Mat4 bone_world(size_t instance, const std::string& bone);
+    // The model of a lot object's instance; null for others.
+    std::shared_ptr<const Model> lot_model(size_t instance);
+    // The slot a lot object's model puts an effect at (its "EffectsList":
+    // a fireplace's flames in its firebox); empty if it names none.
+    std::string effect_slot(size_t instance, const std::string& effect);
     // The model to show for a decoration under the mouse: an effect's
     // marker (its own meshes are left out where it's placed).
     int decoration_ghost_model(const std::string& cres_name);

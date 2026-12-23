@@ -510,7 +510,7 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
             if (is_blended != blended) continue;
             if (inst.ground_only && !p.depth_bias) continue;
             if (p.night_only && m_night < 0.01f) continue;
-            if (p.shadow && !m_show_shadows) continue;
+            if (p.shadow && (!m_show_shadows || !inst.shadows)) continue;
             if (!world_set) {
                 gl::UniformMatrix4fv(m_u_world, 1, gl::FALSE_, inst.world.m);
                 set1(st.highlight, inst.highlight, m_u_highlight);

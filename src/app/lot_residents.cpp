@@ -10,6 +10,7 @@
 
 #include "app/neighborhood_view.h"
 
+#include "content/neighborhood_households.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -122,6 +123,195 @@ size_t NeighborhoodView::move_in_family(int32_t lot_id, const std::vector<Moving
     }
     log::info("{} of {} Sims move into lot {}", placed.size(), sims.size(), lot_id);
     return placed.size();
+}
+
+std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
+{
+    // A townie the scripts bring onto the open lot (the shop's clerk, made
+    // "out of world" and then placed by the register): built from its
+    // character file like any Sim, out of sight until it's placed, and a
+    // person object for the scripts with its saved person data.
+    if (m_selected < 0) return std::nullopt;
+    uint32_t guid = 0;
+    for (const auto& [g, n] : m_neighbor_ids) {
+        if (n == static_cast<uint16_t>(neighbor)) guid = g;
+    }
+    if (!guid) return std::nullopt;
+    for (const auto& [id, o] : m_vm_objects) {
+        if (o.person && o.guid == guid) return id; // already here
+    }
+    const auto character = m_hood_characters.find(guid);
+    if (character == m_hood_characters.end()) return std::nullopt;
+    // (Made while the walkers are gone through: room was kept for it.)
+    if (m_walkers.size() >= m_walkers.capacity()) {
+        log::warn("Neighbor {} can't come onto the lot: too many Sims brought already", neighbor);
+        return std::nullopt;
+    }
+    const int model = sim_model_id(character->second);
+    if (model < 0 || !m_animated_sims.contains(model)) {
+        log::warn("Neighbor {} can't come onto the lot: no body could be built", neighbor);
+        return std::nullopt;
+    }
+    // The person object: as the lot's other Sims are (their scripts,
+    // tables and definition), with its own GUID and person data.
+    const VmObject* like = nullptr;
+    for (const auto& [id, o] : m_vm_objects) {
+        if (o.person) {
+            like = &o;
+            break;
+        }
+    }
+    if (!like) return std::nullopt;
+    while (m_vm_objects.count(m_next_script_object)) --m_next_script_object;
+    VmObject o;
+    o.id = m_next_script_object--;
+    o.guid = guid;
+    o.person = true;
+    o.definition = like->definition;
+    o.private_group = like->private_group;
+    o.semi_group = like->semi_group;
+    o.definition_instance = like->definition_instance;
+    o.data.assign(like->data.size(), 0);
+    constexpr size_t kObjectId = 11;
+    if (o.data.size() > kObjectId) o.data[kObjectId] = o.id;
+    if (auto people = m_person_data.find(m_hood_folder); people != m_person_data.end()) {
+        if (auto p = people->second.find(guid); p != people->second.end()) o.person_data = p->second;
+    }
+    if (o.person_data.size() < 256) o.person_data.resize(256, 0);
+    // Rested and fed, as one arriving for work.
+    o.motives = {};
+    for (int m : {5, 6, 7, 8, 9, 13, 14, 15}) o.motives[static_cast<size_t>(m)] = 70;
+    o.motives[3] = 70;
+    o.motives_known = true;
+    const int16_t id = o.id;
+    m_vm_objects.emplace(id, std::move(o));
+
+    // Drawn with the lot's contents, hidden until it's placed.
+    const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
+    auto& contents = m_lot_contents[lot.id];
+    const size_t offset = contents.size();
+    const size_t at = m_lot_contents_start + offset;
+    gfx::ModelInstance instance{model, m_lot_world};
+    instance.visible = false;
+    contents.push_back(instance);
+    m_instances.insert(m_instances.begin() + static_cast<std::ptrdiff_t>(std::min(at, m_instances.size())), instance);
+    if (m_plumbob_instance != SIZE_MAX && m_plumbob_instance >= at) ++m_plumbob_instance;
+    auto& levels = m_lot_levels[lot.id];
+    if (levels.content_level.size() < contents.size()) levels.content_level.resize(contents.size(), -1);
+    if (levels.content_spots.size() < contents.size()) levels.content_spots.resize(contents.size());
+    m_lot_sim_ids[lot.id][offset] = static_cast<uint16_t>(id);
+    m_lot_sim_files[lot.id][offset] = character->second;
+    Walker w;
+    w.instance = at;
+    w.model = model;
+    w.object_id = static_cast<uint16_t>(id);
+    w.household = false;
+    w.away = true;
+    w.character = character->second;
+    w.motives = m_vm_objects[id].motives;
+    w.motives_known = true;
+    m_walkers.push_back(std::move(w));
+    std::string name = character->second.stem().string();
+    if (auto card = load_sim_card(character->second, 1)) name = card->first_name + " " + card->last_name;
+    log::info("{} comes onto the lot for the scripts as object {}", name, id);
+    return id;
+}
+
+void NeighborhoodView::bring_in_shopping()
+{
+    // The game has a Sim home from shopping carry it in: the lot's
+    // transport controller's "Put Away" makes the basket the shop put away
+    // as the family's shopping (an inventory token) again, in the Sim's
+    // hand, and has the Sim put it away (the basket's own "Put Away": into
+    // the fridge). Sims here come home without the taxi's arrival, so it's
+    // done for them, with the basket's own scripts.
+    // (The basket's "Add to Inventory" puts it away in the shopper's own
+    // inventory, 0x0F, by its neighbor id.)
+    static constexpr uint32_t kBasket = 0x0C84B6F7;
+    constexpr int kShopperInventory = 0x0F;
+    constexpr size_t kNeighborId = 31, kPutAway = 0;
+    const std::vector<uint32_t> home = std::move(m_shopping_home);
+    m_shopping_home.clear();
+    for (const uint32_t guid : home) {
+        int16_t sim = 0;
+        for (const auto& [id, o] : m_vm_objects) {
+            if (o.person && o.guid == guid) sim = id;
+        }
+        const auto me = m_vm_objects.find(sim);
+        if (!sim || me == m_vm_objects.end() || me->second.person_data.size() <= kNeighborId) continue;
+        for (auto& [object, attributes] : m_vm.take_objects(kShopperInventory, me->second.person_data[kNeighborId], kBasket)) {
+            if (object != kBasket) continue;
+            const auto basket = m_vm.make_in_hand(object, sim);
+            if (!basket) continue;
+            if (auto b = m_vm_objects.find(*basket); b != m_vm_objects.end()) b->second.attributes = attributes;
+            log::info("Sim {} brings home groceries ({} food units)", sim, attributes.empty() ? 0 : attributes[0]);
+            if (m_vm.push_interaction) m_vm.push_interaction(sim, *basket, static_cast<int>(kPutAway), false);
+        }
+    }
+}
+
+bool NeighborhoodView::place_walker(Walker& w, SimAntics::Put how, int16_t ref)
+{
+    using Put = SimAntics::Put;
+    if (how == Put::Away) {
+        w.away = true;
+        w.path.clear();
+        w.next = 0;
+        show_walkers();
+        return true;
+    }
+    const auto by = m_vm.where ? m_vm.where(ref) : std::nullopt;
+    if (!by) return false;
+    const int level = by->level, cx = static_cast<int>(std::floor(by->x)), cy = static_cast<int>(std::floor(by->y));
+    const int width = static_cast<int>(m_walk_map.width()), height = static_cast<int>(m_walk_map.height());
+    const auto inside = [&](int tx, int ty) { return tx >= 0 && ty >= 0 && tx < width && ty < height; };
+    const auto free = [&](int tx, int ty) {
+        if (!m_walk_map.walkable(level, tx, ty)) return false;
+        for (const Walker& o : m_walkers) {
+            if (&o != &w && !o.away && o.level == level && static_cast<int>(std::floor(o.x)) == tx && static_cast<int>(std::floor(o.y)) == ty) return false;
+        }
+        return true;
+    };
+    // Breadth first from its tile, not through walls, ten tiles at most:
+    // the nearest free tile of each ring.
+    std::optional<std::array<int, 2>> spot;
+    if (inside(cx, cy)) {
+        std::vector<uint8_t> seen(static_cast<size_t>(width) * static_cast<size_t>(height), 0);
+        std::vector<std::array<int, 2>> ring{{cx, cy}};
+        seen[static_cast<size_t>(cy) * static_cast<size_t>(width) + static_cast<size_t>(cx)] = 1;
+        for (int r = 0; r < 10 && !spot && !ring.empty(); ++r) {
+            float best = 1e9f;
+            for (const auto& t : ring) {
+                const float d = std::hypot(static_cast<float>(t[0]) + 0.5f - by->x, static_cast<float>(t[1]) + 0.5f - by->y);
+                if (free(t[0], t[1]) && d < best) best = d, spot = t;
+            }
+            std::vector<std::array<int, 2>> next;
+            for (const auto& t : ring) {
+                for (const auto& [dx, dy] : {std::pair{1, 0}, std::pair{-1, 0}, std::pair{0, 1}, std::pair{0, -1}}) {
+                    const int nx = t[0] + dx, ny = t[1] + dy;
+                    if (!inside(nx, ny) || m_walk_map.wall_between(level, t[0], t[1], dx, dy)) continue;
+                    uint8_t& s = seen[static_cast<size_t>(ny) * static_cast<size_t>(width) + static_cast<size_t>(nx)];
+                    if (s) continue;
+                    s = 1;
+                    next.push_back({nx, ny});
+                }
+            }
+            ring = std::move(next);
+        }
+    }
+    if (!spot) return false;
+    w.x = static_cast<float>((*spot)[0]) + 0.5f;
+    w.y = static_cast<float>((*spot)[1]) + 0.5f;
+    w.level = level;
+    w.z = m_walk_map.floor_height(level, w.x, w.y);
+    // Facing what it was placed by (the Sim's front is its +Y).
+    if (std::hypot(by->x - w.x, by->y - w.y) > 1e-3f) w.yaw = std::atan2(-(by->x - w.x), by->y - w.y);
+    w.path.clear();
+    w.next = 0;
+    w.away = false;
+    show_walkers();
+    log::debug("Sim {} placed at ({:.1f}, {:.1f}) by {}", w.object_id, w.x, w.y, ref);
+    return true;
 }
 
 } // namespace genie

@@ -279,12 +279,12 @@ bool Application::init(const LaunchOptions& options)
         // Sounds the game's animations name (doors, taps, footsteps) are
         // sound events keyed by the name's hash.
         m_hood_view->set_sound_player([this](const std::string& name, float volume, float pan) {
-            if (m_sound) m_sound->play_event(instance_hash(name), AudioMixer::Bus::Effects, volume, pan);
+            if (m_sound) m_sound->play_named(name, AudioMixer::Bus::Effects, volume, pan);
         });
         // Scripts' sounds (a piano's music) play on until they end or are stopped.
         NeighborhoodView::ScriptSounds sounds;
-        sounds.play = [this](const std::string& name, float volume, float pan, bool loop) {
-            return m_sound ? m_sound->play_event(instance_hash(name), AudioMixer::Bus::Effects, volume, pan, loop) : 0;
+        sounds.play = [this](const std::string& name, float volume, float pan, bool loop, int level) {
+            return m_sound ? m_sound->play_named(name, AudioMixer::Bus::Effects, volume, pan, loop, level) : 0;
         };
         sounds.stop = [this](int voice) {
             if (m_sound) m_sound->mixer().stop(voice, 0.3f);

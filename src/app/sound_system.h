@@ -40,6 +40,18 @@ public:
     int play_clip(const ResourceKey& key, AudioMixer::Bus bus, float volume = 1.0f, float pan = 0.0f, bool loop = false,
         float pitch = 1.0f);
     bool has_event(uint32_t event_instance);
+    // Plays a sound by the name an animation or script gives it. Many have
+    // no sound event of their own name but variants the game picks among:
+    // "piano_play_music" plays one of "piano_play_music_a" to "_k", a
+    // dining chair's "chair_din_sit" is "chair_din_sit_wood" (or _cloth,
+    // _metal for what it's made of), a toddler's "vox_..P" is "vox_..P_p".
+    // The piano's pieces go by skill: with a level (0 to 10, the player's
+    // skill), the piece for it plays, and keeps playing until it's stopped.
+    // Returns the voice id, or 0.
+    int play_named(const std::string& name, AudioMixer::Bus bus = AudioMixer::Bus::Effects, float volume = 1.0f,
+        float pan = 0.0f, bool loop = false, int level = -1);
+    // The sound events a name stands for (see play_named); empty if none.
+    const std::vector<uint32_t>& named_events(const std::string& name);
     SoundLibrary& library() { return m_library; }
 
     // What the camera hears, for the ambience; Where::None silences it.
@@ -79,6 +91,7 @@ private:
     AudioMixer m_mixer;
     SoundLibrary m_library;
     std::mt19937 m_rng{std::random_device{}()};
+    std::unordered_map<std::string, std::vector<uint32_t>> m_named; // play_named's lookups, by lowercase name
 
     // Decoded effect clips, least recently used last.
     std::list<std::pair<ResourceKey, std::shared_ptr<const PcmSound>>> m_lru;
