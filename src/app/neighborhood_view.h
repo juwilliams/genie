@@ -908,6 +908,11 @@ private:
         // into a chair) turns it by the end.
         float x = 0, y = 0, z = 0, yaw = 0;
         int16_t seated_in = 0; // the object the Sim is snapped into (a seat, a bed), 0: none
+        int seat_slot = 0;     // which of its container slots
+        // How the Sim sits in a vehicle a script brought (a taxi's driver,
+        // its passengers): played in its seat, once what the Sim's own
+        // script played is over, and carried along as the vehicle moves.
+        std::shared_ptr<const Animation> seat_pose;
         std::optional<std::array<float, 3>> got_in_from; // where it stood (x, y, yaw) before it was snapped in
         float pending_turn = 0; // the turn the animation playing ends with (its heading offset), not yet taken
         int level = 0;
@@ -1121,6 +1126,8 @@ private:
     // Snap Into: the Sim's logical place moves into `object`'s container
     // slot (its seat), keeping the way it faces; false if it can't.
     bool snap_into(Walker& w, int16_t object, int slot);
+    // Sims sitting in a vehicle go where their seats go.
+    void ride_along();
     // Takes the turn the Sim's last animation ended with into its heading.
     void settle_heading(Walker& w);
     // The spots a routing slot of an object puts a Sim (the bones its

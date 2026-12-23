@@ -34,7 +34,7 @@ void main() {
 )";
 
 // Diffuse lighting from the sun or moon and the game's other lights (see
-// gfx/lighting.h; meshes are drawn without face culling) and, at night, from
+// gfx/lighting.h; some meshes show both faces) and, at night, from
 // lamps nearby. Unlit materials, such as
 // the soft shadows under trees, keep their flat color, dimmed at night.
 // Depth pull for shadow parts whose material names none (see draw_parts).
@@ -198,6 +198,16 @@ void ModelRenderer::update_vertices(int model, size_t mesh, const std::vector<fl
     }
 }
 
+namespace {
+// Whether a placement turns its model inside out: triangles then show wound
+// the other way round.
+bool reflects(const Mat4& world)
+{
+    const float* m = world.m;
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]) < 0;
+}
+} // namespace
+
 int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances, const std::function<void()>& busy)
 {
     // Parts are grouped by everything draw_parts sets for them.
@@ -254,7 +264,13 @@ int ModelRenderer::add_merged(const std::vector<ModelInstance>& instances, const
                 group.vertices.push_back(s[6]);
                 group.vertices.push_back(s[7]);
             }
-            for (uint32_t i : g.indices) group.indices.push_back(base + i);
+            // Wound the game's way still, once a reflection moved the corners.
+            const bool reflected = reflects(inst.world);
+            for (size_t i = 0; i + 2 < g.indices.size(); i += 3) {
+                group.indices.push_back(base + g.indices[i]);
+                group.indices.push_back(base + g.indices[i + (reflected ? 2 : 1)]);
+                group.indices.push_back(base + g.indices[i + (reflected ? 1 : 2)]);
+            }
         }
     }
     if (groups.empty()) return -1;
@@ -505,6 +521,11 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
         const Gpu& gpu = m_models[static_cast<size_t>(inst.model)];
         if (!(blended ? gpu.has_blended : gpu.has_opaque)) continue;
         bool world_set = false;
+        // Which side to hide: on a lot, placed by game_to_view (a reflection:
+        // it swaps Y and Z) and seen by a camera that reflects again, front
+        // faces show counter-clockwise. A copy placed the other way round (a
+        // mirrored one) shows them clockwise.
+        const bool reflected = reflects(inst.world);
         for (const Part& p : gpu.parts) {
             const bool is_blended = p.blend != ModelMaterial::Blend::None && !p.blend_with_opaque;
             if (is_blended != blended) continue;
@@ -550,11 +571,12 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
                 st.texture = p.texture;
                 gl::BindTexture(gl::TEXTURE_2D, p.texture);
             }
-            if (st.cull != p.cull) {
-                st.cull = p.cull;
-                if (p.cull) {
+            const int cull = !p.cull ? 0 : reflected ? static_cast<int>(gl::BACK) : static_cast<int>(gl::FRONT);
+            if (st.cull != cull) {
+                st.cull = cull;
+                if (cull) {
                     gl::Enable(gl::CULL_FACE);
-                    gl::CullFace(gl::BACK);
+                    gl::CullFace(static_cast<GLenum>(cull));
                 } else {
                     gl::Disable(gl::CULL_FACE);
                 }

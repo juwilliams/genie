@@ -1090,12 +1090,16 @@ void NeighborhoodView::animate_sims(double dt)
         const Walker* walker = nullptr;
         const Activity* doing = nullptr;
         Walker* carrier = nullptr;
+        const Walker* riding = nullptr;
         for (Walker& w : m_walkers) {
             if (w.instance == i && w.walking() && sim.walk) walker = &w;
             if (w.instance == i && w.activity && w.activity->animation) doing = &*w.activity;
             if (w.instance == i && w.carry) carrier = &w;
+            if (w.instance == i && w.seat_pose) riding = &w;
         }
-        const std::shared_ptr<const Animation>& base = doing ? doing->animation : walker ? sim.walk : sim.animation;
+        if (riding && doing && doing->time < doing->animation->seconds()) riding = nullptr;
+        if (riding) doing = nullptr, walker = nullptr, carrier = nullptr;
+        const std::shared_ptr<const Animation>& base = riding ? riding->seat_pose : doing ? doing->animation : walker ? sim.walk : sim.animation;
         const Animation* shown = base.get();
         if (carrier) {
             const bool holding = std::any_of(m_script_held.begin(), m_script_held.end(),
@@ -2897,6 +2901,7 @@ void NeighborhoodView::update(double dt)
     }
     update_doors();
     animate_objects(sim_dt);
+    ride_along();
     animate_sims(sim_dt);
     if (m_selected_sim >= 0) m_plumbob_spin += static_cast<float>(dt) * 1.6f;
     place_plumbob();
@@ -3600,8 +3605,14 @@ void NeighborhoodView::go_to_object(size_t object, const std::string& action, ui
     const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
     if (object >= pickables.size()) return;
     const Pickable& p = pickables[object];
-    // Something the Sim holds: no walking.
-    if (auto held = m_script_held.find(static_cast<int16_t>(p.object_id)); held != m_script_held.end() && held->second == static_cast<int16_t>(w.object_id)) {
+    // Something the Sim holds: no walking. A vehicle a script brought: its
+    // own script walks the Sim to the nearest door (walked up to as other
+    // things are, the Sim went through the car to its front, and then got
+    // in on the street side).
+    const int16_t id = static_cast<int16_t>(p.object_id);
+    const auto held = m_script_held.find(id);
+    const bool vehicle = m_script_objects.count(id) && std::any_of(m_virtual_parts.begin(), m_virtual_parts.end(), [&](const auto& part) { return part.second == id; });
+    if (vehicle || (held != m_script_held.end() && held->second == static_cast<int16_t>(w.object_id))) {
         w.path.clear();
         w.next = 0;
         w.face = false;
@@ -4147,7 +4158,10 @@ bool use_material(Model& model, const std::string& part, const ModelMaterial& ma
         const bool same = mesh.material.texture == material.texture && mesh.material.diffuse[0] == material.diffuse[0] &&
             mesh.material.diffuse[1] == material.diffuse[1] && mesh.material.diffuse[2] == material.diffuse[2];
         if (same) continue;
+        // (Which side shows is the mesh's own.)
+        const bool cull = mesh.material.cull_back_faces;
         mesh.material = material;
+        mesh.material.cull_back_faces = cull;
         changed = true;
     }
     return changed;
@@ -4211,15 +4225,23 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
 {
     using Put = SimAntics::Put;
     if (m_selected < 0) return false;
-    m_script_held.erase(id);
+    const bool was_held = m_script_held.erase(id) > 0;
     m_script_held_bone.erase(id);
     // Out of the hand: as it stands, not as the hand held it.
     m_script_held_pose.erase(id);
     overlay_script_object(id, "");
-    if (m_script_held_posed.erase(id)) {
-        if (auto it = m_script_pickables.find(id); it != m_script_pickables.end()) {
-            const auto& pickables = m_lot_pickables[m_script_lot];
-            if (it->second < pickables.size()) reset_object_pose(pickables[it->second].offset);
+    const bool held_posed = m_script_held_posed.erase(id) > 0;
+    if (auto it = m_script_pickables.find(id); (held_posed || (was_held && how != Put::Held)) && it != m_script_pickables.end()) {
+        const auto& pickables = m_lot_pickables[m_script_lot];
+        if (it->second < pickables.size()) {
+            const size_t offset = pickables[it->second].offset;
+            // Also a carrying pose its script played on it (a dessert
+            // plate's, raised and tipped for the hand: left on, the plate
+            // covered the pastry on it once it was on the table).
+            const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id)) << 32 | offset;
+            const auto moving = m_animated_objects.find(key);
+            const bool carried = moving != m_animated_objects.end() && moving->second.animation && moving->second.name.ends_with("-carry");
+            if (held_posed || carried) reset_object_pose(offset);
         }
     }
     m_script_places.erase(id);
@@ -4631,6 +4653,16 @@ void NeighborhoodView::set_up_script_hooks()
         return parts;
     };
     m_vm.remove_object = [this](int16_t id) {
+        // A Sim the scripts brought (a taxi's driver) leaves the lot; its
+        // character stays, to be brought again.
+        for (Walker& w : m_walkers) {
+            if (static_cast<int16_t>(w.object_id) != id) continue;
+            if (w.household) return;
+            w.seated_in = 0;
+            w.seat_pose = nullptr;
+            place_walker(w, SimAntics::Put::Away, 0);
+            return;
+        }
         if (!adopt_lot_object(id) || !m_script_objects.erase(id)) return;
         m_adopted.erase(id); // gone for good
         hide_script_object(id);
@@ -4743,6 +4775,13 @@ void NeighborhoodView::set_up_script_hooks()
         for (Walker& w : m_walkers) {
             if (w.object_id != static_cast<uint16_t>(sim)) continue;
             const auto anim = name.empty() ? nullptr : animation(name + "_anim");
+            if (w.seated_in && m_script_objects.count(w.seated_in) && (!anim || anim->moves_sim_root())) {
+                w.seat_pose = anim;
+                if (anim) {
+                    log::debug("{}: Sim {} sits that way in {}", name, sim, w.seated_in);
+                    continue;
+                }
+            }
             // (One that moves the whole body, writing in a diary sitting
             // down, plays only over the pose the script left her in.)
             w.carry = anim;
@@ -5501,7 +5540,7 @@ std::optional<SimTransform> NeighborhoodView::object_node(int16_t object, uint32
                 const double length = std::max(a.animation->seconds(), 1e-3f);
                 const double t = a.loop ? std::fmod(a.time, length) : std::min(a.time, length);
                 auto posed = pose_skeleton(a.skeleton, *a.animation, static_cast<float>(t / Animation::kSecondsPerTick), Animation::Skeletons::Object);
-                if (a.mirrored) mirror_pose(a.skeleton, posed);
+                if (a.mirrored) mirror_object_pose(a.skeleton, posed);
                 // (As it has moved from its rest, onto the node's own rest.)
                 if (b < posed.size()) n = posed[b] * a.skeleton.bones[b].world.inverse() * n;
                 break;
@@ -5725,7 +5764,7 @@ std::optional<std::array<float, 3>> NeighborhoodView::slot_seat(int16_t object, 
                 SlotPose& sp = m_slot_pose;
                 if (sp.key != key || sp.animation != ao.animation.get() || sp.time != t || sp.mirrored != ao.mirrored) {
                     sp.world = pose_skeleton(ao.skeleton, *ao.animation, static_cast<float>(t / Animation::kSecondsPerTick), Animation::Skeletons::Object);
-                    if (ao.mirrored) mirror_pose(ao.skeleton, sp.world);
+                    if (ao.mirrored) mirror_object_pose(ao.skeleton, sp.world);
                     sp.key = key, sp.animation = ao.animation.get(), sp.time = t, sp.mirrored = ao.mirrored;
                 }
                 const std::vector<SimTransform>& world = sp.world;
@@ -5751,8 +5790,16 @@ bool NeighborhoodView::snap_into(Walker& w, int16_t object, int slot)
 {
     settle_heading(w);
     const auto seat = slot_seat(object, slot);
+    if (!seat && w.away && m_vm_objects.count(object)) {
+        // A driver put at the wheel before the car is shown: seen once the car is.
+        w.seated_in = object;
+        w.seat_slot = slot;
+        return true;
+    }
     if (!seat) return false;
     if (!w.seated_in) w.got_in_from = std::array<float, 3>{w.x, w.y, w.yaw};
+    if (w.seated_in != object) w.seat_pose = nullptr;
+    w.seat_slot = slot;
     const float from_x = w.x, from_y = w.y, from_yaw = w.yaw;
     w.seated_in = object;
     // Into the slot, facing as it does: a Sim sits square in its chair
@@ -5763,6 +5810,30 @@ bool NeighborhoodView::snap_into(Walker& w, int16_t object, int slot)
     w.yaw = (*seat)[2];
     lab_snapped(w, object, slot, from_x, from_y, from_yaw);
     return true;
+}
+
+void NeighborhoodView::ride_along()
+{
+    for (Walker& w : m_walkers) {
+        if (!w.seated_in) w.seat_pose = nullptr;
+        if (!w.seat_pose) continue;
+        // (Still getting in: the get-in is played from beside the door.)
+        const Activity* a = w.activity ? &*w.activity : nullptr;
+        if (a && a->animation && a->time < a->animation->seconds()) continue;
+        const auto seat = slot_seat(w.seated_in, w.seat_slot);
+        const Pickable* vehicle = pickable_of(w.seated_in);
+        if (w.away == (seat && vehicle)) {
+            w.away = !w.away;
+            if (!w.away && vehicle) w.level = m_walk_map.level_at(vehicle->local.m[12], vehicle->local.m[13], vehicle->local.m[14]);
+            show_walkers();
+        }
+        if (w.away) continue;
+        w.x = (*seat)[0];
+        w.y = (*seat)[1];
+        w.yaw = (*seat)[2];
+        w.z = vehicle->local.m[14];
+        place_walker(w);
+    }
 }
 
 void NeighborhoodView::settle_heading(Walker& w)

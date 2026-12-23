@@ -1316,6 +1316,30 @@ std::string mirrored_bone(std::string_view name)
     return out;
 }
 
+void mirror_object_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world)
+{
+    // About its own middle, where its root joint rests: a car's is a tile
+    // from its origin, and mirrored about that it jumped aside. How each
+    // joint has moved is mirrored, not where it is: what the animation
+    // doesn't move (the wheels, which have no counterpart) stays put.
+    const int root = skeleton.find("root_trans");
+    const float middle = root < 0 ? 0 : skeleton.bones[static_cast<size_t>(root)].world.m[0][3];
+    const size_t n = std::min(world.size(), skeleton.bones.size());
+    std::vector<SimTransform> moved(n);
+    for (size_t b = 0; b < n; ++b) moved[b] = world[b] * skeleton.bones[b].world.inverse();
+    for (size_t b = 0; b < n; ++b) {
+        const int m = skeleton.find(mirrored_bone(skeleton.bones[b].name));
+        const SimTransform& from = moved[m >= 0 && static_cast<size_t>(m) < n ? static_cast<size_t>(m) : b];
+        SimTransform out;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) out.m[r][c] = (r == 0) != (c == 0) ? -from.m[r][c] : from.m[r][c];
+            const float at = from.m[r][0] * 2 * middle + from.m[r][3];
+            out.m[r][3] = r == 0 ? 2 * middle - at : at;
+        }
+        world[b] = out * skeleton.bones[b].world;
+    }
+}
+
 void mirror_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world)
 {
     // Bone b takes its counterpart's place reflected: M * world[m(b)] * M
@@ -1456,7 +1480,7 @@ std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const
     auto world = pose_skeleton(skeleton, animation, tick, Animation::Skeletons::Object);
     // Mirrored, as the Sim's half of a mirrored pair is: the chair pulled
     // out to the other side.
-    if (mirrored) mirror_pose(skeleton, world);
+    if (mirrored) mirror_object_pose(skeleton, world);
     std::vector<SimTransform> out;
     for (size_t b = 0; b < skeleton.bones.size() && b < world.size(); ++b) {
         const int32_t id = skeleton.bones[b].bone_id;

@@ -2061,7 +2061,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         }
         const bool continuation = ins.operands[2] == 0 && me.person && f.stack_object == me.id;
         if (!push_interaction(f.stack_object, *object, interaction, continuation)) return Step::False;
-        if (continuation && m_thread && m_mode == Mode::Live) m_thread->continued = true;
+        // Flag 0x08: this interaction hands over to it at its next idle (a
+        // shop's Buy to the register's). Without it, it waits and then goes
+        // on (leaving the lot, once the Sim is in the taxi).
+        if (continuation && (ins.operands[3] & 0x08) && m_thread && m_mode == Mode::Live) m_thread->continued = true;
         return Step::True;
     }
     case 0x71: { // Snap Into: an object (three bytes from 0) into a slot (6, or a temp) of another (from 3)
@@ -2071,11 +2074,20 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         if (!what || !into) return Step::True;
         const VmObject* o = m_objects(*what);
         if (!o || *what == *into) return Step::True;
-        // The slot: operand 6 itself, or (flag 0x01 of operand 9) the temp
-        // operand 6 names. A chess piece goes to the square in temp 0 (the
-        // board's slot n is square n); a remote goes into the hand in temp 0.
+        // The slot: operand 6 itself, or (flag 0x01 of operand 9) the one in
+        // temp 0, whatever operand 6 holds. A chess piece goes to the square
+        // in temp 0 (the board's slot n is square n); a Sim gets into the
+        // car seat in temp 0, where operand 6 is 1.
         int slot = ins.operands[6];
-        if (ins.operands[9] & 0x01) slot = at(me.temps, ins.operands[6]).value_or(int16_t{0});
+        if (ins.operands[9] & 0x01) slot = at(me.temps, 0).value_or(int16_t{0});
+        // Flag 0x02 only asks whether it would fit: a car's seat is checked
+        // before the Sim's get-in plays from beside the door, and the Sim
+        // is snapped into it afterwards.
+        if (ins.operands[9] & 0x02) {
+            const VmObject* holder = m_objects(*into);
+            const int16_t there = holder && slot >= 0 ? at(holder->slot_contents, slot).value_or(int16_t{0}) : int16_t{0};
+            return there == 0 || there == *what ? Step::True : Step::False;
+        }
         if (o->person) {
             // A Sim into a seat: its logical place moves there, and the
             // get-in it plays next is played from there.
@@ -2161,7 +2173,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     case 0x23: // Camera Control
     case 0x30: // Stop All Sounds
     case 0x6B: // Animate Overlay
-    case 0x6C: // Animate Stop
+    case 0x6C: { // Animate Stop
         // A Sim's overlay: the entry (operand 0) of the Sim's text list
         // (operand 9 of an overlay, 6 of a stop: 0x81 adults, 0x82
         // children) in the running script's groups. An object's (0x86) is
@@ -2181,7 +2193,17 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 end_overlay(*sim, ended);
             }
         }
-        if ((ins.opcode == 0x6B || ins.opcode == 0x6C) && m_mode == Mode::Live && overlay && me.person) {
+        // Whose: the Sim named (operands 6-8 of an overlay, 3-5 of a stop),
+        // most often the one running the script. A taxi's own script has the
+        // driver it brought sit at the wheel.
+        const VmObject* whose = nullptr;
+        if ((ins.opcode == 0x6B || ins.opcode == 0x6C) && m_mode == Mode::Live) {
+            const size_t who = ins.opcode == 0x6B ? 6 : 3;
+            const auto named = get(ins.operands[who], static_cast<int16_t>(ins.operand16(who + 1)), f, me);
+            whose = named && *named > 0 ? m_objects(*named) : nullptr;
+            if ((!whose || !whose->person) && me.person) whose = &me;
+        }
+        if (whose && whose->person && overlay) {
             const uint16_t table = ins.opcode == 0x6B ? ins.operands[9] : ins.operands[6];
             if (table == 0x81 || table == 0x82) {
                 std::string name;
@@ -2201,10 +2223,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                     o.private_group = f.private_group;
                     o.semi_group = f.semi_group;
                     o.stack_object = f.stack_object;
-                    if (o.tree) m_overlay_events[me.id] = o;
-                    else m_overlay_events.erase(me.id);
+                    if (o.tree) m_overlay_events[whose->id] = o;
+                    else m_overlay_events.erase(whose->id);
                 }
-                if (ins.opcode == 0x6C || !name.empty()) overlay(me.id, name);
+                if (ins.opcode == 0x6C || !name.empty()) overlay(whose->id, name);
             }
         }
         // An object's overlay: from the object list (0x86), on the object at
@@ -2225,6 +2247,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             }
         }
         return Step::True;
+    }
     case 0x79: { // Change Outfit
         // Operands: where the outfit's number is (1-3: a source and its
         // index, often the Sim's person data 8, the outfit it's to wear) and
@@ -2814,6 +2837,15 @@ SimAntics::Step SimAntics::find_best_object_for_function(const BehaviorInstructi
     // serving surface, dirty level, gardening, wash hands, repair.
     static constexpr int kValue[] = {31, 32, 33, 36, -1, -1, 37, 38, -1, -1, 61, 39, 64, 65, 15};
     const int value_at = which < std::size(kValue) ? kValue[which] : -1;
+    // Flag 8: near the object operands 3-5 name rather than near me. What
+    // plans where a served meal's plates go is out of the world and asks
+    // for tables near the food; measured from itself every table was as
+    // far, and the plates went out to the garden.
+    int16_t from = me.id;
+    if (ins.operands[2] & 0x08) {
+        const auto named = get(ins.operands[3], static_cast<int16_t>(ins.operands[4] | ins.operands[5] << 8), f, me);
+        if (named && *named) from = *named;
+    }
     int16_t best = 0;
     float best_score = -1e9f;
     for (int16_t id : object_ids) {
@@ -2832,7 +2864,7 @@ SimAntics::Step SimAntics::find_best_object_for_function(const BehaviorInstructi
             score = static_cast<float>(value);
         }
         int levels = 0;
-        const float d = distance(me.id, id, levels).value_or(50.0f);
+        const float d = distance(from, id, levels).value_or(50.0f);
         score -= 16.0f * std::sqrt(d * d + 900.0f * static_cast<float>(levels * levels)) / 3.0f;
         if (score > best_score) {
             best_score = score;

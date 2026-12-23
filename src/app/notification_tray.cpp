@@ -245,7 +245,9 @@ std::vector<std::string> NotificationTray::wrap(const std::string& text, float w
     };
     size_t at = 0;
     while (at <= text.size()) {
-        size_t end = text.find('\n', at);
+        // The game's texts end lines with a lone return (the fridge's
+        // "Current Level", "Total Capacity"), others with a newline or both.
+        size_t end = text.find_first_of("\r\n", at);
         if (end == std::string::npos) end = text.size();
         const std::string_view para(text.data() + at, end - at);
         std::string line;
@@ -264,7 +266,7 @@ std::vector<std::string> NotificationTray::wrap(const std::string& text, float w
             w = we + 1;
         }
         lines.push_back(line);
-        at = end + 1;
+        at = end + (text.compare(end, 2, "\r\n") == 0 ? 2 : 1);
     }
     while (!lines.empty() && lines.back().empty()) lines.pop_back();
     return lines;
