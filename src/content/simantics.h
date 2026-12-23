@@ -178,6 +178,7 @@ public:
         int slot = -1;      // Route: its routing slot; -1 a spot by it
         std::optional<BehaviorLibrary::RoutingSlot> spot; // Route: that slot, when the object has it
         int ticks = 0;      // Ticks, Idle: how many game ticks
+        bool for_input = false; // Idle: until there's something else to do (Idle for Input)
         std::array<int, 4> food{}; // Food (the player asked how much to buy): the units the family has, a unit's cost, the delivery's, the fridges' room
         bool rerun = false; // the instruction runs again afterwards (it waits for something to change)
         uint16_t event_tree = 0; // Animate: the script the animation's events call (0 for none)
@@ -286,12 +287,19 @@ public:
     // Takes an object away if the engine will let it go. What's still in it
     // is taken away by finish_removals.
     void take_away(int16_t id);
+    // Whether one of its kind lies on its tile, and it doesn't share it.
+    bool is_place_taken(int16_t id) const;
     // Moves a Sim's needs on by their changes over `hours` of game time.
     static void advance_motives(VmObject& sim, double hours);
     // Object data 25: while above 0, Find Best Object For Function passes
     // the object over. It counts down one a tick.
     static constexpr size_t kLockoutCount = 25;
     static void count_down_lockouts(std::unordered_map<int16_t, VmObject>& objects, int ticks);
+    // Person data 27, "tick counter": counts up one a tick. Scripts zero it
+    // and read it back to do something every so often (a fire extinguisher
+    // weakening the flames), or set it below 0 to wait.
+    static constexpr size_t kTickCounter = 27;
+    static void count_person_ticks(std::unordered_map<int16_t, VmObject>& objects, int ticks);
 
     // What the engine does for scripts (each optional).
     struct Place {

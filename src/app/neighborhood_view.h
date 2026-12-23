@@ -155,6 +155,8 @@ public:
     // A neighbor brought onto the open lot by a script (lot_residents.cpp):
     // its Sim, out of sight until placed. Its object id.
     std::optional<int16_t> add_neighbor_sim(int16_t neighbor);
+    // The template of the job (a firefighter) a character was made from.
+    const ObjectDefinition* job_template(const std::filesystem::path& character);
     // A new empty lot from the Lots & Houses bin (lot_placement.cpp): while
     // an `a` x `b` lot (as the bin names it; 0 x 0 for none) is carried, its
     // footprint follows the mouse over the neighborhood, green where it can
@@ -885,6 +887,7 @@ private:
         std::string name;
         uint16_t tree = 0;   // the action script
         std::optional<SimAntics::Thread> thread; // live
+        bool job = false;    // the job of a Sim with one (a cashier): it stops for whatever else there is to do, then goes on
         bool animation_wait = false; // the thread waits for the Sim's animation to end
         double wait_left = 0;        // seconds left of a timed wait (ticks, idling, an object's animation)
         double elapsed = 0;          // seconds since it started
@@ -985,6 +988,9 @@ private:
         std::optional<Activity> activity;
         // An interaction waiting for one it pushed (a trip, for the Sim to get in).
         std::optional<Activity> suspended;
+        // The main script of the job it came onto the lot for (a
+        // firefighter's), started once it's there; 0: none, or under way.
+        uint16_t job_tree = 0;
         // What to do once the interaction being done has wound down.
         struct Queued {
             bool walk = false; // to a spot, else to an object
@@ -1212,6 +1218,8 @@ private:
     // Where script objects with nothing to draw were put (the marker a
     // script drops a book by): where() finds them there.
     std::unordered_map<int16_t, SimAntics::Place> m_script_places;
+    // The bone each effect scripts started was asked for at, by its key.
+    std::unordered_map<std::string, std::string> m_effect_bones;
     // The open lot's rooms, per level (lot_edit::tile_rooms), worked out
     // when a script first asks which room something is in, and again
     // after build mode changes the walls.
