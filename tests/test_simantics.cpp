@@ -371,6 +371,79 @@ TEST_CASE("a live interaction waits for its animations and idling, and winds dow
     CHECK(t.error.empty());
 }
 
+TEST_CASE("a held thing is put in the slot in temp 0, or in the one the instruction names")
+{
+    // Reach/Put, mode 1 (operand 10), into the stack object: with flag 0x01
+    // of operand 9 where temp 0 says, else in operand 6's slot.
+    auto put = [](uint8_t flags) {
+        std::vector<uint8_t> o(16, 0);
+        o[3] = 0x0A;
+        o[9] = flags;
+        o[10] = 1;
+        return o;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, script("Table", 0x8007, 0, 0, {{0x0074, T, F, put(0x01)}})},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, script("Phone", 0x8007, 0, 0, {{0x0074, T, F, put(0x04)}})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, holder, handset;
+    me.id = 1, holder.id = 2, handset.id = 3;
+    me.person = true;
+    holder.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &holder}, {3, &handset}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    for (const auto& [tree, slot] : {std::pair<uint16_t, size_t>{0x1000, 4}, {0x1001, 0}}) {
+        me.slot_contents = {3};
+        holder.slot_contents.assign(8, 0);
+        handset.container = 1;
+        me.temps[0] = 4;
+        CHECK(vm.start(tree, me, holder, 2).done);
+        CHECK(handset.container == 2);
+        CHECK(holder.slot_contents.size() > slot);
+        CHECK(holder.slot_contents[slot] == 3);
+    }
+}
+
+TEST_CASE("stopping an object's animations leaves its user's overlays on")
+{
+    // Animate Stop, every animation (operand 7: 3): of the stack object (a
+    // pastry bitten into), then of the Sim running the script.
+    const auto bite = script("Bite", 0x8007, 0, 0, {{0x006C, T, F, {0, 0, 0, 0x0A, 0, 0, 0x86, 3}}});
+    const auto rise = script("Rise", 0x8007, 0, 0, {{0x006C, T, F, {0, 0, 0, kMyData, 11, 0, 0x86, 3}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, bite}, {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, rise}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, pastry;
+    me.id = 1;
+    me.person = true;
+    me.data.assign(20, 0);
+    me.data[11] = 1; // its own object id
+    pastry.id = 2;
+    pastry.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &pastry}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    std::vector<int16_t> stopped;
+    vm.stop_overlay = [&](int16_t sim, const std::string&) { stopped.push_back(sim); };
+    CHECK(vm.start(0x1000, me, pastry, 2).done);
+    CHECK(stopped.empty());
+    CHECK(vm.start(0x1001, me, pastry, 2).done);
+    CHECK(stopped == std::vector<int16_t>{1});
+}
+
 TEST_CASE("Dialog's text notifications reach the tray with their strings, and the script keeps their id")
 {
     // Private 0x1000: show a Sim notification (style 0) of private string 1,

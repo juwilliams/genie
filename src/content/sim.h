@@ -71,6 +71,13 @@ struct SimRig {
         std::vector<float> weights;   // four per vertex
         // By bone id: from the geometry's space into the joint's space as bound.
         std::vector<SimTransform> inverse_bind;
+        // Its blend shapes (a face's: "x_mouth", "l_cheekpuff"): what each
+        // adds to the positions.
+        struct Shape {
+            std::string name;
+            std::vector<float> deltas; // xyz per vertex
+        };
+        std::vector<Shape> shapes;
     };
     SimSkeleton skeleton;
     std::vector<Mesh> meshes;
@@ -111,8 +118,13 @@ std::vector<SimTransform> pose_skeleton(const SimSkeleton& skeleton, const Anima
 std::vector<SimTransform> joint_transforms(const SimSkeleton& skeleton, const std::vector<SimTransform>& world);
 
 // Skins one rig mesh to `joints` (from joint_transforms), writing the
-// positions and normals of the model mesh's vertices (uvs stay).
-void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh);
+// positions and normals of the model mesh's vertices (uvs stay). With
+// `shapes` (one weight per SimRig::Mesh::shapes) its blend shapes are added first.
+void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh, const std::vector<float>& shapes = {});
+
+// The weight `animation` gives each of a rig mesh's blend shapes at `tick`:
+// a face chewing, talking, smiling. 0 for those it doesn't key.
+std::vector<float> shape_weights(const SimRig::Mesh& rig, const Animation& animation, float tick);
 
 // How far each joint of an object's skeleton has moved from its rest pose
 // at `tick` of `animation`, by bone id: what pose_object_mesh applies.
@@ -160,8 +172,9 @@ void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& de
 void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& deltas, ModelMesh& out, const std::vector<float>& weights);
 
 // The weight `animation` gives each of a mesh's morphs at `tick` (a channel
-// of the morph's name keying Weight), 0 for those it doesn't key.
-std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick);
+// of the morph's name keying Weight). Those it doesn't key stay as `held`
+// (the weights before it) has them, 0 without.
+std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick, const std::vector<float>& held = {});
 
 // A neighborhood's Sims by object GUID: the GUID in each character file's
 // object definition, mapped to that file.

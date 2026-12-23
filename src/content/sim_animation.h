@@ -135,6 +135,8 @@ struct Animation {
     // carry pose's arm on a walk): in place of this one's own where
     // `replace`, else only where this one leaves them be.
     Animation with(const Animation& overlay, bool replace) const;
+    // This animation stopped at `tick`: every channel keyed once, as it is then.
+    Animation held_at(float tick) const;
     // This animation under `over`, an object's overlay: wherever `over`
     // keys a node (any skeleton's), its keys take the place of this one's
     // (the espresso cup's pose in the hand over the animation that empties

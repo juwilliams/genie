@@ -187,6 +187,26 @@ Animation Animation::over(const Animation& base, float base_tick) const
     return out;
 }
 
+Animation Animation::held_at(float tick) const
+{
+    Animation out;
+    out.targets = targets;
+    out.ik_chains = ik_chains;
+    out.duration_ticks = duration_ticks;
+    out.channels.reserve(channels.size());
+    for (const AnimationChannel& c : channels) {
+        AnimationChannel held;
+        held.name = c.name;
+        held.target = c.target;
+        held.attribute = c.attribute;
+        held.kind = c.kind;
+        held.components.resize(c.components.size());
+        for (size_t k = 0; k < c.components.size(); ++k) held.components[k] = {{0.0f, c.sample(k, tick)}};
+        out.channels.push_back(std::move(held));
+    }
+    return out;
+}
+
 Animation Animation::with(const Animation& overlay, bool replace) const
 {
     Animation out = *this;

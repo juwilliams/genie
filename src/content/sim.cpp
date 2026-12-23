@@ -168,6 +168,7 @@ struct Part {
     std::string name;
     sg::Primitive primitive; // positions/normals already through the shape's transform
     std::vector<sg::Transform> bind_poses; // its geometry's inverse bind pose per joint
+    std::vector<std::string> shape_names;  // its blend shapes', by the number its morphs give
     const sg::Block* material = nullptr;
     std::shared_ptr<sg::Collection> material_owner;
 };
@@ -327,10 +328,14 @@ public:
                 part.name = p.name;
                 part.primitive = p;
                 part.bind_poses = data->bind_poses;
+                for (const auto& [group, shape] : data->morph_names) part.shape_names.push_back(shape);
                 const size_t n = p.positions.size() / 3;
                 for (size_t i = 0; i < n; ++i) {
                     xf.point(&p.positions[i * 3], &part.primitive.positions[i * 3]);
                     if (p.normals.size() == n * 3) xf.vector(&p.normals[i * 3], &part.primitive.normals[i * 3]);
+                    for (size_t k = 0; k < p.morphs.size(); ++k) {
+                        if ((i + 1) * 3 <= p.morphs[k].deltas.size()) xf.vector(&p.morphs[k].deltas[i * 3], &part.primitive.morphs[k].deltas[i * 3]);
+                    }
                 }
                 if (auto it = overrides.find(lower(p.name)); it != overrides.end()) {
                     part.material_owner = it->second;
@@ -1239,7 +1244,7 @@ std::vector<SimTransform> joint_transforms(const SimSkeleton& skeleton, const st
     return out;
 }
 
-void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh)
+void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joints, ModelMesh& mesh, const std::vector<float>& shapes)
 {
     const size_t n = rig.positions.size() / 3;
     if (n == 0 || rig.bones.size() != n * 4 || rig.weights.size() != n * 4 || mesh.vertices.size() != n * 8) return;
@@ -1247,8 +1252,16 @@ void skin_sim_mesh(const SimRig::Mesh& rig, const std::vector<SimTransform>& joi
     std::vector<SimTransform> by_bone_id(std::min(joints.size(), rig.inverse_bind.size()));
     for (size_t j = 0; j < by_bone_id.size(); ++j) by_bone_id[j] = joints[j] * rig.inverse_bind[j];
     const bool normals = rig.normals.size() == n * 3;
+    std::vector<float> shaped;
+    for (size_t k = 0; k < shapes.size() && k < rig.shapes.size(); ++k) {
+        const std::vector<float>& d = rig.shapes[k].deltas;
+        if (shapes[k] == 0 || d.size() != rig.positions.size()) continue;
+        if (shaped.empty()) shaped = rig.positions;
+        for (size_t i = 0; i < d.size(); ++i) shaped[i] += d[i] * shapes[k];
+    }
+    const std::vector<float>& positions = shaped.empty() ? rig.positions : shaped;
     for (size_t i = 0; i < n; ++i) {
-        const float* pos = &rig.positions[i * 3];
+        const float* pos = &positions[i * 3];
         const float up[3] = {0, 0, 1};
         const float* nrm = normals ? &rig.normals[i * 3] : up;
         float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0}, total = 0;
@@ -1496,20 +1509,37 @@ void pose_object_mesh(const ModelMesh& rest, const std::vector<SimTransform>& de
     pose_object_mesh(rest, deltas, out, {});
 }
 
-std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick)
+namespace {
+// Fills in the weights `animation` keys for the blend shapes `shapes`.
+template <typename Shapes>
+void key_weights(const Shapes& shapes, const Animation& animation, float tick, std::vector<float>& weights)
 {
-    std::vector<float> weights(mesh.morphs.size(), 0.0f);
-    for (size_t k = 0; k < mesh.morphs.size(); ++k) {
-        for (const AnimationChannel& c : animation.channels) {
-            if (c.attribute != AnimationChannel::Weight || c.components.empty() || c.name.size() != mesh.morphs[k].name.size()) continue;
-            if (!std::equal(c.name.begin(), c.name.end(), mesh.morphs[k].name.begin(),
+    weights.resize(shapes.size(), 0.0f);
+    for (const AnimationChannel& c : animation.channels) {
+        if (c.attribute != AnimationChannel::Weight || c.components.empty()) continue;
+        for (size_t k = 0; k < shapes.size(); ++k) {
+            const std::string& name = shapes[k].name;
+            if (c.name.size() == name.size() &&
+                std::equal(c.name.begin(), c.name.end(), name.begin(),
                     [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
-                continue;
+                weights[k] = c.sample(0, tick);
             }
-            weights[k] = c.sample(0, tick);
-            break;
         }
     }
+}
+} // namespace
+
+std::vector<float> object_morph_weights(const ModelMesh& mesh, const Animation& animation, float tick, const std::vector<float>& held)
+{
+    std::vector<float> weights = held;
+    key_weights(mesh.morphs, animation, tick, weights);
+    return weights;
+}
+
+std::vector<float> shape_weights(const SimRig::Mesh& rig, const Animation& animation, float tick)
+{
+    std::vector<float> weights;
+    if (!rig.shapes.empty()) key_weights(rig.shapes, animation, tick, weights);
     return weights;
 }
 
@@ -1807,6 +1837,9 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
                 r.normals = p.normals;
                 r.bones = p.bones;
                 r.weights = p.weights;
+                for (const sg::Primitive::Morph& m : p.morphs) {
+                    if (m.target < part.shape_names.size() && m.deltas.size() == p.positions.size()) r.shapes.push_back({part.shape_names[m.target], m.deltas});
+                }
                 // The geometry's own bind pose where it has one for a joint,
                 // else the skeleton's rest pose. Some hair binds its hair
                 // joints (which Sims' animations leave alone) turned another

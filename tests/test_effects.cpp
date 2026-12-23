@@ -26,6 +26,20 @@ std::shared_ptr<EffectsDirectory> small_directory()
     puff.rate_trigger = {-1, -1};
     fx->particles.push_back(puff);
 
+    // Flies: as many kept about as the rate, wandering, pulled back to the food.
+    FxParticles fly = puff;
+    fly.texture = "fly";
+    fly.flags = 2;
+    fly.rate.values = {5};
+    fly.life = {20, 20};
+    fly.speed = {2, 2};
+    fly.drag = 1;
+    fly.walk = {true, {0.1f, 0.4f}, {1, 2}, 0.5f, 0.5f};
+    fly.pull.on = true;
+    fly.pull.range = 8;
+    fly.pull.strength.values = {5};
+    fx->particles.push_back(fly);
+
     FxModel boat;
     boat.model = "boat_cres";
     fx->models.push_back(boat);
@@ -59,6 +73,7 @@ std::shared_ptr<EffectsDirectory> small_directory()
         fx->visuals.push_back(v);
     };
     visual("puffs", FxPart::Particles, 0);
+    visual("flies", FxPart::Particles, 1);
     visual("boat", FxPart::Model, 0);
     visual("boats", FxPart::MetaParticles, 0);
     visual("patch", FxPart::Decal, 0);
@@ -98,6 +113,28 @@ TEST_CASE("effects: particles rise from where an effect plays")
     }
     player.stop(id);
     CHECK(player.playing() == 0);
+}
+
+TEST_CASE("effects: flies stay about their food")
+{
+    EffectsPlayer player(small_directory());
+    player.start("flies", gfx::Mat4{});
+    float far = 0, moved = 0;
+    for (int i = 0; i < 1000; ++i) {
+        player.update(1 / 30.0f);
+        std::vector<FxSprite> sprites;
+        std::vector<FxDecalDraw> decals;
+        std::vector<FxModelDraw> models;
+        player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+        CHECK(sprites.size() == 5); // the rate: so many kept about
+        for (const auto& s : sprites) {
+            const gfx::Vec3 at = (s.corners[0] + s.corners[2]) * 0.5f;
+            far = std::max(far, std::sqrt(gfx::dot(at, at)));
+            moved = std::max(moved, std::fabs(at.x));
+        }
+    }
+    CHECK(moved > 0.1f); // every way, not only the one they set off
+    CHECK(far < 3);      // at 2 a second for 20 seconds, 40 off without the pull
 }
 
 TEST_CASE("effects: roaming boats stay on the water")

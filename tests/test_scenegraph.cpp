@@ -313,7 +313,11 @@ TEST_CASE("lot objects give their model and placement, including wrapped ones")
     var(w, "subset");
     for (float f : {1.5f, 2.5f, 0.25f}) w.f32(f);
     for (float f : {0.0f, 0.0f, 0.7071f, 0.7071f}) w.f32(f);
-    w.u32(0);
+    w.u32(3); // its model's nodes, as they were posed
+    for (const char* node : {"Chair_objt", "root_trans", "root_rot"}) {
+        var(w, node);
+        for (float f : {0.0f, 0.0f, 0.03f, 0.0f, 0.0f, 0.0f, 1.0f}) w.f32(f);
+    }
 
     std::string error;
     auto obj = LotObject::parse(w.b, error);
@@ -321,6 +325,9 @@ TEST_CASE("lot objects give their model and placement, including wrapped ones")
     if (!obj) return;
     CHECK(obj->kind == "cAnimatable" && obj->resource == "chair_fancy");
     CHECK(obj->position[0] == 1.5f && obj->position[2] == 0.25f && obj->rotation[3] == 0.7071f);
+    CHECK(obj->roots.size() == 2 && obj->roots[0].name == "root_trans" && obj->roots[0].position[2] == 0.03f);
+    CHECK(obj->materials.size() == 1);
+    CHECK(obj->materials[0].first == "subset" && obj->materials[0].second == "mat");
 
     std::vector<uint8_t> cut(w.b.begin(), w.b.begin() + 90);
     CHECK(!LotObject::parse(cut, error).has_value());
@@ -624,6 +631,63 @@ TEST_CASE("Sim animation turns bones and skins vertices with them")
 }
 
 #include "content/model.h"
+
+namespace {
+genie::AnimationChannel weight_channel(const std::string& name, float from, float to)
+{
+    genie::AnimationChannel c;
+    c.name = name;
+    c.attribute = genie::AnimationChannel::Weight;
+    c.components = {{{0, from}, {100, to}}};
+    return c;
+}
+} // namespace
+
+TEST_CASE("blend shapes: a face moves by them, an object's stay as they were left")
+{
+    genie::Animation chew;
+    chew.duration_ticks = 100;
+    chew.channels.push_back(weight_channel("X_Mouth", 0, 1));
+
+    genie::SimRig::Mesh face;
+    face.positions = {2, 0, 0};
+    face.normals = {1, 0, 0};
+    face.bones = {0, -1, -1, -1};
+    face.weights = {1, 0, 0, 0};
+    face.inverse_bind = {genie::SimTransform{}};
+    face.shapes = {{"l_brow", {0, 0, 9}}, {"x_mouth", {0, 4, 0}}};
+    const auto weights = genie::shape_weights(face, chew, 50);
+    CHECK(weights.size() == 2);
+    CHECK(weights[0] == 0 && std::abs(weights[1] - 0.5f) < 1e-4f);
+    genie::ModelMesh out;
+    out.vertices.assign(8, 0.0f);
+    genie::skin_sim_mesh(face, {genie::SimTransform{}}, out, weights);
+    CHECK(std::abs(out.vertices[0] - 2) < 1e-4f);
+    CHECK(std::abs(out.vertices[1] - 2) < 1e-4f);
+    CHECK(out.vertices[2] == 0);
+
+    // An object's: what the animation doesn't key is left as the last one
+    // had it (a pastry eaten up stays so under a pose for its bones).
+    genie::ModelMesh pastry;
+    pastry.morphs = {{"half", {}}, {"none", {}}};
+    genie::Animation none, reset;
+    none.channels.push_back(weight_channel("none", 1, 1));
+    const auto eaten = genie::object_morph_weights(pastry, none, 0);
+    CHECK(eaten == (std::vector<float>{0, 1}));
+    CHECK(genie::object_morph_weights(pastry, reset, 0, eaten) == eaten);
+    CHECK(genie::object_morph_weights(pastry, reset, 0) == (std::vector<float>{0, 0}));
+}
+
+TEST_CASE("an animation held at a moment stays at it")
+{
+    genie::Animation breathe;
+    breathe.duration_ticks = 100;
+    breathe.channels.push_back(weight_channel("chest", 0, 10));
+    const genie::Animation held = breathe.held_at(30);
+    CHECK(held.duration_ticks == 100);
+    CHECK(std::abs(held.channels[0].sample(0, 0) - 3) < 1e-4f);
+    CHECK(std::abs(held.channels[0].sample(0, 90) - 3) < 1e-4f);
+}
 
 TEST_CASE("material types without a blend mode draw as their type says")
 {

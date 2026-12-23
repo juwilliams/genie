@@ -38,6 +38,23 @@ struct FxBox {
     FxVec3 lo{}, hi{};
 };
 
+// How a particle wanders: every now and then it turns, and goes on at a new speed.
+struct FxWalk {
+    bool on = false;
+    FxVec2 time{5, 5};     // seconds between turns
+    FxVec2 speed{};
+    float turn = 0.25f;    // how far a turn goes either way, in whole turns
+    float turn_offset = 0; // what every turn adds
+};
+
+// A spot that pulls particles to it, which keeps flies about their food.
+struct FxPull {
+    bool on = false;
+    FxVec3 spot{};
+    float range = 1;  // how far out it pulls (0: from anywhere)
+    FxCurve strength; // over a particle's life; less than nothing pushes
+};
+
 // What particles and meta-particles share.
 struct FxEmitter {
     uint64_t flags = 0;
@@ -61,6 +78,9 @@ struct FxEmitter {
     float alpha_vary = 0;
     uint8_t alignment = 0;
     std::vector<std::array<float, 7>> wiggles; // time rate, rate direction, wiggle direction
+    float drag = 0; // the share of its speed it loses, per second
+    FxWalk walk;
+    FxPull pull;
 
     bool ellipsoid() const { return (flags >> 8) & 1; }
 };
