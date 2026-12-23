@@ -689,6 +689,34 @@ TEST_CASE("an animation held at a moment stays at it")
     CHECK(std::abs(held.channels[0].sample(0, 90) - 3) < 1e-4f);
 }
 
+TEST_CASE("a child's animation moves the child, and an adult's pose can be laid over it")
+{
+    auto turn = [](const char* node) {
+        genie::AnimationChannel c;
+        c.name = node;
+        c.target = 0;
+        c.attribute = genie::AnimationChannel::Rotation;
+        c.components = {{{0, 10}}, {{0, 0}}, {{0, 0}}};
+        return c;
+    };
+    genie::Animation walk;
+    walk.targets = {"cuSkel"};
+    walk.channels = {turn("root_rot"), turn("l_upperarm")};
+    CHECK(walk.sim_target(0));
+    CHECK(walk.moves_sim_root());
+    genie::Animation carry;
+    carry.targets = {"auSkel"};
+    carry.channels = {turn("r_upperarm")};
+    CHECK(!carry.moves_sim_root());
+    const genie::Animation both = walk.with(carry, true);
+    CHECK(both.channels.size() == 3);
+    CHECK(both.sim_target(both.channels.back().target));
+    genie::Animation car;
+    car.targets = {"vehicleTaxi"};
+    car.channels = {turn("root_rot")};
+    CHECK(!car.moves_sim_root());
+}
+
 TEST_CASE("material types without a blend mode draw as their type says")
 {
     auto make = [](const char* type, std::vector<std::pair<std::string, std::string>> props) {

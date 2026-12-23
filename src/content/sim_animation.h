@@ -105,7 +105,12 @@ struct Animation {
     // Whose channels: any skeleton's, the Sim's (its body, face and blends)
     // or the object's in an a2o or o2a animation.
     enum class Skeletons { Any, Sim, Object };
-    // Whether a target is the Sim's: its body ("auskel"), its face and teeth
+    // Whether a target is a Sim's body: an adult's ("auskel"; teens and
+    // elders have it too), a child's, a toddler's or a baby's. (Taken for an
+    // object's, a child's own animations left it standing beside the taxi it
+    // was getting out of.)
+    static bool sim_body(std::string_view target);
+    // Whether a target is the Sim's: its body, its face and teeth
     // blends and the shared "*" settings.
     bool sim_target(int target) const;
     // The target for a skeleton by its name (its root node's: "fridge",

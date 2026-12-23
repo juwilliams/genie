@@ -321,6 +321,16 @@ public:
         Notice notice;
     };
     std::vector<NoticeEvent> take_notices();
+    // A shop's food dialog a Sim of the family is at, for the HUD to put up:
+    // time stands still until it's answered. (Only once asks_for_food(true)
+    // says there is a panel for it; else what fills the fridge is bought.)
+    struct FoodRequest {
+        int have = 0, unit_cost = 0, delivery = 0, room = 0;
+    };
+    void asks_for_food(bool panel) { m_food_panel = panel; }
+    std::optional<FoodRequest> food_request() const;
+    // The units to buy; negative when cancelled.
+    void answer_food(int units);
     // Puts up one of the game's own (not a script's); returns its script_id.
     int post_notice(Notice notice);
     // The lot's neighbourhood's family trees, for the family tree popup.
@@ -716,6 +726,21 @@ private:
     // Sims (their GUIDs) home from a trip: what they bought comes in with
     // them (lot_residents.cpp), once their lot is open.
     std::vector<uint32_t> m_shopping_home;
+    // Sims (their GUIDs) who come by taxi once the lot is open, and those on
+    // their way: where to stand if the taxi can't bring them.
+    struct Arrival {
+        uint16_t sim = 0;
+        int level = 0;
+        float x = 0, y = 0, z = 0, yaw = 0;
+        double since = 0; // m_animation_time when the taxi was sent for
+        int16_t controller = 0; // the travel controller running it
+    };
+    std::vector<uint32_t> m_to_arrive;
+    std::vector<Arrival> m_arrivals;
+    bool m_food_panel = false; // asks_for_food
+    int16_t m_starting_hidden = 0; // the Sim whose script on something not on show is starting
+    void arrive_by_taxi();
+    void update_arrivals();
     void bring_in_shopping();
     bool hook_notices();
     bool m_notices_hooked = hook_notices(); // after m_vm, which it hooks
@@ -1003,6 +1028,10 @@ private:
     void start_social(Walker& w);
     void adjust_motive(Walker& w, size_t motive, float change);
     Walker* walker_by_id(uint16_t id);
+    // The taxi the Sim is to get out of isn't on the road yet (it sets off a
+    // few ticks after it's made): its Get Out, which waits for a car that moves
+    // to stop, isn't for now.
+    bool taxi_to_come(const Walker& w) const;
     char walker_age(const Walker& w) const;
     uint32_t walker_guid(const Walker& w) const;
     Relationship* relationship(uint32_t from, uint32_t to, bool create);
@@ -1101,7 +1130,7 @@ private:
     std::unordered_map<uint32_t, std::optional<SimSkeleton>> m_rig_skeletons; // by private group
     // Moves what sits in an object's slots (food on a platter) along with it,
     // the object now at `local` (in the lot's space).
-    void place_contents(int16_t id, const gfx::Mat4& local, int level, int depth = 0);
+    void place_contents(int16_t id, const gfx::Mat4& local, int level, bool held = false, int depth = 0);
     // Parts of multi-tile objects the lot didn't save, made up for scripts: the saved part each goes with.
     std::unordered_map<int16_t, int16_t> m_virtual_parts;
     std::vector<int16_t> m_used_objects; // whose use count (object data 62) was last set above 0
@@ -1149,6 +1178,7 @@ private:
     // Sims sitting in a vehicle go where their seats go.
     void lay_over(Walker& w, std::shared_ptr<const Animation> anim, const std::string& name, bool mirrored, bool loop, int priority);
     void end_overlays(); // those that play once and are through
+    void leave_seat(Walker& w); // out of the seat it was snapped into, for the scripts too
     void ride_along();
     // Takes the turn the Sim's last animation ended with into its heading.
     void settle_heading(Walker& w);
@@ -1166,6 +1196,8 @@ private:
     // Where on `holder` (whose model is `resource`) its slot `k` puts things,
     // from the model's own bone; identity for a slot with no bone.
     std::optional<gfx::Mat4> container_slot(const VmObject& holder, const std::string& resource, size_t k);
+    // The same where the object shown as `p` has it now, as it's animated.
+    std::optional<gfx::Mat4> posed_container_slot(const VmObject& holder, const Pickable& p, int slot);
     // The bone of an object's container slot (container_slot_bone), read
     // from its SLOT and bone names once: the lab marks a chess board's
     // slots every frame, and reading them each time cost 50 ms a frame.

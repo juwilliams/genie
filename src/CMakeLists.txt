@@ -8,6 +8,7 @@ add_library(genie_core STATIC
     app/application.cpp
     app/live_hud.cpp
     app/family_tree_popup.cpp
+    app/food_dialog.cpp
     app/wants_panel.cpp
     app/sim_wants.cpp
     app/sim_notices.cpp

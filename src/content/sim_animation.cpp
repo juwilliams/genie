@@ -143,12 +143,17 @@ float Animation::walk_speed() const
     return feet > 0 ? total / feet : 0.0f;
 }
 
+bool Animation::sim_body(std::string_view target)
+{
+    return same_name(target, "auskel") || same_name(target, "cuskel") || same_name(target, "puskel") || same_name(target, "buskel");
+}
+
 bool Animation::sim_target(int target) const
 {
     if (target < 0 || static_cast<size_t>(target) >= targets.size()) return false;
     std::string t = targets[static_cast<size_t>(target)];
     for (char& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return t == "auskel" || t == "*" || t.ends_with("blends");
+    return sim_body(t) || t == "*" || t.ends_with("blends");
 }
 
 bool Animation::moves_sim_root() const
@@ -162,10 +167,10 @@ Animation Animation::over(const Animation& base, float base_tick) const
     // The Sim's body target in this animation, for the channels it gains.
     int body = 0;
     for (size_t t = 0; t < targets.size(); ++t) {
-        if (same_name(targets[t], "auskel")) body = static_cast<int>(t);
+        if (sim_body(targets[t])) body = static_cast<int>(t);
     }
     for (const AnimationChannel& c : base.channels) {
-        if (!base.sim_target(c.target) || !same_name(base.targets[static_cast<size_t>(c.target)], "auskel")) continue;
+        if (!base.sim_target(c.target) || !sim_body(base.targets[static_cast<size_t>(c.target)])) continue;
         const bool moved = std::any_of(channels.begin(), channels.end(), [&](const AnimationChannel& mine) {
             return mine.attribute == c.attribute && same_name(mine.name, c.name) && sim_target(mine.target);
         });
@@ -212,10 +217,10 @@ Animation Animation::with(const Animation& overlay, bool replace) const
     Animation out = *this;
     int body = 0;
     for (size_t t = 0; t < targets.size(); ++t) {
-        if (same_name(targets[t], "auskel")) body = static_cast<int>(t);
+        if (sim_body(targets[t])) body = static_cast<int>(t);
     }
     for (const AnimationChannel& c : overlay.channels) {
-        if (!overlay.sim_target(c.target) || !same_name(overlay.targets[static_cast<size_t>(c.target)], "auskel")) continue;
+        if (!overlay.sim_target(c.target) || !sim_body(overlay.targets[static_cast<size_t>(c.target)])) continue;
         auto mine = std::find_if(out.channels.begin(), out.channels.end(), [&](const AnimationChannel& m) {
             return m.attribute == c.attribute && same_name(m.name, c.name) && out.sim_target(m.target);
         });

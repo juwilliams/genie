@@ -1440,7 +1440,7 @@ void stand_root_up(const SimSkeleton& skeleton, const Animation& top, Animation&
     if (!spine) return;
     int body = 0;
     for (size_t t = 0; t < layered.targets.size(); ++t) {
-        if (layered.targets[t] == "auskel") body = static_cast<int>(t);
+        if (Animation::sim_body(layered.targets[t])) body = static_cast<int>(t);
     }
     const SimSkeleton::Bone& root = skeleton.bones[static_cast<size_t>(rr)];
     AnimationChannel* root_keyed = nullptr;

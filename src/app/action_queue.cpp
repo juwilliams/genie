@@ -100,6 +100,9 @@ void NeighborhoodView::run_action_queues()
             log::info("{}: waits for {}", w.activity->name, w.queued->action);
             w.suspended = std::move(w.activity);
             w.activity.reset();
+        }
+        if (w.suspended && !w.activity && w.queued && w.queued->continuation) {
+            if (taxi_to_come(w)) continue;
             Walker::Queued next = std::move(*w.queued);
             w.queued.reset();
             start_queued(w, std::move(next));

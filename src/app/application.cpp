@@ -495,6 +495,12 @@ bool Application::hud_event(const SDL_Event& ev)
         return true;
     }
     case SDL_EVENT_KEY_DOWN: {
+        // The food dialog, while it's open: Enter is OK, Esc Cancel.
+        if (m_live_hud->food_dialog_open()) {
+            if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) m_live_hud->food_dialog()->accept();
+            else if (ev.key.key == SDLK_ESCAPE) m_live_hud->food_dialog()->cancel();
+            return true;
+        }
         // The control panel's shortcuts: the modes, Story Mode, Options, snapshots.
         std::optional<LiveHud::Key> key;
         switch (ev.key.key) {
@@ -907,6 +913,14 @@ void Application::render()
             m_live_hud->update(m_hood_view->hud_info());
             for (const auto& notice : m_hood_view->take_notices()) m_live_hud->notice(notice);
             if (m_launch_family_tree && m_live_hud->open_family_tree()) m_launch_family_tree = false;
+            // A shop's food dialog, while a Sim is at one.
+            if (FoodDialog* food = m_live_hud->food_dialog()) {
+                m_hood_view->asks_for_food(true);
+                if (const auto answer = food->take_answer()) m_hood_view->answer_food(*answer);
+                const auto request = m_hood_view->food_request();
+                if (request && !food->is_open()) food->open(FoodOrder::opening(request->have, request->unit_cost, request->delivery, request->room));
+                else if (!request && food->is_open()) food->close();
+            }
             m_live_hud->draw(uw, uh);
         }
         if (panels) {

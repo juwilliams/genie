@@ -603,6 +603,17 @@ std::optional<int16_t> SimAntics::make_in_hand(uint32_t guid, int16_t sim)
     return id;
 }
 
+std::optional<int16_t> SimAntics::make_away(uint32_t guid)
+{
+    const auto id = create_object ? create_object(guid, 0) : std::nullopt;
+    if (!id) return std::nullopt;
+    object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), *id), *id);
+    if (place_object) place_object(*id, Put::Away, 0);
+    run_init(*id);
+    if (m_objects(*id)) pending_mains.push_back(*id);
+    return id;
+}
+
 void SimAntics::run_init(int16_t id)
 {
     VmObject* o = m_objects(id);
@@ -663,10 +674,13 @@ void SimAntics::run_object_threads(int ticks, const std::function<void(int16_t o
         if (!o || o->person || !o->private_group || object_threads.count(id)) continue;
         const auto& functions = m_library.functions(o->private_group, o->definition_instance);
         if (functions.size() <= kMain || !functions[kMain].second) continue;
+        m_main_starting = id;
         Thread t = start(functions[kMain].second, *o, *o, id);
+        m_main_starting = 0;
         if (!t.done) object_threads.emplace(id, std::move(t));
         else if (!t.error.empty() && trace) trace(std::format("main of {} stopped: {}", id, t.error));
     }
+    m_posed_by_maker.clear();
     for (auto it = object_threads.begin(); it != object_threads.end();) {
         Thread& t = it->second;
         // A tick's worth: what it waits for counts down, then it runs on to
@@ -706,11 +720,34 @@ void SimAntics::finish_removals()
     const std::vector<int16_t> gone = std::move(removing_self);
     removing_self.clear();
     for (const int16_t id : gone) {
-        if (!m_objects(id)) continue;
-        contain(id, 0, -1);
-        if (!remove_object) continue;
-        remove_object(id);
-        if (!m_objects(id)) object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), id), object_ids.end());
+        if (m_objects(id)) take_away(id);
+    }
+    // What was left in something taken away goes with it (a half-eaten pastry
+    // on the plate she cleans up), unless a script has moved it since.
+    for (size_t k = 0; k < m_left_inside.size(); ++k) { // (it may hold things too)
+        const auto [id, container] = m_left_inside[k];
+        const VmObject* o = m_objects(id);
+        if (!o || o->person || o->container != container) continue;
+        // (A new object may have been given the old one's id.)
+        const VmObject* holder = m_objects(container);
+        if (holder && std::find(holder->slot_contents.begin(), holder->slot_contents.end(), id) != holder->slot_contents.end()) continue;
+        take_away(id);
+    }
+    m_left_inside.clear();
+}
+
+void SimAntics::take_away(int16_t id)
+{
+    contain(id, 0, -1);
+    if (!remove_object) return;
+    const VmObject* o = m_objects(id);
+    const std::vector<int16_t> inside = o ? o->slot_contents : std::vector<int16_t>{};
+    remove_object(id);
+    // Gone if the engine took it away (it only takes away what scripts made).
+    if (m_objects(id)) return;
+    object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), id), object_ids.end());
+    for (const int16_t child : inside) {
+        if (child) m_left_inside.emplace_back(child, id);
     }
 }
 
@@ -1902,6 +1939,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         uint32_t guid = 0;
         for (int i = 0; i < 4; ++i) guid |= static_cast<uint32_t>(ins.operands[static_cast<size_t>(i)]) << (8 * i);
         if (m_mode != Mode::Live) return unknown("making objects only happens live");
+        // An object costs far more to make than an instruction to run: a
+        // script looping over one without waiting froze the game for the
+        // instructions a live thread may run, thousands of objects.
+        constexpr size_t kObjectCost = 250;
+        m_steps += kObjectCost;
         if (guid == 0 && (ins.operands[5] & 0x04)) {
             // No GUID, and flag 0x04: the Sim of the neighbor in the stack
             // object ("NPC - Create Out Of World": the townie picked to
@@ -2075,12 +2117,15 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!held) return Step::Unknown;
             interaction = *held;
         }
-        const bool continuation = ins.operands[2] == 0 && me.person && f.stack_object == me.id;
+        // (Operand 2, its priority: 0 this interaction's, 1 the highest, as a
+        // taxi's Get Out has. Either way it goes before the rest of this one.)
+        const bool own = ins.operands[2] == 0;
+        const bool continuation = ins.operands[2] <= 1 && me.person && f.stack_object == me.id;
         if (!push_interaction(f.stack_object, *object, interaction, continuation)) return Step::False;
         // Flag 0x08: this interaction hands over to it at its next idle (a
         // shop's Buy to the register's). Without it, it waits and then goes
         // on (leaving the lot, once the Sim is in the taxi).
-        if (continuation && (ins.operands[3] & 0x08) && m_thread && m_mode == Mode::Live) m_thread->continued = true;
+        if (continuation && own && (ins.operands[3] & 0x08) && m_thread && m_mode == Mode::Live) m_thread->continued = true;
         return Step::True;
     }
     case 0x71: { // Snap Into: an object (three bytes from 0) into a slot (6, or a temp) of another (from 3)
@@ -2153,12 +2198,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!me.person && std::find(removing_self.begin(), removing_self.end(), me.id) == removing_self.end()) removing_self.push_back(me.id);
             return Step::True;
         }
-        contain(target, 0, -1);
-        if (remove_object && target != me.id) {
-            remove_object(target);
-            // Gone if the engine took it away (it only takes away what scripts made).
-            if (!m_objects(target)) object_ids.erase(std::remove(object_ids.begin(), object_ids.end(), target), object_ids.end());
-        }
+        take_away(target);
         return Step::True;
     }
     case 0x32: { // Add/Change the Action String: an entry the check offers, about the stack object
@@ -2210,7 +2250,16 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         std::string name;
         if (whose && whose->person && (table == 0x81 || table == 0x82)) {
             for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
-                if (g && !(name = m_library.text(g, table, ins.operand16(0))).empty()) break;
+                if (!g || (name = m_library.text(g, table, ins.operand16(0))).empty()) continue;
+                // A child's own of the same, where its list has it: a shop's
+                // basket is held by "a2o-marketBasket-carry", whoever it is
+                // that carries it, and a child's arm isn't an adult's.
+                constexpr size_t kAge = 58;
+                if (table == 0x81 && name.starts_with("a2o-") && whose->person_data.size() > kAge && whose->person_data[kAge] == 3) {
+                    const std::string own = m_library.text(g, 0x82, ins.operand16(0));
+                    if (own == "c2o-" + name.substr(4)) name = own;
+                }
+                break;
             }
             // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
             name = name.substr(0, name.find('('));
@@ -2389,13 +2438,17 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             // The food selection dialog (a shop's groceries): four locals
             // from the one operand 6 names, the food the family has and
             // what it costs, then the fridges' room; the units to buy come
-            // back in temp 0 (priced as they are). Not shown yet: what
-            // fills the fridges is bought.
+            // back in temp 0 (priced as they are); false when cancelled.
+            // Where there's nobody to ask, what fills the fridges is bought.
             const int first = ins.operands[6];
             const auto have = genie::at(f.locals, static_cast<int>(first)), room = genie::at(f.locals, static_cast<int>(first) + 3);
             if (!have || !room) return unknown("the food dialog's amounts aren't there");
             put(me.temps, 0, static_cast<int16_t>(std::max(0, *room - *have)));
-            return stand_in(ins.opcode, Step::True);
+            if (m_mode != Mode::Live || !asks_player || !asks_player(me.id)) return stand_in(ins.opcode, Step::True);
+            Wait w;
+            w.kind = WaitKind::Food;
+            w.food = {*have, genie::at(f.locals, first + 1).value_or(0), genie::at(f.locals, first + 2).value_or(0), *room};
+            return wait(w);
         }
         return stand_in(ins.opcode, Step::True);
     }
@@ -2438,9 +2491,10 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // change spin uses) and at 7 where it is (2: the global lists).
         uint16_t table = ins.operands[6];
         if (table == 0x80) {
-            // Its age (person data 58): 1 toddler, 2 child, 32 baby; else adult's.
-            const int16_t age = me.person_data.size() > 58 ? me.person_data[58] : 8;
-            table = age == 1 ? 0x89 : age == 2 ? 0x82 : age == 32 ? 0x91 : 0x81;
+            // Its age (person data 58): 1 baby, 2 toddler, 3 child; else (16
+            // teen, 19 adult, 51 elder) the adults'.
+            const int16_t age = me.person_data.size() > 58 ? me.person_data[58] : 19;
+            table = age == 2 ? 0x89 : age == 3 ? 0x82 : age == 1 ? 0x91 : 0x81;
         }
         uint32_t found_in = 0;
         if (ins.operands[7] == 2) {
@@ -2538,6 +2592,14 @@ SimAntics::Step SimAntics::animate(const BehaviorInstruction& ins, Frame& f, VmO
             return unknown("long enough");
         }
         return Step::True;
+    }
+    // The game starts a new object's main as it's made, before the script
+    // that made it goes on; here it starts a tick later. A pose it takes as
+    // it starts doesn't undo the one its maker has given it since: a shop's
+    // basket stood up again on the shopper's hand, not hung from it.
+    if (!sim && m_mode == Mode::Live && step->object) {
+        if (std::find(pending_mains.begin(), pending_mains.end(), step->object) != pending_mains.end()) m_posed_by_maker.insert(step->object);
+        if (m_main_starting && step->object == m_main_starting && me.id == m_main_starting && m_posed_by_maker.contains(step->object)) return Step::True;
     }
     ++m_thread->animations;
     Wait w;
