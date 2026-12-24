@@ -280,6 +280,11 @@ Animation Animation::topped_by(const Animation& over) const
     return out;
 }
 
+bool Animation::only_shapes() const
+{
+    return !channels.empty() && std::all_of(channels.begin(), channels.end(), [](const AnimationChannel& c) { return c.attribute == AnimationChannel::Weight; });
+}
+
 int Animation::target_named(std::string_view skeleton) const
 {
     for (size_t t = 0; t < targets.size(); ++t) {

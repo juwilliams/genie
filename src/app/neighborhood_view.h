@@ -1162,6 +1162,9 @@ private:
     // plate's middle went dark).
     bool show_script_object_at(int16_t id, const gfx::Mat4& local, int level, bool shadows = true);
     void hide_script_object(int16_t id);
+    // And what's on it (the cereal left in a bowl put away to be washed
+    // stayed in the sink's water); shown again as it's put somewhere.
+    void hide_with_contents(int16_t id, int depth = 0);
     void forget_script_objects();
     // A lot object a script moves (a newspaper picked up, a cup left out):
     // from then on it's moved like the objects scripts make. False if it
