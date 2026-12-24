@@ -51,6 +51,9 @@ union SDL_Event;
 
 namespace genie {
 
+// What groceries are bought in and brought home in ("accessoryMarketBasket").
+inline constexpr uint32_t kShoppingBasket = 0x0C84B6F7;
+
 struct LotGround;
 struct HoodEffects;
 struct EffectsDirectory;
@@ -923,6 +926,9 @@ private:
         // bones it moves, and whether it plays left for right itself.
         std::unordered_set<std::string> layer_bones;
         bool layer_mirrored = false;
+        // The side what plays now plays on: the layer's, when it plays over
+        // another's pose.
+        bool plays_mirrored() const { return layer_bones.empty() ? mirrored : layer_mirrored; }
         int16_t ik_object = 0; // the object the animation's hand targets may be keyed from
         int16_t ik_jig = 0;    // where its hand targets keyed from the IK object's jig are (SimAntics::PlanStep)
         int ik_jig_slot = -1;

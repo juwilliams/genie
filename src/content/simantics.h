@@ -177,6 +177,7 @@ public:
         int16_t object = 0; // Route: the object to go to
         int slot = -1;      // Route: its routing slot; -1 a spot by it
         std::optional<BehaviorLibrary::RoutingSlot> spot; // Route: that slot, when the object has it
+        bool exact = false; // on one of its marked spots, not just near it (house_rules)
         int ticks = 0;      // Ticks, Idle: how many game ticks
         bool for_input = false; // Idle: until there's something else to do (Idle for Input)
         std::array<int, 4> food{}; // Food (the player asked how much to buy): the units the family has, a unit's cost, the delivery's, the fridges' room
@@ -507,6 +508,8 @@ private:
     void run_scratch(int16_t id, uint16_t tree, uint32_t private_group, uint32_t semi_group, std::vector<int16_t> args,
         const std::function<void(const PlanStep&)>& animate);
     Step animate(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim);
+    // Shows what was hidden until taken, and what it holds.
+    void uncover(int16_t id);
     // Reach/Put's take (an object into my hand) or put (what I hold into a slot of one).
     bool reach(VmObject& me, int16_t target, bool put, int slot);
     // Runs what `taken`, just taken into my hand, says of how to hold it

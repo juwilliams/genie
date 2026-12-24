@@ -217,4 +217,5 @@ cmake --preset windows-x64-debug --fresh
 * `src/tools`: `genie-pkg` command-line inspector.
 * `thirdparty/stb`: stb_image (public domain).
 * `thirdparty/minimp3`: minimp3 MP3 decoder (CC0).
+* `thirdparty/speex`: the decoder of Speex 1.2.1, for the Sims' voices (BSD 3-clause).
 * `tests`: unit tests (`genie_tests`).

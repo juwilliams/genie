@@ -107,6 +107,7 @@ add_library(genie::core ALIAS genie_core)
 target_include_directories(genie_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(genie_core SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/stb ${PROJECT_SOURCE_DIR}/thirdparty/minimp3)
 target_link_libraries(genie_core PUBLIC SDL3::SDL3 nlohmann_json::nlohmann_json)
+target_link_libraries(genie_core PRIVATE genie_speex)
 target_compile_definitions(genie_core PUBLIC
     GENIE_VERSION="${PROJECT_VERSION}"
     $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE>

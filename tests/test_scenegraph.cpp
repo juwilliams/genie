@@ -1,5 +1,6 @@
 #include "test_framework.h"
 
+#include "content/hash.h"
 #include "content/lot.h"
 #include "content/lot_architecture.h"
 #include "content/lot_roof.h"
@@ -715,6 +716,33 @@ TEST_CASE("a child's animation moves the child, and an adult's pose can be laid 
     car.targets = {"vehicleTaxi"};
     car.channels = {turn("root_rot")};
     CHECK(!car.moves_sim_root());
+}
+
+TEST_CASE("an arm turned joint by joint isn't held to where the pose under it reaches")
+{
+    auto turn = [](const char* node) {
+        genie::AnimationChannel c;
+        c.name = node;
+        c.attribute = genie::AnimationChannel::Rotation;
+        c.components = {{{0, 10}}, {{0, 0}}, {{0, 0}}};
+        return c;
+    };
+    auto reach = [](const char* upper_arm, const char* hand) {
+        genie::Animation::IkChain chain;
+        chain.begin = genie::crc32_mpeg2(upper_arm);
+        chain.end = genie::crc32_mpeg2(hand);
+        return chain;
+    };
+    genie::Animation sit;
+    sit.targets = {"auSkel"};
+    sit.channels = {turn("root_rot"), turn("l_upperarm"), turn("r_upperarm")};
+    sit.ik_chains = {reach("l_upperarm", "l_hand"), reach("r_upperarm", "r_hand")};
+    genie::Animation eat; // the right arm only
+    eat.targets = {"auSkel"};
+    eat.channels = {turn("r_upperarm")};
+    const genie::Animation both = eat.over(sit, 0);
+    CHECK(both.ik_chains.size() == 1);
+    CHECK(both.ik_chains[0].end == genie::crc32_mpeg2("l_hand"));
 }
 
 TEST_CASE("material types without a blend mode draw as their type says")

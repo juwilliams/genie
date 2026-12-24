@@ -106,6 +106,11 @@ constexpr int kMaxDepth = 64;
 
 } // namespace
 
+// Go To Routing Slot's slot from a local or a parameter, the Sim to end up
+// right on its spot: genie's own, for house_rules (the game's scripts have it
+// as a parameter's, a literal or a global slot, and near enough will do).
+constexpr uint16_t kLocalSlot = 0x7F00, kParamSlot = 0x7F01;
+
 // Where genie departs from the game's scripts on purpose, the script and
 // instruction changed by number.
 void BehaviorLibrary::house_rules(uint32_t group, uint16_t id, Behavior& b)
@@ -129,6 +134,24 @@ void BehaviorLibrary::house_rules(uint32_t group, uint16_t id, Behavior& b)
         // 35) when it looks for a surface; here they count like any table.
         branch(17, 0x0002, 3, 3);
     }
+    // Serving a table: the game's Sim stands at one spot of it and puts every
+    // plate down from there. Here it goes to each place to put its plate
+    // down (the table's routing slots 1 to 4: north, east, south and west, as
+    // the places are numbered), or stands as in the game where it can't.
+    constexpr uint32_t kTables = 0x7F7234D0;
+    auto walk_to_place = [&](size_t at, uint16_t data, uint16_t scope) {
+        if (at >= b.code.size() || b.code[at].opcode != 0x002D) return;
+        const auto as_in_game = b.code[at];
+        auto& go = b.code[at];
+        go.operands[0] = static_cast<uint8_t>(data);
+        go.operands[1] = static_cast<uint8_t>(data >> 8);
+        go.operands[2] = static_cast<uint8_t>(scope);
+        go.operands[3] = static_cast<uint8_t>(scope >> 8);
+        go.on_false = static_cast<uint16_t>(b.code.size());
+        b.code.push_back(as_in_game);
+    };
+    if (group == kTables && id == 0x2008) walk_to_place(6, 1, kLocalSlot); // Function - Serving Surface: the place in local 1
+    if (group == kTables && id == 0x2018) walk_to_place(1, 0, kParamSlot); // CT - Serve - Serve to Slot Num: in parameter 0
 }
 
 const Behavior* BehaviorLibrary::behavior(uint32_t group, uint16_t id)
@@ -440,6 +463,21 @@ bool SimAntics::push_carry(std::vector<Frame>& stack, int16_t taken)
     return true;
 }
 
+void SimAntics::uncover(int16_t id)
+{
+    // A meal's dishes and food are made hidden (Hidden Flags, 1) until they
+    // are taken: "CT - Grab" shows those served, and taking one shows the
+    // Sim's own helping. Left hidden, its bowl was cleaned up like a meal
+    // without a dish: into the trash instead of the sink.
+    constexpr size_t kHiddenFlags = 34;
+    for (int depth = 0; id && depth < 8; ++depth) {
+        VmObject* o = m_objects(id);
+        if (!o || o->person) return;
+        if (o->data.size() > kHiddenFlags) o->data[kHiddenFlags] &= ~1;
+        id = at(o->slot_contents, 0).value_or(int16_t{0});
+    }
+}
+
 bool SimAntics::reach(VmObject& me, int16_t target, bool put, int slot)
 {
     // A Sim's hands are its slots 0 and 1. Something taken with one hand
@@ -455,6 +493,7 @@ bool SimAntics::reach(VmObject& me, int16_t target, bool put, int slot)
         const int hand = first && first != target && !at(me.slot_contents, 1).value_or(int16_t{0}) ? 1 : 0;
         contain(target, me.id, hand);
         if (snap_object) snap_object(target, me.id, hand);
+        uncover(target);
         return true;
     }
     const int16_t held = first ? first : at(me.slot_contents, 1).value_or(int16_t{0});
@@ -1904,6 +1943,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             const int16_t data = static_cast<int16_t>(ins.operand16(0));
             if (scope == 0) w.slot = get(source::Param, data, f, me).value_or(0);
             else if (scope == 1) w.slot = data;
+            else if (scope == kLocalSlot || scope == kParamSlot) {
+                w.slot = get(scope == kLocalSlot ? source::Local : source::Param, data, f, me).value_or(0);
+                w.exact = true;
+            }
             if (w.slot >= 0) {
                 if (const VmObject* o = m_objects(f.stack_object); o && !o->person) {
                     const auto& slots = m_library.routing_slots(o->private_group, o->definition[20]);

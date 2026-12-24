@@ -411,6 +411,64 @@ TEST_CASE("a held thing is put in the slot in temp 0, or in the one the instruct
     }
 }
 
+TEST_CASE("a dish made hidden shows, food and all, once a Sim takes it")
+{
+    // Reach/Put, mode 0, of the stack object: a Sim's own helping, which
+    // left hidden was thrown away with its bowl rather than washed up.
+    const auto take = script("Take", 0x8007, 0, 0, {{0x0074, T, F, {0, 0, 0, 0x0A, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, take}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    constexpr size_t kHiddenFlags = 34;
+    VmObject me, bowl, cereal;
+    me.id = 1, bowl.id = 2, cereal.id = 3;
+    me.person = true;
+    bowl.private_group = kGroup;
+    bowl.data.assign(40, 0);
+    cereal.data.assign(40, 0);
+    bowl.data[kHiddenFlags] = 1;
+    cereal.data[kHiddenFlags] = 3; // its other flags stay
+    bowl.slot_contents = {3};
+    cereal.container = 2;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &bowl}, {3, &cereal}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    CHECK(vm.start(0x1000, me, bowl, 2).done);
+    CHECK(bowl.container == 1);
+    CHECK(bowl.data[kHiddenFlags] == 0);
+    CHECK(cereal.data[kHiddenFlags] == 2);
+}
+
+TEST_CASE("serving a table walks to each place, or stands as the game has it")
+{
+    // Tables' "CT - Serve - Serve to Slot Num" goes to any routing slot
+    // (its instruction 1) and puts the plate down in parameter 0's place.
+    constexpr uint32_t kTables = 0x7F7234D0;
+    const auto serve = script("Serve", 0x8007, 1, 0,
+        {{0x0002, 1, F, expression(0, 0, kAssign, kLocal, kParam)}, {0x002D, T, F, {5, 0, 1, 0, 0, 0, 0, 0}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kTables, 0x2018, 0}, serve}, {ResourceKey{type_ids::Behavior, kTables, 0x2019, 0}, serve}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    const Behavior* changed = library.behavior(kTables, 0x2018);
+    const Behavior* other = library.behavior(kTables, 0x2019);
+    CHECK(changed && other);
+    CHECK(changed->code.size() == 3);
+    CHECK(changed->code[1].operand16(0) == 0); // the parameter
+    CHECK(changed->code[1].on_false == 2);
+    CHECK(changed->code[2].operand16(0) == 5); // as it was
+    CHECK(changed->code[2].on_true == T && changed->code[2].on_false == F);
+    CHECK(other->code.size() == 2);
+}
+
 TEST_CASE("stopping an object's animations leaves its user's overlays on")
 {
     // Animate Stop, every animation (operand 7: 3): of the stack object (a
