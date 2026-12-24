@@ -185,6 +185,12 @@ Animation Animation::over(const Animation& base, float base_tick) const
     for (const IkChain& chain : base.ik_chains) {
         if (!base.sim_target(chain.target)) continue;
         if (std::any_of(ik_chains.begin(), ik_chains.end(), [&](const IkChain& mine) { return mine.end == chain.end && sim_target(mine.target); })) continue;
+        // Nor a limb it turns itself, joint by joint: a spoon lifted to the
+        // mouth kept the hand where sitting down had put it.
+        if (std::any_of(channels.begin(), channels.end(), [&](const AnimationChannel& c) {
+                return c.attribute == AnimationChannel::Rotation && sim_target(c.target) && crc32_mpeg2(c.name) == chain.begin;
+            }))
+            continue;
         IkChain added = chain;
         added.target = body;
         out.ik_chains.push_back(std::move(added));

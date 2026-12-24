@@ -113,6 +113,32 @@ TEST_CASE("decode_audio reads 16-bit WAV and rejects text")
     CHECK(!decode_audio(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()), error));
 }
 
+TEST_CASE("decode_audio reads the Sims' voices, Speex in SPX1")
+{
+    // Two frames with nothing said in any of their three bands (32 kHz),
+    // the second filled up past the clip's end.
+    std::vector<uint8_t> spx(15, 0);
+    std::memcpy(&spx[0], "SPX1", 4);
+    spx[4] = 1;
+    put32(spx, 5, 1000 * 2);
+    put32(spx, 9, 2);
+    spx[13] = 0x80; // 640 samples a frame
+    spx[14] = 0x02;
+    for (int i = 0; i < 2; ++i) spx.insert(spx.end(), {2, 0x04, 0x40});
+    std::string error;
+    const auto pcm = decode_audio(spx, error);
+    CHECK(pcm.has_value());
+    if (pcm) {
+        CHECK(pcm->rate == 32000);
+        CHECK(pcm->channels == 1);
+        CHECK(pcm->frames() == 1000);
+    }
+    // Cut short in its first frame, or with a mode there isn't, it is refused.
+    CHECK(!decode_audio(std::span(spx).first(17), error).has_value());
+    put32(spx, 9, 7);
+    CHECK(!decode_audio(spx, error).has_value());
+}
+
 TEST_CASE("a hit list names each clip's 64-bit instance")
 {
     std::vector<uint8_t> d(8 + 16, 0);

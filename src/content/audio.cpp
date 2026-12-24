@@ -11,6 +11,8 @@
 #define MINIMP3_NO_SIMD
 #include "minimp3.h"
 
+#include "speex/speex.h"
+
 namespace genie {
 namespace {
 
@@ -107,6 +109,57 @@ std::optional<PcmSound> decode_mp3(std::span<const uint8_t> data, std::string& e
     return out;
 }
 
+// The Sims' voices: "SPX1", the channels (a byte), the size once decoded,
+// the Speex mode (2: ultra-wideband, 32 kHz) and the samples in a frame (16
+// bits), then the frames, each after its length in a byte.
+std::optional<PcmSound> decode_speex(std::span<const uint8_t> data, std::string& error)
+{
+    constexpr size_t kHeader = 15;
+    if (data.size() < kHeader || std::memcmp(data.data(), "SPX1", 4) != 0) {
+        error = "not SPX1 audio";
+        return std::nullopt;
+    }
+    const int channels = data[4];
+    const size_t wanted = u32(data, 5) / 2;
+    const uint32_t mode = u32(data, 9);
+    if (channels != 1 || mode > 2) {
+        error = std::format("SPX1 audio with {} channels in mode {}", channels, mode);
+        return std::nullopt;
+    }
+    void* decoder = speex_decoder_init(speex_lib_get_mode(static_cast<int>(mode)));
+    if (!decoder) {
+        error = "no Speex decoder";
+        return std::nullopt;
+    }
+    SpeexBits bits;
+    speex_bits_init(&bits);
+    int frame = 0, rate = 0, enhance = 1;
+    speex_decoder_ctl(decoder, SPEEX_GET_FRAME_SIZE, &frame);
+    speex_decoder_ctl(decoder, SPEEX_GET_SAMPLING_RATE, &rate);
+    speex_decoder_ctl(decoder, SPEEX_SET_ENH, &enhance);
+    PcmSound out;
+    out.channels = 1;
+    out.rate = rate;
+    std::vector<spx_int16_t> pcm(static_cast<size_t>(std::max(frame, 0)));
+    for (size_t at = kHeader; at < data.size();) {
+        const size_t size = data[at++];
+        if (size == 0 || at + size > data.size()) break;
+        speex_bits_read_from(&bits, reinterpret_cast<const char*>(data.data() + at), static_cast<int>(size));
+        at += size;
+        if (speex_decode_int(decoder, &bits, pcm.data()) != 0) break;
+        out.samples.insert(out.samples.end(), pcm.begin(), pcm.end());
+    }
+    speex_bits_destroy(&bits);
+    speex_decoder_destroy(decoder);
+    // (The last frame is filled up with silence.)
+    if (wanted && out.samples.size() > wanted) out.samples.resize(wanted);
+    if (out.samples.empty()) {
+        error = "no Speex frames";
+        return std::nullopt;
+    }
+    return out;
+}
+
 std::optional<PcmSound> decode_wav(std::span<const uint8_t> data, std::string& error)
 {
     if (data.size() < 12 || std::memcmp(data.data(), "RIFF", 4) != 0 || std::memcmp(data.data() + 8, "WAVE", 4) != 0) {
@@ -148,6 +201,7 @@ std::optional<PcmSound> decode_audio(std::span<const uint8_t> data, std::string&
 {
     if (data.size() >= 2 && data[0] == 'X' && data[1] == 'A') return decode_xa(data, error);
     if (data.size() >= 4 && std::memcmp(data.data(), "RIFF", 4) == 0) return decode_wav(data, error);
+    if (data.size() >= 4 && std::memcmp(data.data(), "SPX1", 4) == 0) return decode_speex(data, error);
     if (data.size() >= 3 && ((data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) || std::memcmp(data.data(), "ID3", 3) == 0)) {
         return decode_mp3(data, error);
     }

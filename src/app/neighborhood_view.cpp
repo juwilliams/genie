@@ -319,6 +319,15 @@ void NeighborhoodView::start_live_mode(const LotRecord& lot)
         const VmObject& o = m_vm_objects[id];
         if (o.private_group && m_behaviors.find_by_name(o.private_group, "CT - Create Clerk")) m_vm.pending_mains.push_back(id);
     }
+    // A phone booth's main script hangs its handset on it, and the shops'
+    // booths are saved without one: a Sim calling a taxi reached for
+    // nothing and gave up.
+    constexpr uint32_t kPhones = 0x7FB208FA; // the phones' shared scripts
+    for (const int16_t id : ids) {
+        const VmObject& o = m_vm_objects[id];
+        if (o.person || o.semi_group != kPhones || o.attributes.empty()) continue;
+        if (!o.attributes[0] || !m_vm_objects.contains(o.attributes[0])) m_vm.pending_mains.push_back(id);
+    }
     // A chair's pose isn't saved, so it's drawn as its model rests: pulled
     // out. Its scripts' record (semi-attribute 11: 0 out, 2 in) is made to
     // match, so one saved pushed in at a table pushes itself in again, with
@@ -1060,11 +1069,45 @@ std::shared_ptr<const Animation> NeighborhoodView::animation(const std::string& 
 }
 
 namespace {
+// Buying at the register ("a2a-cashregister-purchaseitem-purchaser") was
+// made for a book: the Sim holds it up for the cashier to see. Groceries
+// come in a basket hanging from the same hand, which went up over the Sim's
+// head. The basket goes on the counter instead, is rung up there and is
+// taken off it again, while the other hand pays as before.
+Animation with_basket_on_counter(const Animation& animation)
+{
+    using Key = AnimationChannel::Key;
+    // Ticks; right, ahead and up from the Sim, the hand on the handle.
+    static constexpr float kPath[][4] = {
+        {0, 0.23f, 0.03f, 0.90f}, {320, 0.28f, 0.20f, 1.38f}, {640, 0.30f, 0.46f, 1.44f}, {900, 0.30f, 0.50f, 1.36f},
+        {4250, 0.30f, 0.50f, 1.36f}, {4500, 0.30f, 0.46f, 1.44f}, {4900, 0.28f, 0.20f, 1.36f}, {5400, 0.21f, 0.0f, 0.89f},
+        {6405, 0.21f, 0.03f, 0.88f}};
+    // The hand as it hangs at the Sim's side, which keeps the basket level.
+    static constexpr float kHanging[] = {0, 0, 27.5f};
+    Animation out = animation;
+    for (AnimationChannel& c : out.channels) {
+        if (c.name != "r_handcontrol0") continue;
+        if (c.attribute == AnimationChannel::Position && c.components.size() == 3) {
+            for (size_t i = 0; i < 3; ++i) {
+                c.components[i].clear();
+                for (const auto& at : kPath) c.components[i].push_back({at[0], at[i + 1]});
+            }
+        } else if (c.attribute == AnimationChannel::Rotation && c.components.size() == 3) {
+            for (size_t i = 0; i < 3; ++i) c.components[i] = {Key{0, kHanging[i]}};
+        } else if (c.components.size() == 1) {
+            // How much the arm follows it: until the basket is down again.
+            c.components[0] = {Key{0, 1}, Key{5400, 1}, Key{5900, 0}};
+        }
+    }
+    return out;
+}
+
 // An animation made for a seated Sim: a dining chair's "DN", a lounge
 // chair's "LN", "sit".
 bool made_seated(const std::string& name)
 {
-    return name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos;
+    return name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos ||
+           name.ends_with("-table"); // eating at one, seated: stood up, a Sim's face hung over the bowl
 }
 
 // An overlay at one moment, mirrored the other way than what it's laid over.
@@ -1142,7 +1185,10 @@ void NeighborhoodView::animate_sims(double dt)
             // diary) plays on, on its own clock. So it does under one that
             // moves only part of the Sim (chewing: the head and the face).
             const bool part = doing && !doing->layer_bones.empty();
-            const bool finished = doing && doing->time >= base->seconds();
+            // (Not in the moment between one animation and the script's next:
+            // the arms jumped to the breathing's for a frame at each bite.)
+            constexpr double kBetween = 0.15;
+            const bool finished = doing && doing->time >= base->seconds() + (doing->holding ? 0.0 : kBetween);
             for (const Walker::Overlay& o : carrier->overlays) {
                 const bool over = (finished || (part && !o.whole_body)) && o.animation->duration_ticks > 1;
                 if (o.whole_body && !over) continue; // the script's own animation is still playing
@@ -2135,7 +2181,13 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
                 if (node == model->nodes.end()) return false;
                 at = node->second;
             }
+            // What it is saved with there is how it is turned in the slot: a
+            // rack of games on a counter faces the shop, not the wall behind.
+            sg::Transform own;
+            std::ranges::copy(all[i].object.rotation, own.q);
             place_on(all[i].object, c, at);
+            const LotObject in_slot = all[i].object;
+            place_on(all[i].object, in_slot, own);
             slotted.insert(i);
             result[i] = Placed;
             if (const auto held = m_models.load(all[i].object.resource + "_cres", error); held && !held->cutout.empty()) {
@@ -4446,7 +4498,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
         bool mirrored = false;
         if (!bone.empty()) {
             for (const Walker& w : m_walkers) {
-                if (static_cast<int16_t>(w.object_id) == ref) mirrored = w.activity && w.activity->animation && w.activity->mirrored;
+                if (static_cast<int16_t>(w.object_id) == ref) mirrored = w.activity && w.activity->animation && w.activity->plays_mirrored();
             }
             if (mirrored) bone = mirrored_bone(bone);
             // In its second hand (slot 1), with the first full: the other
@@ -5349,8 +5401,21 @@ void NeighborhoodView::note_route_slot(const Walker& w, int slot, int index)
 
 bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
 {
-    const Pickable* p = pickable_of(wait.object);
-    if (!p || m_selected < 0) return false; // a Sim, or something not on show: carry on
+    if (m_selected < 0) return false;
+    // One part of a bigger object may have no model of its own (the far half
+    // of a dining table): serving it, a Sim stands by the part that's drawn,
+    // whose model has both parts' spots.
+    const auto part = drawn_part(wait.object, m_lots[static_cast<size_t>(m_selected)].id);
+    if (!part) return false; // a Sim, or something not on show: carry on
+    // (Not for others, whose scripts choose between the parts and go on to
+    // something else: a Sim with a book went to and fro between a loveseat's
+    // two seats when it could sit in neither.)
+    if (!wait.exact && !pickable_of(wait.object)) return false;
+    Pickable here = *part->pickable;
+    const gfx::Vec3 stands = here.local.project({static_cast<float>(part->dx), static_cast<float>(part->dy), 0});
+    here.local.m[12] = stands.x;
+    here.local.m[13] = stands.y;
+    const Pickable* p = &here;
     Activity& a = *w.activity;
     const float ox = p->local.m[12], oy = p->local.m[13], oz = p->local.m[14];
     const float yaw = std::atan2(p->local.m[1], p->local.m[0]); // the object's front is its +Y
@@ -5368,7 +5433,8 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     // spots its model marks.
     using Spot = SlotSpot;
     bool is_marked = false;
-    const std::vector<Spot> slot_places = slot_spots(*p, slot, &is_marked);
+    std::vector<Spot> slot_places = slot_spots(*part->pickable, slot, &is_marked);
+    if (!is_marked) slot_places = slot_spots(here, slot, nullptr);
     const std::vector<Spot> marked = is_marked ? slot_places : std::vector<Spot>{};
     // Something to sit or lie on: a Sim in it gets up before it walks.
     bool seat = false;
@@ -5414,6 +5480,11 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         // (the chair's scripts then seat it again; left where it is, they
         // would ask again and again).
         there = false;
+    } else if (there && std::any_of(marked.begin(), marked.end(), [&](const Spot& m) { return std::hypot(sx - m.x, sy - m.y) < 0.35f; })) {
+        // In a pose right on a spot the model marks (playing pinball, which
+        // is played from further off than its slot's distance): it's there.
+    } else if (there && wait.exact && !marked.empty()) {
+        there = false; // from putting one plate down to the next place
     } else if (there && offset) {
         const gfx::Vec3 spot = p->local.project({slot.x, slot.y, 0});
         there = std::hypot(sx - spot.x, sy - spot.y) < 0.35f;
@@ -5469,11 +5540,12 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         if (!m_walk_map.walkable(level, static_cast<int>(gx), static_cast<int>(gy))) {
             const bool own_tile = static_cast<int>(gx) == static_cast<int>(std::floor(ox)) && static_cast<int>(gy) == static_cast<int>(std::floor(oy)) &&
                                   footprint_of(p->resource + "_cres").has_value();
-            if (!own_tile) continue;
             const int cx = static_cast<int>(gx), cy = static_cast<int>(gy);
             const float fx = gx - static_cast<float>(cx), fy = gy - static_cast<float>(cy);
             constexpr float kEdge = 0.25f, kInside = 0.02f;
-            float closest = kEdge;
+            // (On the very line between a free tile and another thing's, the
+            // spot beside a chair at a table is stood on from the free side.)
+            float closest = own_tile ? kEdge : 0.06f;
             const std::array<std::array<float, 3>, 4> sides4{{{-1, 0, fx}, {1, 0, 1 - fx}, {0, -1, fy}, {0, 1, 1 - fy}}};
             for (const auto& [dx, dy, dist] : sides4) {
                 const int nx = cx + static_cast<int>(dx), ny = cy + static_cast<int>(dy);
@@ -5729,6 +5801,12 @@ void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Anim
     a.ik_jig = ik_jig;
     a.ik_jig_slot = ik_jig_slot;
     a.ik_jig_world.reset();
+    if (name == "a2a-cashregister-purchaseitem-purchaser") {
+        const bool basket = std::ranges::any_of(m_vm_objects, [&](const auto& o) {
+            return o.second.guid == kShoppingBasket && o.second.container == w.object_id;
+        });
+        if (basket) next = std::make_shared<const Animation>(with_basket_on_counter(*next));
+    }
     // A carry pose ("a2o-plateDinner-carry": the arm holding a plate out)
     // stays on while the Sim holds something.
     if (name.ends_with("-carry") && !next->moves_sim_root()) {

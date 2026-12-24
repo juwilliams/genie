@@ -333,7 +333,7 @@ void NeighborhoodView::bring_in_shopping()
     // done for them, with the basket's own scripts.
     // (The basket's "Add to Inventory" puts it away in the shopper's own
     // inventory, 0x0F, by its neighbor id.)
-    static constexpr uint32_t kBasket = 0x0C84B6F7;
+    constexpr uint32_t kBasket = kShoppingBasket;
     constexpr int kShopperInventory = 0x0F;
     constexpr size_t kNeighborId = 31, kPutAway = 0;
     const std::vector<uint32_t> home = std::move(m_shopping_home);

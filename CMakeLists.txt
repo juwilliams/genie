@@ -28,6 +28,7 @@ option(GENIE_BUILD_TESTS "Build genie unit tests" ON)
 
 include(cmake/Dependencies.cmake)
 
+add_subdirectory(thirdparty/speex)
 add_subdirectory(src)
 
 if(GENIE_BUILD_TESTS)
