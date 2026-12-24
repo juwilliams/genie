@@ -4350,6 +4350,16 @@ void NeighborhoodView::hide_script_object(int16_t id)
     if (m_selected >= 0 && m_lots[static_cast<size_t>(m_selected)].id == m_script_lot) show_lot_view();
 }
 
+void NeighborhoodView::hide_with_contents(int16_t id, int depth)
+{
+    hide_script_object(id);
+    const auto o = m_vm_objects.find(id);
+    if (o == m_vm_objects.end() || depth > 4) return;
+    for (const int16_t child : o->second.slot_contents) {
+        if (child && m_script_pickables.contains(child)) hide_with_contents(child, depth + 1);
+    }
+}
+
 void NeighborhoodView::forget_script_objects()
 {
     for (const auto& [id, pickable] : m_script_pickables) {
@@ -4471,7 +4481,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     }
     m_script_places.erase(id);
     if (how == Put::Away) {
-        hide_script_object(id);
+        hide_with_contents(id);
         return true;
     }
     // Into a rig a Sim holds (juggling's cups into the juggling rig): shown
@@ -4485,7 +4495,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
     }
     if (how == Put::Held) {
         // Shown where its holder is, then kept at the holder's hand as it moves.
-        if (!place_script_object(id, Put::At, ref)) hide_script_object(id);
+        if (!place_script_object(id, Put::At, ref)) hide_with_contents(id);
         m_script_held[id] = ref;
         std::string bone = m_event_bone;
         // The hand an animation's event names is the animation's own: played
@@ -4561,7 +4571,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
         }
     }
     if (!found) {
-        hide_script_object(id); // by something not on show: kept out of sight
+        hide_with_contents(id); // by something not on show: kept out of sight
         return true;
     }
     // Objects stand square to the tiles, turned a quarter at a time.
@@ -4596,7 +4606,7 @@ bool NeighborhoodView::place_script_object(int16_t id, SimAntics::Put how, int16
             if (const auto d = drawn_part(ref, m_lots[static_cast<size_t>(m_selected)].id)) by = d->pickable;
         }
         if (!by || !o) {
-            hide_script_object(id);
+            hide_with_contents(id);
             return true;
         }
         // (The slots' own offsets are older units, a table's 4 up: its
@@ -5649,6 +5659,7 @@ bool NeighborhoodView::play_script_animation(Walker& w, const SimAntics::PlanSte
     if (!st.object_animation.empty()) {
         const bool paired = starts_with_ci(st.object_animation, "o2a-");
         const std::string name = paired ? for_age(st.object_animation, 2) : st.object_animation;
+        update_script_graphics();
         if (const Pickable* p = animated_object(pickable_of(st.object), name, w)) {
             if (play_object_animation(p->offset, p->resource, name, false, st.mirrored)) {
                 if (auto anim = animation(name + "_anim")) object_seconds = anim->seconds();
@@ -6298,6 +6309,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
         if ((!m_vm.object_threads.empty() || !m_vm.pending_mains.empty()) && m_selected >= 0) {
             m_vm.run_object_threads(ticks, [&](int16_t owner, const SimAntics::PlanStep& st) {
                 if (st.object_animation.empty()) return;
+                update_script_graphics();
                 const Pickable* p = pickable_of(st.object ? st.object : owner);
                 if (p) play_object_animation(p->offset, p->resource, st.object_animation, false, st.mirrored);
             });
@@ -6307,6 +6319,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
             const int32_t lot = m_lots[static_cast<size_t>(m_selected)].id;
             m_vm.run_timers(ticks, [&](int16_t owner, const SimAntics::PlanStep& st) {
                 if (st.object_animation.empty()) return;
+                update_script_graphics();
                 const Pickable* p = pickable_of(st.object ? st.object : owner);
                 if (p) play_object_animation(p->offset, p->resource, st.object_animation, false, st.mirrored);
                 (void)lot;
@@ -6572,6 +6585,13 @@ bool NeighborhoodView::start_object_animation(size_t offset, const std::string& 
         }
     }
     m_instances[instance].model = a.model;
+    // A still that only sets the shape ("o-foodPrepCereal-full": how full the
+    // bowl is) leaves what's playing to play on: the milk goes on being poured.
+    if (!loop && a.animation && !a.settled && a.animation->duration_ticks > 1 && anim->duration_ticks <= 1 && anim->only_shapes()) {
+        hold_shape(a);
+        for (size_t m = 0; m < a.rest.meshes.size(); ++m) a.shape[m] = object_morph_weights(a.rest.meshes[m], *anim, 0, a.shape[m]);
+        return true;
+    }
     hold_shape(a);
     a.animation = anim;
     a.played = a.overlay ? std::make_shared<const Animation>(anim->topped_by(*a.overlay)) : anim;
@@ -6951,6 +6971,9 @@ void NeighborhoodView::run_script_events(Walker& w, const Animation& animation, 
         const auto parts = m_vm.run_event(t, static_cast<int16_t>(event));
         m_event_bone.clear();
         m_event_pose.clear();
+        // On the look the script has just given it: the cereal's bowl comes in
+        // with its new model, and a pose given the old one would be lost.
+        if (!parts.empty()) update_script_graphics();
         for (const SimAntics::PlanStep& st : parts) {
             const Pickable* p = st.object_animation.empty() ? nullptr : animated_object(pickable_of(st.object), st.object_animation, w);
             if (p) play_object_animation(p->offset, p->resource, st.object_animation, false, st.mirrored);

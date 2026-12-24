@@ -677,6 +677,14 @@ TEST_CASE("blend shapes: a face moves by them, an object's stay as they were lef
     CHECK(eaten == (std::vector<float>{0, 1}));
     CHECK(genie::object_morph_weights(pastry, reset, 0, eaten) == eaten);
     CHECK(genie::object_morph_weights(pastry, reset, 0) == (std::vector<float>{0, 0}));
+    // One that only weighs shapes is told from one that moves a node too:
+    // it's laid over the milk being poured instead of ending it.
+    CHECK(none.only_shapes());
+    genie::Animation pour = none;
+    pour.channels.emplace_back();
+    pour.channels.back().attribute = genie::AnimationChannel::Position;
+    CHECK(!pour.only_shapes());
+    CHECK(!genie::Animation{}.only_shapes());
 }
 
 TEST_CASE("an animation held at a moment stays at it")

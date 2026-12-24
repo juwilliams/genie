@@ -101,6 +101,8 @@ struct Animation {
     };
     std::vector<IkChain> ik_chains;
 
+    // Whether all it does is weigh blend shapes, moving no node.
+    bool only_shapes() const;
     float seconds() const { return static_cast<float>(duration_ticks) * kSecondsPerTick; }
     // Whose channels: any skeleton's, the Sim's (its body, face and blends)
     // or the object's in an a2o or o2a animation.
