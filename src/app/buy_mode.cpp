@@ -169,6 +169,7 @@ bool NeighborhoodView::hold_purchase(const BuyItem& item)
     h.resource = item.model;
     h.model = id;
     h.price = item.price;
+    h.heights = object_heights(item.guid);
     // Turned to face the camera, as the game hands it over.
     // (Its front is its +Y; the scene is mirrored on its way to the camera.)
     const gfx::Mat4 to_lot = m_lot_world.inverse();
@@ -198,7 +199,10 @@ void NeighborhoodView::cancel_purchase()
 {
     if (!m_buy_held) return;
     // What was picked up from the lot goes back where it was.
-    if (m_buy_held->from_lot) show_lot_object(m_buy_held->pickable, true);
+    if (m_buy_held->from_lot) {
+        show_lot_object(m_buy_held->pickable, true);
+        for (const auto& [k, at] : m_buy_held->carried) show_lot_object(k, true);
+    }
     m_buy_held.reset();
     m_buy_rotating = false;
     sync_openings();
@@ -361,6 +365,14 @@ bool NeighborhoodView::wall_spot(float nx, float ny, int level, float px, float 
     return false;
 }
 
+bool NeighborhoodView::turned_in_slot(BuyHeld& h, int quarter)
+{
+    if (quarter == h.quarter) return false;
+    h.quarter = quarter;
+    if (h.holder) h.slot_place = placement(h.slot_place.m[12], h.slot_place.m[13], h.slot_place.m[14], quarter);
+    return true;
+}
+
 void NeighborhoodView::update_purchase()
 {
     if (!m_buy_held || m_selected < 0) return;
@@ -377,6 +389,20 @@ void NeighborhoodView::update_purchase()
     if (ww <= 0 || wh <= 0) return;
     float px = 0, py = 0;
     const int level = cursor_floor(mx / ww, my / wh, m_view_level, px, py);
+    // On a counter, a table, under a counter's top... (Not while it's being
+    // turned: it stays in the slot it was over.)
+    if (m_buy_rotating && h.holder && level >= 0) {
+        const float dx = px - m_buy_anchor[0], dy = py - m_buy_anchor[1];
+        if (dx * dx + dy * dy > 0.25f && turned_in_slot(h, quarter_of(std::atan2(-dx, dy)))) buy_sound("ui_object_rotate");
+        return;
+    }
+    if (find_slot(mx / ww, my / wh, h)) {
+        if (level >= 0 && !m_buy_rotating) m_buy_cursor = {px, py};
+        h.on_lot = true;
+        h.valid = placement_ok(h, h.why);
+        h.tiles.clear();
+        return;
+    }
     if (level < 0) {
         h.on_lot = false;
         return;
@@ -425,6 +451,16 @@ void NeighborhoodView::update_purchase()
 bool NeighborhoodView::placement_ok(const BuyHeld& h, std::string& why) const
 {
     if (m_selected < 0 || m_buy_floor.levels() == 0) return false;
+    if (h.holder) {
+        if (!h.slot_free) why = "something is already there";
+        return h.slot_free;
+    }
+    if (!(h.heights & 1) && !h.on_wall) {
+        constexpr uint16_t kInCounters = 0x300; // a sink's place and the space under the top
+        why = h.heights & ~kInCounters ? "it goes on a counter or a table" : "it goes in a counter";
+        if (h.heights == 0x8) why = "it goes on a counter";
+        return false;
+    }
     const int32_t lot_id = m_lots[static_cast<size_t>(m_selected)].id;
     LotWalkMap::Footprint f;
     f.min[0] = h.outline[0], f.min[1] = h.outline[1], f.max[0] = h.outline[2], f.max[1] = h.outline[3];
@@ -541,7 +577,7 @@ bool NeighborhoodView::place_purchase()
     auto& pickables = m_lot_pickables[lot.id];
     auto& levels = m_lot_levels[lot.id];
     auto& walk = m_lot_walk_inputs[lot.id];
-    const gfx::Mat4 local = placement(h.x, h.y, h.z, h.quarter);
+    const gfx::Mat4 local = held_place(h);
     // Build mode's Undo takes it back (or back where it was).
     BuildStep step;
     step.kind = h.from_lot ? BuildStep::Moved : BuildStep::Bought;
@@ -557,21 +593,20 @@ bool NeighborhoodView::place_purchase()
     };
     if (h.from_lot) {
         // Moved: the same object, somewhere else.
-        Pickable& p = pickables[h.pickable];
+        // What stands on it comes along. In a slot nothing walks around it
+        // (its holder is in the way already).
+        const Pickable p = pickables[h.pickable];
+        const auto id = static_cast<int16_t>(p.object_id);
+        const auto o = m_vm_objects.find(id);
+        const bool was_in_slot = o != m_vm_objects.end() && o->second.container != 0;
         if (h.footprint) {
-            for (auto& f : walk.objects) {
-                if (std::equal(f.transform, f.transform + 16, p.local.m)) {
-                    f = footprint_for(local);
-                    break;
-                }
-            }
+            const auto same = [&](const LotWalkMap::Footprint& f) { return std::equal(f.transform, f.transform + 16, p.local.m); };
+            const size_t had = std::erase_if(walk.objects, same);
+            if (!h.holder && (had || was_in_slot)) walk.objects.push_back(footprint_for(local));
         }
-        p.local = local;
-        if (p.offset < contents.size()) contents[p.offset].world = m_lot_world * local;
-        const size_t instance = m_lot_contents_start + p.offset;
-        if (instance < m_instances.size()) m_instances[instance].world = m_lot_world * local;
-        if (p.offset < levels.content_level.size()) levels.content_level[p.offset] = h.level;
-        if (p.offset < levels.content_spots.size()) levels.content_spots[p.offset].clear();
+        move_lot_object(h.pickable, local, h.level);
+        for (const auto& [k, at] : h.carried) move_lot_object(k, local * at, h.level);
+        put_in_slot(id, h.holder, h.slot);
         log::info("Moved {} to ({:.1f}, {:.1f}) on level {}", p.resource, h.x, h.y, h.level);
         buy_sound("ui_object_plop");
         m_buy_held.reset();
@@ -593,17 +628,23 @@ bool NeighborhoodView::place_purchase()
         levels.content_level[offset] = h.level;
         // Its own id for scripts, after every id on the lot.
         int16_t object_id = 1;
-        for (const auto& [id, o] : m_vm_objects) object_id = std::max<int16_t>(object_id, static_cast<int16_t>(id + 1));
+        for (const auto& [id, o] : m_vm_objects) {
+            // (Not after those scripts make, numbered down from the top.)
+            if (m_script_objects.contains(id) || m_virtual_parts.contains(id)) continue;
+            object_id = std::max<int16_t>(object_id, static_cast<int16_t>(id + 1));
+        }
         for (const auto& b : m_lot_bought[lot.id]) object_id = std::max<int16_t>(object_id, static_cast<int16_t>(b.object_id + 1));
+        while (m_vm_objects.contains(object_id)) ++object_id;
         pickables.push_back({offset, h.resource, local, static_cast<uint16_t>(object_id)});
         // Stairs are walked over (sync_stairs), not around; doors and gates
         // through (sync_openings gives them their way across the wall), and
         // windows stand in a wall, as the lot's own do.
-        if (h.footprint && lower(h.resource).find("staircase") == std::string::npos && !is_opening_name(h.resource)) {
+        if (!h.holder && h.footprint && lower(h.resource).find("staircase") == std::string::npos && !is_opening_name(h.resource)) {
             walk.objects.push_back(footprint_for(local));
         }
         m_lot_bought[lot.id].push_back({offset, h.guid, object_id});
         add_bought_vm_object(h.guid, object_id);
+        if (h.holder) put_in_slot(object_id, h.holder, h.slot);
         if (m_lot_funds) *m_lot_funds -= h.price;
         want_bought(h.guid, h.price);
         buy_sound("ui_object_buy");
@@ -623,19 +664,49 @@ bool NeighborhoodView::place_purchase()
 
 void NeighborhoodView::add_bought_vm_object(uint32_t guid, int16_t object_id)
 {
-    VmObject o;
-    o.id = object_id;
-    o.guid = guid;
-    if (const ObjectDefinition* def = m_definitions.find(guid)) {
-        o.definition = def->fields;
-        o.private_group = def->group;
-        o.semi_group = m_behaviors.semi_global_group(def->group);
-        o.definition_instance = def->instance;
+    const ObjectDefinition* def = m_definitions.find(guid);
+    if (!def) return;
+    remove_bought_vm_object(object_id);
+    m_vm_objects[object_id] = new_vm_object(*def, guid, object_id);
+    m_vm.object_ids.insert(std::upper_bound(m_vm.object_ids.begin(), m_vm.object_ids.end(), object_id), object_id);
+    face_as_drawn(object_id);
+    const int32_t lot = m_lots[static_cast<size_t>(m_selected)].id;
+    if (m_script_lot != lot) {
+        forget_script_objects();
+        m_script_lot = lot;
     }
-    m_vm_objects[object_id] = std::move(o);
-    if (std::find(m_vm.object_ids.begin(), m_vm.object_ids.end(), object_id) == m_vm.object_ids.end()) {
-        m_vm.object_ids.push_back(object_id);
-        std::sort(m_vm.object_ids.begin(), m_vm.object_ids.end());
+    // Set up by its own scripts, as the game makes any object: without this
+    // an alarm never watched for burglars, and nothing knew how good it was.
+    m_vm.run_init(object_id);
+    m_script_graphic.try_emplace(object_id, m_vm_objects[object_id].data[0]);
+    m_vm.start_made(object_id);
+    face_as_drawn(object_id);
+}
+
+void NeighborhoodView::remove_bought_vm_object(int16_t object_id)
+{
+    const auto o = m_vm_objects.find(object_id);
+    if (o == m_vm_objects.end()) return;
+    put_in_slot(object_id, 0, -1);
+    // What its scripts made and hung on it (a phone's handset) goes with it.
+    const std::vector<int16_t> held = o->second.slot_contents;
+    for (const int16_t child : held) {
+        if (child && m_script_objects.contains(child) && !m_adopted.contains(child)) m_vm.take_away(child);
+    }
+    m_vm.finish_removals();
+    std::vector<int16_t> gone{object_id};
+    for (const auto& [part, whole] : m_virtual_parts) {
+        if (whole == object_id) gone.push_back(part);
+    }
+    for (const int16_t id : gone) {
+        silence_object(id);
+        m_virtual_parts.erase(id);
+        m_script_objects.erase(id);
+        m_script_graphic.erase(id);
+        m_vm.object_threads.erase(id);
+        std::erase(m_vm.pending_mains, id);
+        std::erase(m_vm.object_ids, id);
+        m_vm_objects.erase(id);
     }
 }
 
@@ -648,8 +719,7 @@ void NeighborhoodView::restore_buy_changes(const LotRecord& lot)
     }
     if (auto sold = m_lot_sold.find(lot.id); sold != m_lot_sold.end()) {
         for (const uint16_t id : sold->second) {
-            m_vm_objects.erase(static_cast<int16_t>(id));
-            std::erase(m_vm.object_ids, static_cast<int16_t>(id));
+            remove_bought_vm_object(static_cast<int16_t>(id));
         }
     }
 }
@@ -710,13 +780,14 @@ int NeighborhoodView::object_value(size_t pickable) const
     auto o = m_vm_objects.find(static_cast<int16_t>(pickables[pickable].object_id));
     if (o == m_vm_objects.end()) return 0;
     const auto& d = o->second.definition;
-    const int price = d[objd_field::Price];
+    const ObjectDefinition* def = m_definitions.find(o->second.guid); // (a whole object can take on its part's)
+    const int price = def ? def->fields[objd_field::Price] : d[objd_field::Price];
     // Bought since Buy mode opened: all of it back, as in the game.
     if (m_buy_session.contains(pickable)) return price;
     return buy_sale_value(price, d[objd_field::InitialDepreciation], d[objd_field::DepreciationLimit]);
 }
 
-bool NeighborhoodView::sell_object(size_t pickable)
+bool NeighborhoodView::sell_object(size_t pickable, bool with_sound)
 {
     if (m_selected < 0) return false;
     const int32_t lot_id = m_lots[static_cast<size_t>(m_selected)].id;
@@ -726,6 +797,17 @@ bool NeighborhoodView::sell_object(size_t pickable)
         log::info("{} is in use and can't be sold", pickables[pickable].resource);
         return false;
     }
+    // What stands on it is sold too (food and the like is thrown out).
+    const std::vector<size_t> on_it = things_on(pickable);
+    for (const size_t k : on_it) {
+        if (!object_in_use(k)) continue;
+        log::info("{} on {} is in use, so it can't be sold", pickables[k].resource, pickables[pickable].resource);
+        return false;
+    }
+    for (const size_t k : on_it) {
+        const auto id = static_cast<int16_t>(pickables[k].object_id);
+        if (id && (!m_script_objects.contains(id) || m_adopted.contains(id))) sell_object(k, false);
+    }
     Pickable& p = pickables[pickable];
     const int value = object_value(pickable);
     // Out of what Sims walk around, off the floor and out of scripts' reach.
@@ -733,8 +815,7 @@ bool NeighborhoodView::sell_object(size_t pickable)
     std::erase_if(walk.objects, [&](const LotWalkMap::Footprint& f) { return std::equal(f.transform, f.transform + 16, p.local.m); });
     show_lot_object(pickable, false);
     m_lot_sold[lot_id].insert(p.object_id);
-    m_vm_objects.erase(static_cast<int16_t>(p.object_id));
-    std::erase(m_vm.object_ids, static_cast<int16_t>(p.object_id));
+    remove_bought_vm_object(static_cast<int16_t>(p.object_id));
     if (m_lot_funds) *m_lot_funds += value;
     note_build_step({BuildStep::Sold, pickable, {}, {}, value});
     if (m_buy_hover == static_cast<int>(pickable)) set_buy_hover(-1);
@@ -742,7 +823,7 @@ bool NeighborhoodView::sell_object(size_t pickable)
     log::info("Sold {} for §{}{}", p.resource, value, m_lot_funds ? std::format("; §{} to spend", *m_lot_funds) : std::string());
     rebuild_walk_map();
     sync_openings();
-    buy_sound("ui_object_sell");
+    if (with_sound) buy_sound("ui_object_sell");
     return true;
 }
 
@@ -768,13 +849,13 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
         if (m_buy_held) {
             // , and . turn what's held (the camera's quarter turns otherwise).
             if (ev.key.key == SDLK_COMMA) {
-                m_buy_held->quarter = (m_buy_held->quarter + 1) & 3;
+                turned_in_slot(*m_buy_held, (m_buy_held->quarter + 1) & 3);
                 buy_sound("ui_object_rotate");
                 update_purchase();
                 return true;
             }
             if (ev.key.key == SDLK_PERIOD) {
-                m_buy_held->quarter = (m_buy_held->quarter + 3) & 3;
+                turned_in_slot(*m_buy_held, (m_buy_held->quarter + 3) & 3);
                 buy_sound("ui_object_rotate");
                 update_purchase();
                 return true;
@@ -783,6 +864,7 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
             if (ev.key.key == SDLK_DELETE || ev.key.key == SDLK_BACKSPACE) {
                 if (m_buy_held->from_lot) {
                     const size_t k = m_buy_held->pickable;
+                    for (const auto& [on_it, at] : m_buy_held->carried) show_lot_object(on_it, true);
                     m_buy_held.reset();
                     show_lot_object(k, true);
                     sell_object(k);
@@ -856,8 +938,18 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
             h.y = p.local.m[13];
             h.z = p.local.m[14];
             set_up_held(h);
+            const auto o = m_vm_objects.find(static_cast<int16_t>(p.object_id));
+            if (o != m_vm_objects.end()) h.heights = object_heights(o->second.guid);
+            for (const size_t on_it : things_on(*k)) {
+                h.carried.emplace_back(on_it, p.local.inverse() * m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id][on_it].local);
+            }
+            if (std::any_of(h.carried.begin(), h.carried.end(), [&](const auto& c) { return object_in_use(c.first); })) {
+                log::info("Something on {} is in use, so it can't be moved", p.resource);
+                return true;
+            }
             set_buy_hover(-1);
             show_lot_object(*k, false);
+            for (const auto& [on_it, at] : h.carried) show_lot_object(on_it, false);
             sync_openings();
             buy_sound("ui_object_pickup");
             m_buy_held = std::move(h);
@@ -894,9 +986,17 @@ void NeighborhoodView::draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& l
     if (lower(h.resource).find("staircasestraight") != std::string::npos && held_stairs_short(h)) {
         model = short_stairs_model(h.resource);
     }
-    gfx::ModelInstance ghost{model, m_lot_world * placement(h.x, h.y, h.z, h.quarter)};
+    gfx::ModelInstance ghost{model, m_lot_world * held_place(h)};
     ghost.highlight = h.valid ? 0.35f : -0.8f;
     draw.push_back(ghost);
+    for (const auto& [k, at] : h.carried) {
+        const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+        const size_t instance = k < pickables.size() ? m_lot_contents_start + pickables[k].offset : m_instances.size();
+        if (instance >= m_instances.size()) continue;
+        gfx::ModelInstance on_it{m_instances[instance].model, m_lot_world * held_place(h) * at};
+        on_it.highlight = ghost.highlight;
+        draw.push_back(on_it);
+    }
     m_model_renderer.draw(vp, draw, light, lamps);
 }
 

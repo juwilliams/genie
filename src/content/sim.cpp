@@ -1329,12 +1329,22 @@ std::string mirrored_bone(std::string_view name)
     return out;
 }
 
-void mirror_object_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& world)
+void mirror_object_pose(const SimSkeleton& skeleton, const Animation& animation, std::vector<SimTransform>& world)
 {
     // About its own middle, where its root joint rests: a car's is a tile
     // from its origin, and mirrored about that it jumped aside. How each
     // joint has moved is mirrored, not where it is: what the animation
-    // doesn't move (the wheels, which have no counterpart) stays put.
+    // doesn't move (the wheels, which have no counterpart) stays put. What
+    // it moves from side to side on its own goes where it is, mirrored: a
+    // pinball rests in its lane at the right, and its way over the table
+    // mirrored from there ran outside the machine.
+    const auto wanders = [&](const std::string& bone) {
+        const AnimationChannel* at = animation.find(bone, AnimationChannel::Position, 1, Animation::Skeletons::Object);
+        if (!at || at->kind != AnimationChannel::Vector || at->components.empty() || at->components[0].size() < 2) return false;
+        const auto& keys = at->components[0];
+        const auto [low, high] = std::minmax_element(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.value < b.value; });
+        return high->value - low->value > 0.01f;
+    };
     const int root = skeleton.find("root_trans");
     const float middle = root < 0 ? 0 : skeleton.bones[static_cast<size_t>(root)].world.m[0][3];
     const size_t n = std::min(world.size(), skeleton.bones.size());
@@ -1342,8 +1352,17 @@ void mirror_object_pose(const SimSkeleton& skeleton, std::vector<SimTransform>& 
     for (size_t b = 0; b < n; ++b) moved[b] = world[b] * skeleton.bones[b].world.inverse();
     for (size_t b = 0; b < n; ++b) {
         const int m = skeleton.find(mirrored_bone(skeleton.bones[b].name));
-        const SimTransform& from = moved[m >= 0 && static_cast<size_t>(m) < n ? static_cast<size_t>(m) : b];
+        const bool alone = m < 0 || static_cast<size_t>(m) >= n || static_cast<size_t>(m) == b;
         SimTransform out;
+        if (alone && wanders(skeleton.bones[b].name)) {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) out.m[r][c] = (r == 0) != (c == 0) ? -world[b].m[r][c] : world[b].m[r][c];
+                out.m[r][3] = r == 0 ? 2 * middle - world[b].m[r][3] : world[b].m[r][3];
+            }
+            world[b] = out;
+            continue;
+        }
+        const SimTransform& from = moved[alone ? b : static_cast<size_t>(m)];
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) out.m[r][c] = (r == 0) != (c == 0) ? -from.m[r][c] : from.m[r][c];
             const float at = from.m[r][0] * 2 * middle + from.m[r][3];
@@ -1493,7 +1512,7 @@ std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const
     auto world = pose_skeleton(skeleton, animation, tick, Animation::Skeletons::Object);
     // Mirrored, as the Sim's half of a mirrored pair is: the chair pulled
     // out to the other side.
-    if (mirrored) mirror_object_pose(skeleton, world);
+    if (mirrored) mirror_object_pose(skeleton, animation, world);
     std::vector<SimTransform> out;
     for (size_t b = 0; b < skeleton.bones.size() && b < world.size(); ++b) {
         const int32_t id = skeleton.bones[b].bone_id;

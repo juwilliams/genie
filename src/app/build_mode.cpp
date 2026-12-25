@@ -797,8 +797,7 @@ void NeighborhoodView::replay_object_step(const BuildStep& step, bool undo)
             drop_footprint();
             show_lot_object(step.pickable, false);
             m_lot_sold[lot].insert(p.object_id);
-            m_vm_objects.erase(static_cast<int16_t>(p.object_id));
-            std::erase(m_vm.object_ids, static_cast<int16_t>(p.object_id));
+            remove_bought_vm_object(static_cast<int16_t>(p.object_id));
             if (m_lot_funds) *m_lot_funds += money;
         }
     };

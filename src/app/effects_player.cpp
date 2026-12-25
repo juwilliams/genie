@@ -386,6 +386,13 @@ int EffectsPlayer::start(const std::string& name, const Mat4& where, bool on_wat
     return id;
 }
 
+void EffectsPlayer::move(int id, const Mat4& where)
+{
+    for (auto& p : m_playing) {
+        if (p->id == id) p->where = where;
+    }
+}
+
 void EffectsPlayer::stop(int id)
 {
     std::erase_if(m_playing, [id](const auto& p) { return p->id == id; });

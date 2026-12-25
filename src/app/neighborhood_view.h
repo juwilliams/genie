@@ -155,6 +155,8 @@ public:
     // (later calls are ignored). Returns how many Sims were placed (those
     // without a body are left out).
     size_t move_in_family(int32_t lot, const std::vector<MovingSim>& sims);
+    // A Sim the scripts brought before, out of the world again.
+    int16_t out_of_world(int16_t sim);
     // A neighbor brought onto the open lot by a script (lot_residents.cpp):
     // its Sim, out of sight until placed. Its object id.
     std::optional<int16_t> add_neighbor_sim(int16_t neighbor);
@@ -402,6 +404,9 @@ private:
     void add_roads(const std::vector<RoadDecoration>& roads, const std::string& terrain_type);
     std::vector<RoadDecoration> m_road_tiles; // from load_decorations() until add_roads()
     int model_id(const std::string& cres_name);
+    // A neighborhood decoration's: one that plays an effect (a waterfall, a
+    // flock of birds) shows that instead of its marker's meshes.
+    int decoration_model(const std::string& cres_name);
     // The model without the wall-shadow parts that `keep` doesn't list (one
     // flag per wall-shadow part, in mesh order); -1 if unavailable.
     // `cutout`: a sink's mask, cutting the hole for it in a counter's top.
@@ -503,11 +508,19 @@ private:
         int merged = -1; // the instances merged into one model, drawn in their place (-1: none)
         std::unique_ptr<gfx::LotTerrainRenderer> ground; // null: the imposter's ground stays
         std::vector<gfx::PointLight> lamps; // its lamps (scene space), lit at night
+        std::optional<std::array<float, 4>> cutout; // with pools or ponds: where its own ground shows instead of the neighborhood's
     };
     std::vector<LotPreview> m_previews;            // per entry of m_lots
     std::vector<gfx::ModelInstance> m_preview_draw; // this frame's preview models
     float lot_distance(const LotRecord& lot) const; // from the camera
     bool preview_shown(size_t index) const;
+    // The neighborhood's ground inside a lot (scene min x, min z, max x,
+    // max z), a touch in from its edges.
+    static std::array<float, 4> ground_cutout(const LotRecord& lot, const LotArchitecture& arch);
+    // The neighborhood's ground gives way to the open lot's own and to that
+    // of neighbours with water, whose beds lie under it.
+    void cut_out_lots();
+    std::optional<std::array<float, 4>> m_lot_cutout; // the open lot's
     void build_lot_preview(size_t index);
     void update_lot_previews();
     // The full lots' ground and models, or (`water`) their pools and ponds.
@@ -680,7 +693,7 @@ private:
     // The game's behaviour scripts, run against the open lot's objects as the
     // game saved them: for now, to check which interactions are offered.
     BehaviorLibrary m_behaviors{m_resources};
-    ObjectDefinitions m_definitions{m_resources};
+    mutable ObjectDefinitions m_definitions{m_resources};
     std::unordered_map<int16_t, VmObject> m_vm_objects;
     double m_lockout_ticks = 0; // game ticks not yet taken off objects' lockout counts
     std::map<std::filesystem::path, std::unordered_map<uint32_t, std::vector<int16_t>>> m_person_data; // by neighbourhood folder
@@ -804,8 +817,41 @@ private:
         bool valid = false;      // it can go down here
         std::string why;         // why not
         std::vector<std::array<int, 2>> tiles; // the tiles it covers, for the grid under it
+        // Where it can go (buy_slots.cpp): bit n - 1 for places of kind n
+        // (container_slot_kinds), bit 0 the floor.
+        uint16_t heights = 1;
+        // The slot under the mouse it would go in (a counter's top, the space
+        // under it): whose, by its id for scripts (0: none), and where that is.
+        int16_t holder = 0;
+        int slot = -1;
+        int16_t last_holder = 0; // it's turned to face as a holder does on reaching it
+        gfx::Mat4 slot_place;
+        bool slot_free = false;
+        // What stands on it, moved along: pickables, and where from it.
+        std::vector<std::pair<size_t, gfx::Mat4>> carried;
     };
     std::optional<BuyHeld> m_buy_held;
+    // Where what's held stands: on the floor, on a wall or in a slot.
+    static gfx::Mat4 held_place(const BuyHeld& h);
+    // The heights an object can be put down at, as its Init sets them.
+    uint16_t object_heights(uint32_t guid);
+    std::unordered_map<uint32_t, uint16_t> m_object_heights; // by GUID
+    // The slot under the mouse `h` can go in, if any: what's under it, or
+    // for what can't stand on the floor, the nearest to it.
+    bool find_slot(float nx, float ny, BuyHeld& h);
+    bool slot_is_free(const VmObject& holder, const std::vector<int>& kinds, size_t slot, int16_t held) const;
+    std::unordered_map<uint32_t, std::vector<int>> m_slot_kinds; // container_slot_kinds, by GUID
+    bool turned_in_slot(BuyHeld& h, int quarter); // turns what's held, where it is; false if it faces so already
+    // Puts an object in another's slot, or (holder 0) takes it out of what
+    // holds it, and has the scripts of both react: a counter shows its open
+    // cabinet for a dishwasher, and a hole for a sink.
+    void put_in_slot(int16_t id, int16_t holder, int slot);
+    void update_holder(int16_t id);
+    // What stands on or in an object, what stands on that...
+    std::vector<size_t> things_on(size_t pickable) const;
+    void move_lot_object(size_t pickable, const gfx::Mat4& local, int level);
+    // Its direction for scripts (object data 1), from how it stands.
+    void face_as_drawn(int16_t id);
     // Doors, windows and arches (build_mode.cpp), placed as Buy mode places
     // what hangs on walls: whether one can go where `h` is (a plain wall
     // behind each tile it takes, no other door or window there).
@@ -858,6 +904,9 @@ private:
         int16_t object_id = 0;
     };
     std::unordered_map<int32_t, std::vector<Bought>> m_lot_bought;        // by lot id
+    // An object as the game makes one: its numbers before its Init runs.
+    VmObject new_vm_object(const ObjectDefinition& def, uint32_t guid, int16_t id);
+    bool is_bought(int16_t object_id, int32_t lot) const;
     std::unordered_map<int32_t, std::unordered_set<uint16_t>> m_lot_sold; // object ids, by lot id
     bool buy_event(const SDL_Event& ev);
     void set_up_held(BuyHeld& h);
@@ -873,8 +922,9 @@ private:
     void show_lot_object(size_t pickable, bool shown);
     void set_buy_hover(int pickable);
     int object_value(size_t pickable) const;
-    bool sell_object(size_t pickable);
+    bool sell_object(size_t pickable, bool with_sound = true);
     void add_bought_vm_object(uint32_t guid, int16_t object_id);
+    void remove_bought_vm_object(int16_t object_id);
     void restore_buy_changes(const LotRecord& lot);
     void rebuild_walk_map();
     void draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps);
@@ -969,6 +1019,7 @@ private:
         // script played is over, and carried along as the vehicle moves.
         std::shared_ptr<const Animation> seat_pose;
         double seat_time = 0; // how long it has been doing that, in seconds
+        float seat_turn = 0; // how far that pose is turned from the way the Sim faces
         std::optional<std::array<float, 3>> got_in_from; // where it stood (x, y, yaw) before it was snapped in
         float pending_turn = 0; // the turn the animation playing ends with (its heading offset), not yet taken
         int level = 0;

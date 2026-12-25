@@ -209,7 +209,7 @@ void NeighborhoodView::apply_decoration_edit(const DecorationEdit& e, bool forwa
     // Its model in the scene, made the first time it's shown.
     if (d.instance >= m_instances.size() && !d.removed) {
         const DecorationItem* item = deco_item(d.guid);
-        const int model = item ? model_id(item->model + "_cres") : -1;
+        const int model = item ? decoration_model(item->model + "_cres") : -1;
         if (model >= 0) {
             m_instances.push_back({model, decoration_world(d.x, d.y, d.z, d.rotation)});
             d.instance = m_instances.size() - 1;

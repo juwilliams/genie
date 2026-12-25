@@ -36,7 +36,8 @@ in float v_height;
 in vec2 v_uv;
 in vec2 v_ground;
 in vec3 v_world;
-uniform vec4 u_cutout;
+uniform vec4 u_cutouts[32]; // TerrainRenderer::kMaxCutouts
+uniform int u_cutout_count;
 uniform float u_night;
 uniform float u_sea;
 uniform vec3 u_has;
@@ -47,7 +48,9 @@ uniform sampler2D u_beach;
 uniform sampler2D u_map;
 out vec4 o_color;
 void main() {
-    if (all(greaterThan(v_ground, u_cutout.xy)) && all(lessThan(v_ground, u_cutout.zw))) discard;
+    for (int i = 0; i < u_cutout_count; ++i) {
+        if (all(greaterThan(v_ground, u_cutouts[i].xy)) && all(lessThan(v_ground, u_cutouts[i].zw))) discard;
+    }
     vec3 n = normalize(v_normal);
     float h = v_height - u_sea;
     vec3 sand = u_has.z > 0.5 ? texture(u_beach, v_uv).rgb : vec3(0.76, 0.70, 0.50);
@@ -245,7 +248,9 @@ void TerrainRenderer::draw_ground(const Mat4& vp, const Lighting& lighting, cons
     gl::UseProgram(m_program);
     gl::UniformMatrix4fv(m_u_vp, 1, gl::FALSE_, vp.m);
     gl::Uniform1f(m_u_sea, m_sea_level);
-    gl::Uniform4f(gl::GetUniformLocation(m_program, "u_cutout"), m_cutout[0], m_cutout[1], m_cutout[2], m_cutout[3]);
+    const auto cutouts = static_cast<GLsizei>(std::min(m_cutouts.size(), kMaxCutouts));
+    gl::Uniform1i(gl::GetUniformLocation(m_program, "u_cutout_count"), cutouts);
+    if (cutouts > 0) gl::Uniform4fv(gl::GetUniformLocation(m_program, "u_cutouts"), cutouts, m_cutouts[0].data());
     float eye[4];
     eye_of(vp, eye);
     set_light_uniforms(m_program, lighting, eye);

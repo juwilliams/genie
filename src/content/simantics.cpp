@@ -680,6 +680,27 @@ void SimAntics::run_init(int16_t id)
     m_reason = outer_reason;
 }
 
+void SimAntics::start_made(int16_t id)
+{
+    if (!m_objects(id)) return;
+    pending_mains.push_back(id);
+    if (!make_parts) return;
+    constexpr size_t kCategory = 59;
+    for (const int16_t part : make_parts(id)) {
+        object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), part), part);
+        run_init(part);
+        VmObject* p = m_objects(part);
+        if (!p) continue;
+        pending_mains.push_back(part);
+        VmObject* whole = m_objects(id);
+        if (whole && p->data.size() > kCategory && whole->data.size() > kCategory && p->data[kCategory] && !whole->data[kCategory]) {
+            whole->data[kCategory] = p->data[kCategory];
+            p->data[kCategory] = 0;
+            whole->definition = p->definition; // its GUID stays its own
+        }
+    }
+}
+
 void SimAntics::run_entry(int16_t id, size_t entry, const std::function<void(const PlanStep&)>& animate)
 {
     VmObject* o = m_objects(id);
@@ -2026,6 +2047,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // instructions a live thread may run, thousands of objects.
         constexpr size_t kObjectCost = 250;
         m_steps += kObjectCost;
+        // Flag 0x40: what the inventory token just found stands for, not the
+        // GUID given, which is a developer's test object ("Townies Found!",
+        // it told whoever came home from shopping). Such objects aren't made
+        // here: the groceries are brought home by lot_residents.
+        if (ins.operands[5] & 0x40) return Step::False;
         if (guid == 0 && (ins.operands[5] & 0x04)) {
             // No GUID, and flag 0x04: the Sim of the neighbor in the stack
             // object ("NPC - Create Out Of World": the townie picked to
@@ -2092,23 +2118,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             f.stack_object = before;
             return Step::False;
         }
-        if (m_objects(*id)) pending_mains.push_back(*id);
-        if (make_parts) {
-            constexpr size_t kCategory = 59;
-            for (const int16_t part : make_parts(*id)) {
-                object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), part), part);
-                run_init(part);
-                VmObject* p = m_objects(part);
-                if (!p) continue;
-                pending_mains.push_back(part);
-                VmObject* whole = m_objects(*id);
-                if (whole && p->data.size() > kCategory && whole->data.size() > kCategory && p->data[kCategory] && !whole->data[kCategory]) {
-                    whole->data[kCategory] = p->data[kCategory];
-                    p->data[kCategory] = 0;
-                    whole->definition = p->definition; // its GUID stays its own
-                }
-            }
-        }
+        start_made(*id);
         return Step::True;
     }
     case 0x10: { // Find Location For: the stack object, around me (or an object in a local)
@@ -2466,7 +2476,9 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
         }
         if (how == 4) {
-            if (!bone.empty()) effect(*object, false, "", bone);
+            // (With no bone named, all on it: spoiled food taken off a
+            // counter left its flies there for good.)
+            effect(*object, false, "", bone);
             return Step::True;
         }
         const uint16_t index = (ins.operands[10] & 0x08) ? static_cast<uint16_t>(me.temps[0]) : ins.operand16(4);

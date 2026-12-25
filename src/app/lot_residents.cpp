@@ -146,6 +146,24 @@ const ObjectDefinition* NeighborhoodView::job_template(const std::filesystem::pa
     return nullptr;
 }
 
+int16_t NeighborhoodView::out_of_world(int16_t sim)
+{
+    // One brought before (the driver of the taxi that came earlier) and asked
+    // for again: as if just made, out of the world with nothing it was doing.
+    // Still standing on the lot, it couldn't be put at the wheel of a car
+    // that wasn't shown yet, and the taxi drove off without a driver.
+    for (Walker& w : m_walkers) {
+        if (static_cast<int16_t>(w.object_id) != sim || w.household) continue;
+        if (!w.away) end_activity(w);
+        leave_seat(w);
+        w.seat_pose = nullptr;
+        w.overlays.clear();
+        m_vm.contain(sim, 0, -1);
+        place_walker(w, SimAntics::Put::Away, 0);
+    }
+    return sim;
+}
+
 std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
 {
     // A townie the scripts bring onto the open lot (the shop's clerk, made
@@ -159,7 +177,7 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
     }
     if (!guid) return std::nullopt;
     for (const auto& [id, o] : m_vm_objects) {
-        if (o.person && o.guid == guid) return id; // already here
+        if (o.person && o.guid == guid) return out_of_world(id); // already here
     }
     const auto character = m_hood_characters.find(guid);
     if (character == m_hood_characters.end()) return std::nullopt;

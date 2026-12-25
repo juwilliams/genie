@@ -93,6 +93,14 @@ struct ObjectDefinition {
 // empty when it has none.
 std::vector<std::string> object_model_names(const ResourceIndex& resources, const ObjectDefinition& def);
 
+// What goes in each of an object's container slots, by the slot's number: the
+// kind of place it is (1 the floor, 2 a coffee table's top, 3 a desk's or
+// dining table's, 4 a counter's, 5 only what scripts put there, 6 a sofa,
+// 8 an end table's, 9 a sink's place in a counter, 10 the space under a
+// counter's top, 11 a mantelpiece...). An object says in its "allowed
+// heights" (object data 4) where it can go: bit n - 1 for places of kind n.
+std::vector<int> container_slot_kinds(const ResourceIndex& resources, const ObjectDefinition& def);
+
 // Where an object holds what sits in its container slot `slot` (the slot
 // number an object in it saves): the name of the bone in the object's model
 // ("slot_counter_std_0"), lowercase, or empty for the model's own origin.

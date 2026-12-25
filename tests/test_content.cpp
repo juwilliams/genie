@@ -602,6 +602,7 @@ TEST_CASE("a container slot names the bone that holds what sits in it")
     for (const auto& [type, bone] : items) {
         std::vector<uint8_t> item(78, 0);
         item[0] = static_cast<uint8_t>(type);
+        put32(item, 58, static_cast<uint32_t>(4 + bone)); // the kind of place it is
         put32(item, 70, static_cast<uint32_t>(bone));
         slot.insert(slot.end(), item.begin(), item.end());
     }
@@ -626,6 +627,7 @@ TEST_CASE("a container slot names the bone that holds what sits in it")
     CHECK(container_slot_bone(index, def, 1) == std::optional<std::string>("slot_counter_dec_0"));
     CHECK(container_slot_bone(index, def, 2) == std::optional<std::string>(""));
     CHECK(!container_slot_bone(index, def, 3));
+    CHECK(container_slot_kinds(index, def) == std::vector<int>({4, 7, 6}));
     def.fields[20] = 0x81; // no such SLOT
     CHECK(!container_slot_bone(index, def, 0));
 }
