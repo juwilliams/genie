@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <fstream>
 #include <mutex>
+#include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -15,6 +17,8 @@ namespace {
 std::mutex g_mutex;
 Level g_level = Level::Info;
 std::ofstream g_file;
+std::function<void(std::string_view)> g_listener;
+std::thread::id g_listening; // the thread it was set on: the only one heard
 
 const char* level_name(Level level)
 {
@@ -55,8 +59,15 @@ void close_file()
     g_file.close();
 }
 
+void set_listener(std::function<void(std::string_view)> listener)
+{
+    g_listener = std::move(listener);
+    g_listening = std::this_thread::get_id();
+}
+
 void write(Level level, std::string_view message)
 {
+    if (g_listening == std::this_thread::get_id() && g_listener) g_listener(message);
     if (level < g_level) {
         return;
     }

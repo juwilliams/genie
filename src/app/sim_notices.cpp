@@ -79,6 +79,17 @@ std::string NeighborhoodView::notice_name(int16_t object, bool full)
     return {};
 }
 
+std::string NeighborhoodView::offered_name(const SimAntics::ActionString& a, int16_t me)
+{
+    if (a.name.find('$') == std::string::npos) return a.name;
+    SimAntics::Notification n;
+    n.text = a.name;
+    n.me = me;
+    n.stack_object = a.args[0];
+    std::copy(a.args.begin() + 1, a.args.end(), n.temps.begin());
+    return fill_notice_tokens(n);
+}
+
 std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& n)
 {
     // The game's tokens: $Me (the one running the script), $Object (its

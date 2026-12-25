@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -102,6 +103,12 @@ struct VmObject {
     std::vector<int16_t> array_iterators;
 };
 
+// An entry of a script's animation list as the names it holds: entries can
+// carry a note of what the animation is for ("a-react-laughStrong-start-standing(reaction)"),
+// and can list several that go together ("a2o-snackBag-grasp, a2o-snackBag-carry(carry)":
+// the hand and the arm). The notes and spaces go, commas stay.
+std::string animation_entry(std::string_view entry);
+
 // Runs behaviour scripts three ways: to completion, as the game does for
 // checks that can't wait (whether an interaction is offered), where anything
 // it can't do yet makes the answer Unknown rather than a guess; ahead of
@@ -177,6 +184,7 @@ public:
         int16_t object = 0; // Route: the object to go to
         int slot = -1;      // Route: its routing slot; -1 a spot by it
         std::optional<BehaviorLibrary::RoutingSlot> spot; // Route: that slot, when the object has it
+        bool shared = false; // one of the slots every object shares: anywhere in its range will do
         bool exact = false; // on one of its marked spots, not just near it (house_rules)
         int ticks = 0;      // Ticks, Idle: how many game ticks
         bool for_input = false; // Idle: until there's something else to do (Idle for Input)
@@ -235,7 +243,7 @@ public:
     void run_init(int16_t id);
     // What follows an object's Init as it's made: its main script is to
     // start, and a multi-tile object gets its parts, each set up the same.
-    void start_made(int16_t id);
+    void start_made(int16_t id, bool set_up = false);
     // The objects put away in an inventory (`whose`, `owner`: a family's,
     // by its number) as tokens of `token_guid`, taken out of it: each
     // one's GUID and attributes. (A shop's groceries, brought home.)
@@ -253,6 +261,9 @@ public:
     void run_entry(int16_t id, size_t entry, const std::function<void(const PlanStep&)>& animate);
     // The same for the script named `name` in the object's group or its kind's; false if neither has one.
     bool run_named(int16_t id, const std::string& name);
+    // A Sim has got up from a seat its script left it in: the end of the seat's
+    // own "Stand": the Sim is standing, and the seat isn't in use.
+    void got_up(int16_t sim, int16_t seat);
     // On Timer: trees objects have asked to be run after so many ticks
     // (again and again when looping), each on the object that asked.
     // run_timers counts them down and runs those due as entries are run
@@ -511,7 +522,7 @@ private:
     Step on_timer(const BehaviorInstruction& ins, Frame& f, VmObject& me);
     // Runs `tree` on object `id` to its end on a scratch thread (run_entry).
     void run_scratch(int16_t id, uint16_t tree, uint32_t private_group, uint32_t semi_group, std::vector<int16_t> args,
-        const std::function<void(const PlanStep&)>& animate);
+        const std::function<void(const PlanStep&)>& animate, int16_t stack_object = 0);
     Step animate(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim);
     // Shows what was hidden until taken, and what it holds.
     void uncover(int16_t id);

@@ -188,7 +188,7 @@ void NeighborhoodView::count_uses()
     std::unordered_map<int16_t, int16_t> uses;
     if (m_selected >= 0) {
         const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
-        for (const Walker& w : m_walkers) {
+        for (Walker& w : m_walkers) {
             size_t at = SIZE_MAX;
             // (A Sim its script left where it is, in a seat, isn't using it
             // any more: a taxi's rider, once in.)
@@ -196,6 +196,21 @@ void NeighborhoodView::count_uses()
             else if (w.pending_tree != 0) at = w.pending_object;
             if (at < pickables.size()) ++uses[static_cast<int16_t>(pickables[at].object_id)];
             else if (!w.activity && w.pending_tree != 0 && w.pending_hidden) ++uses[w.pending_hidden];
+            // Also what its script made and runs the scripts of (the laugh at
+            // a painting, an object that goes away once nobody uses it: it
+            // was gone after a while, and with it the count of how long to
+            // laugh, so the laughing never ended).
+            if (!w.activity || !w.activity->thread || w.activity->thread->done) continue;
+            const auto& stack = w.activity->thread->stack;
+            std::set<int16_t>& working = w.activity->working_on;
+            for (const SimAntics::Frame& f : stack) {
+                if (m_script_objects.contains(f.stack_object)) working.insert(f.stack_object);
+            }
+            std::erase_if(working, [&](int16_t id) {
+                const auto o = m_vm_objects.find(id);
+                return o == m_vm_objects.end() || std::ranges::none_of(stack, [&](const SimAntics::Frame& f) { return f.private_group == o->second.private_group; });
+            });
+            for (const int16_t id : working) ++uses[id];
         }
     }
     for (const int16_t id : m_used_objects) {

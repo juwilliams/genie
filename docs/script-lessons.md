@@ -1,0 +1,94 @@
+# What fixing the game's scripts has taught us
+
+A review of every script fix made while playing (December 19 to 25, 2026), sorted by cause, and how
+each cause is now looked for in scripts nobody has played yet. It carries on from
+[the animation review](animation-after-action-review.md), which has the details for animations.
+
+The game's scripts are run as they are. In nearly every fix the script was right, and genie gave it
+something wrong or left something out.
+
+## The causes
+
+| # | Cause | What it looked like | The rule |
+|---|---|---|---|
+| 1 | **An instruction, or one of its modes, wasn't done**, and "yes" was answered for it. | Every chess piece on one square, a cup put down for ever, effects that never stopped. | Read the operand's flags, not just the common case. What isn't done yet is reported (`SimAntics::on_gap`), never passed over in silence. |
+| 2 | **An object wasn't set up the way the game sets it up.** | Meals spoiled as they were made, a bought alarm that did nothing, a double bed nobody could use. | Whatever makes an object (a script, Buy mode, a lot's file) gives it the same start: its data, its Init, its Main, its parts. |
+| 3 | **Something was left over when a Sim or an object went away or was used again.** | Flies over food long gone, a taxi without a driver, food in the washing-up water, a Sim sent back to its chair. | When a thing goes, all it had goes: effects, sounds, what it held, its seat, its scripts. When it comes back, it starts as if new. |
+| 4 | **Contents didn't follow what held them.** | Ingredients on the hand and not in the tray, a pastry in mid-air, flies left behind by the plate. | One rule places what is in a slot: the slot's joint, as its holder is posed now, turned as it was put there. |
+| 5 | **The animation was right and the place it played from wasn't.** | Jumps, sideways Sims, a passenger facing the pavement. | Start where the last animation ended. Look at which way the animation's own root faces before choosing the Sim's heading. |
+| 6 | **Mirroring was half done.** | Things in the wrong hand, a car that jumped aside, a pinball outside its machine. | Mirror the pose, the hands, what they hold and the object's half together, about the object's own middle. |
+| 7 | **Two things played at once and the wrong one won.** | An arm that froze between bites, a spoon that stayed in the bowl, a carrying pose that hid the food. | An overlay gives way where the main animation moves a bone, and ends with what it was for. |
+| 8 | **An interaction handed over to another at the wrong time.** | Pinball that stopped at once, a trip that never went on, a clerk who left the till. | One a script pushes runs ahead of its own only when the script says so, and then the first goes on. |
+| 9 | **A sound or an effect was started and never followed up.** | A taxi stuck on one engine note, a phone call in silence, huge flies. | Loops belong to the object that plays them: they move with it, and end with it. |
+| 10 | **A developers' leftover was taken at its word.** | "Townies Found!" | A script's test object or message isn't the game's. Look at what the original does with the flag. |
+
+## Looking for them everywhere
+
+`genie --lot N --sweep-catalog out.jsonl` buys everything Buy mode sells, one thing at a time,
+stands each where it can go, does all its pie menu offers, and sells it again. `--sweep` does the
+same for what is on the lot already. `--sweep-part 1/3` splits the work over several runs, and
+`--sweep-only toilet` keeps to models with that in their name. Both end with `out.jsonl.summary.md`:
+what the scripts asked for that genie can't do yet, and what looked wrong, each ranked by how many
+interactions it touches.
+
+| Check | Finds |
+|---|---|
+| Instructions and modes not done, and data that couldn't be read | 1, 2 |
+| An interaction that never starts, never ends, or ends early | 1, 8 |
+| An interaction that ends without one animation having been played | 1, 2, 3 |
+| Something still in the Sim's hands, or a carrying pose with nothing carried | 3, 7 |
+| Something its scripts made that is left in the air | 3, 4 |
+| An effect still playing on what is gone | 3, 9 |
+| A Sim that jumps or turns as an animation starts, or jumps into a slot | 5, 6 |
+| A Sim that ends inside something, or out of the world | 3, 5 |
+| An animation, model, effect, sound, material or text that wasn't found | 1, 9, 10 |
+
+What no check sees yet, and still takes someone looking: a hand that misses what it reaches for, an
+object the right way up but facing wrong, the wrong look of an object, and anything that is only
+wrong in how it sounds.
+
+## What the first sweep of the catalog found
+
+Everything Buy mode sells was tried on December 25, 2026. These causes were behind most of what went
+wrong, and none of them could be seen from one object alone:
+
+| Cause | What it did | The rule |
+|---|---|---|
+| **Names in animation lists carry notes**: `a-react-laughStrong-start-standing(reaction)`, or two names with a comma. | Sims stood still through reactions, carrying poses never came on or off. | Names go through `animation_entry()` before they are looked up. |
+| **The menu was picked by the object's looks**, not by the table its definition names (field 7). | Interactions meant for another kind of the same object, whose scripts gave up at once. | `menu_of()` asks the definition; a tile asks its whole. |
+| **Something of several tiles was bought as "the whole"**, which isn't one of its tiles. | Beds and swings looked round their tiles for ever; Buy mode sold the 13 tiles of a swing set. | It is there as its tiles. Its own id is the lead tile's (definition field 0x3F), the one with the model, and the others are measured from that one. |
+| **A tile was set up before the others were there.** | A hot tub never found its four ways in, so no Sim could get in. | `start_made()` makes all the tiles, then sets each up. |
+| **Attributes were filled in, or left out, for new objects.** | A hot tub read its tile number as "broken"; a swing couldn't read an attribute nothing had set. | As many as the definition asks for, all 0. Only its own scripts fill them in. |
+| **A reaction's helper object was cleared up while it was in use.** | Sims laughed at a painting and never stopped. | What a Sim's script works on counts as in use. |
+| **A check was answered by what genie keeps, not by the definition.** | The remote control car's driver "wasn't a person", so the toy was taken for wrecked and vanished. | Ask the definition (its type) where the game does. |
+| **A Sim's career, as an object, wasn't there.** | "Set For Work" did nothing. | Made when it's first asked for. |
+| **A seat stayed in use, and the Sim stayed "sitting", after getting up.** | A sofa, chair or computer worked once, then never again. | `got_up()` does what the seat's own Standard Exit does. |
+| **The routing slots every object shares were left out** (57 of them, in the globals' SLOT 0x64). | Over 400 "Go To Routing Slot" steps took any spot nearby, or none; one by a Sim did nothing. | They are read like an object's own. Theirs is a range: the nearest distance with a way to it. |
+| **A Sim on the lot had no scripts of its own.** | One in front of a dresser couldn't be asked to walk away, so nobody could use it. | Every person object has the PersonGlobals scripts, as its character file says. |
+| **One of the family couldn't be taken off the lot**, not even dead. | The Grim Reaper found the same Sim dead again and again, and made a gravestone each time. | The Sim leaves when the Reaper's scripts take it away. |
+| **Food on a tray in the Sim's hands was looked for like something on the lot.** | Near an upper floor it seemed to be upstairs, and dinner stopped with the tray in hand. | What is in the hand, however deep, needs no walking to. |
+
+| | First run | Last run |
+|---|---|---|
+| Interactions tried in the catalog | 474 | 464 (wrong menus are gone) |
+| Never started, stuck, or stopped early | 27 | 0 |
+| Scripts that couldn't run live | 34 | 0 |
+| With something that looked wrong | 403 | 35 |
+
+The last run also found 12 that end with nothing played, a check the first one didn't have. On the
+Goth family's own lot 109 were tried: 101 played, 6 had nothing to play, and 2 lost their newspaper
+to an earlier interaction. Each run also leaves food on the stove, and so tries out fires.
+
+Of the 35, nearly all are files the game's own scripts name and the game doesn't have
+(`o-sink-glasspose-getdrink`, `a2o-bed-relax-getout-stop`, `bathtub_steam2tile`).
+
+Still to do, from the same runs: the instructions Change Light, Find Best Interaction and RayTrace,
+some Generic Sims Calls and dialogs, the remote control car's driving, and a death that is kept once
+the family's lot is closed for good.
+
+## Working through what it finds
+
+1. Take the cause with the most interactions, not the first object on the list.
+2. Read the script (and the original's data) before changing anything.
+3. Fix it where every script goes through, not for the one object.
+4. Sweep again: the count goes down, and nothing else goes up.

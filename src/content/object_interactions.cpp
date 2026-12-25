@@ -153,25 +153,37 @@ void ObjectInteractions::index()
 
 const ObjectInteractions::Table* ObjectInteractions::table(uint32_t group)
 {
-    if (auto it = m_loaded.find(group); it != m_loaded.end()) return it->second ? &*it->second : nullptr;
-    std::optional<Table> out;
-    auto keys = m_tables.find(group);
-    if (keys != m_tables.end() && !keys->second.empty()) {
-        // The object's own table: the lowest instance when there are several.
-        ResourceKey key = *std::min_element(keys->second.begin(), keys->second.end(),
-            [](const ResourceKey& a, const ResourceKey& b) { return a.instance < b.instance; });
-        std::string error;
-        auto data = m_resources.read(key, error);
-        auto entries = data ? parse_interaction_table(*data, error) : std::nullopt;
-        ResourceKey names_key = key;
-        names_key.type = type_ids::InteractionStrings;
-        auto names_data = entries ? m_resources.read(names_key, error) : std::nullopt;
-        auto names = names_data ? StringTable::parse(*names_data, error) : std::nullopt;
-        if (entries && names) out = Table{std::move(*entries), std::move(*names)};
+    const auto keys = m_tables.find(group);
+    if (keys == m_tables.end() || keys->second.empty()) return nullptr;
+    const ResourceKey& first = *std::min_element(keys->second.begin(), keys->second.end(),
+        [](const ResourceKey& a, const ResourceKey& b) { return a.instance < b.instance; });
+    return load(static_cast<uint64_t>(group) << 32 | first.instance, first);
+}
+
+const ObjectInteractions::Table* ObjectInteractions::table(uint32_t group, uint16_t id)
+{
+    const auto keys = m_tables.find(group);
+    if (keys == m_tables.end()) return nullptr;
+    for (const ResourceKey& key : keys->second) {
+        if (key.instance == id) return load(static_cast<uint64_t>(group) << 32 | id, key);
     }
-    auto& slot = m_loaded[group];
-    slot = std::move(out);
-    return slot ? &*slot : nullptr;
+    return nullptr;
+}
+
+const ObjectInteractions::Table* ObjectInteractions::load(uint64_t slot, const ResourceKey& key)
+{
+    if (auto it = m_loaded.find(slot); it != m_loaded.end()) return it->second ? &*it->second : nullptr;
+    std::optional<Table> out;
+    std::string error;
+    auto data = m_resources.read(key, error);
+    auto entries = data ? parse_interaction_table(*data, error) : std::nullopt;
+    ResourceKey names_key = key;
+    names_key.type = type_ids::InteractionStrings;
+    auto names_data = entries ? m_resources.read(names_key, error) : std::nullopt;
+    auto names = names_data ? StringTable::parse(*names_data, error) : std::nullopt;
+    if (entries && names) out = Table{std::move(*entries), std::move(*names)};
+    const auto& kept = m_loaded[slot] = std::move(out);
+    return kept ? &*kept : nullptr;
 }
 
 std::optional<uint32_t> ObjectInteractions::semi_global_group(uint32_t group) const
@@ -203,10 +215,24 @@ std::vector<MenuEntry> ObjectInteractions::entries(const std::string& model, boo
     return out;
 }
 
-std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared_group, size_t row)
+std::vector<MenuEntry> ObjectInteractions::entries(uint32_t group, uint32_t shared_group, uint16_t id, bool grown_up)
 {
     index();
-    const Table* t = table(group);
+    if (id == 0 || id == 0xFFFF) return {};
+    const Table* t = table(group, id);
+    if (!t && shared_group) t = table(shared_group, id);
+    return t ? menu_entries(t->entries, t->names, grown_up) : std::vector<MenuEntry>{};
+}
+
+std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared_group, size_t row, uint16_t id)
+{
+    index();
+    const Table* t = nullptr;
+    if (id && id != 0xFFFF) {
+        t = table(group, id);
+        if (!t && shared_group) t = table(shared_group, id);
+    }
+    if (!t) t = table(group);
     if (!t && shared_group) t = table(shared_group);
     if (!t) return std::nullopt;
     // Scripts number an interaction by its name's place in the names list

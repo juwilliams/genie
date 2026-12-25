@@ -373,6 +373,14 @@ bool NeighborhoodView::turned_in_slot(BuyHeld& h, int quarter)
     return true;
 }
 
+void NeighborhoodView::snap_held(float x, float y)
+{
+    BuyHeld& h = *m_buy_held;
+    const auto at = snap_to_tiles(h.outline, h.quarter, x, y);
+    h.x = at[0];
+    h.y = at[1];
+}
+
 void NeighborhoodView::update_purchase()
 {
     if (!m_buy_held || m_selected < 0) return;
@@ -429,9 +437,7 @@ void NeighborhoodView::update_purchase()
         wall_spot(mx / ww, my / wh, level, px, py, h);
     } else {
         // Snapped so its outline covers whole tiles.
-        const auto at = snap_to_tiles(h.outline, h.quarter, px, py);
-        h.x = at[0];
-        h.y = at[1];
+        snap_held(px, py);
     }
     h.level = level;
     h.z = m_buy_floor.floor_height(level, h.x, h.y);
@@ -667,7 +673,31 @@ void NeighborhoodView::add_bought_vm_object(uint32_t guid, int16_t object_id)
     const ObjectDefinition* def = m_definitions.find(guid);
     if (!def) return;
     remove_bought_vm_object(object_id);
+    // Something of several tiles is there as its tiles, as on the lots the
+    // game saves: its lead tile, the one with the model, by the id it was
+    // bought with, the others made beside it (start_made). A hot tub's is at
+    // the back, a bed's at its head; from the corner, Sims were sent to tiles
+    // that weren't there. The whole isn't one of them:
+    // scripts that go round the tiles looking for one (the foot of a bed's
+    // side, a swing's seat) went round for ever from it.
+    constexpr size_t kMasterId = objd_field::MasterId, kPart = objd_field::PartNumber;
+    if (def->fields[kMasterId] != 0 && def->fields[kPart] == 0xFFFF) {
+        const uint16_t set = def->fields[kMasterId];
+        const ObjectDefinition* lead = nullptr; // marked so, or else the corner
+        for (const uint32_t part : m_definitions.in_group(def->group)) {
+            const ObjectDefinition* d = m_definitions.find(part);
+            if (!d || d->fields[kMasterId] != set || d->fields[kPart] == 0xFFFF) continue;
+            if (d->fields[objd_field::LeadTile] == 0 && (d->fields[kPart] != 0 || lead)) continue;
+            lead = d;
+            guid = part;
+            if (d->fields[objd_field::LeadTile] != 0) break;
+        }
+        if (lead) def = lead;
+    }
     m_vm_objects[object_id] = new_vm_object(*def, guid, object_id);
+    if (def->fields[kMasterId] != 0 && def->fields[kPart] != 0xFFFF) {
+        m_bought_tile = object_id;
+    }
     m_vm.object_ids.insert(std::upper_bound(m_vm.object_ids.begin(), m_vm.object_ids.end(), object_id), object_id);
     face_as_drawn(object_id);
     const int32_t lot = m_lots[static_cast<size_t>(m_selected)].id;
@@ -677,9 +707,9 @@ void NeighborhoodView::add_bought_vm_object(uint32_t guid, int16_t object_id)
     }
     // Set up by its own scripts, as the game makes any object: without this
     // an alarm never watched for burglars, and nothing knew how good it was.
-    m_vm.run_init(object_id);
+    m_vm.start_made(object_id, true);
     m_script_graphic.try_emplace(object_id, m_vm_objects[object_id].data[0]);
-    m_vm.start_made(object_id);
+    m_bought_tile = 0;
     face_as_drawn(object_id);
 }
 
@@ -700,6 +730,8 @@ void NeighborhoodView::remove_bought_vm_object(int16_t object_id)
     }
     for (const int16_t id : gone) {
         silence_object(id);
+        // (A stereo sold while it plays takes its notes with it.)
+        if (m_vm.effect) m_vm.effect(id, false, {}, {});
         m_virtual_parts.erase(id);
         m_script_objects.erase(id);
         m_script_graphic.erase(id);
@@ -780,11 +812,14 @@ int NeighborhoodView::object_value(size_t pickable) const
     auto o = m_vm_objects.find(static_cast<int16_t>(pickables[pickable].object_id));
     if (o == m_vm_objects.end()) return 0;
     const auto& d = o->second.definition;
-    const ObjectDefinition* def = m_definitions.find(o->second.guid); // (a whole object can take on its part's)
+    // (Of several tiles: the whole's price, not the tile's.)
+    const uint32_t whole = d[objd_field::MasterId] ? master_guid(o->second.private_group, d[objd_field::MasterId]) : 0;
+    const ObjectDefinition* def = m_definitions.find(whole ? whole : o->second.guid);
     const int price = def ? def->fields[objd_field::Price] : d[objd_field::Price];
     // Bought since Buy mode opened: all of it back, as in the game.
     if (m_buy_session.contains(pickable)) return price;
-    return buy_sale_value(price, d[objd_field::InitialDepreciation], d[objd_field::DepreciationLimit]);
+    return buy_sale_value(price, def ? def->fields[objd_field::InitialDepreciation] : d[objd_field::InitialDepreciation],
+        def ? def->fields[objd_field::DepreciationLimit] : d[objd_field::DepreciationLimit]);
 }
 
 bool NeighborhoodView::sell_object(size_t pickable, bool with_sound)

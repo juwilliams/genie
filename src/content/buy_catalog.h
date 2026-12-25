@@ -46,6 +46,9 @@ struct BuyItem {
 
 // OBJD word fields (from the end of the 64-byte name) that the catalog reads.
 namespace objd_field {
+inline constexpr size_t MasterId = 0x0A;   // which multi-tile object it belongs to (0: none)
+inline constexpr size_t PartNumber = 0x0B; // which tile of it, or 0xFFFF for the whole
+inline constexpr size_t LeadTile = 0x3F; // 1 on the tile that has the model and stands for the whole
 inline constexpr size_t Guid = 0x0E;          // and 0x0F
 inline constexpr size_t Price = 0x12;
 inline constexpr size_t InitialDepreciation = 0x23; // what selling a used object takes off its price

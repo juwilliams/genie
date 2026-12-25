@@ -79,7 +79,7 @@ CursorKind NeighborhoodView::cursor_kind(float nx, float ny, bool over_panel)
                 const auto rig = m_animated_sims.find(me.model);
                 const char age = rig == m_animated_sims.end() ? 'a' : rig->second.rig.age;
                 m_cursor_object_has_menu =
-                    !m_interactions.entries(list->second[static_cast<size_t>(object)].resource, age == 't' || age == 'a' || age == 'e').empty();
+                    !menu_of(list->second[static_cast<size_t>(object)], age == 't' || age == 'a' || age == 'e').empty();
             }
         }
         return m_cursor_object_has_menu ? CursorKind::LiveObjectAvail : CursorKind::LiveObjectUnavail;

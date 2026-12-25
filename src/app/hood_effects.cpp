@@ -308,6 +308,30 @@ void NeighborhoodView::stop_lot_effect(const std::string& key, bool softly)
     }
 }
 
+std::vector<std::string> NeighborhoodView::effects_on_nothing() const
+{
+    std::vector<std::string> out;
+    if (!m_lot_fx || !m_lot_fx->player || m_selected < 0) return out;
+    // What's there to be played on: Sims on the lot, and objects still on it.
+    std::set<size_t> there;
+    for (const Walker& w : m_walkers) {
+        if (!w.away) there.insert(w.instance);
+    }
+    const auto pickables = m_lot_pickables.find(m_lots[static_cast<size_t>(m_selected)].id);
+    if (pickables != m_lot_pickables.end()) {
+        for (const Pickable& p : pickables->second) {
+            if (p.object_id && m_vm_objects.contains(static_cast<int16_t>(p.object_id))) there.insert(m_lot_contents_start + p.offset);
+        }
+    }
+    for (const auto& [key, id] : m_lot_fx->keyed) {
+        size_t instance = 0;
+        const size_t colon = key.find(':');
+        if (colon == std::string::npos || std::from_chars(key.data(), key.data() + colon, instance).ptr != key.data() + colon) continue;
+        if (m_lot_fx->player->playing_id(id) && !there.contains(instance)) out.push_back(key.substr(colon + 1));
+    }
+    return out;
+}
+
 void NeighborhoodView::rename_lot_effects(const std::function<std::string(const std::string&)>& rename)
 {
     if (!m_lot_fx) return;

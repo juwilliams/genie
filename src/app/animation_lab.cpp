@@ -179,7 +179,7 @@ void NeighborhoodView::lab_update()
     m_rig.fly_to(goal, true);
 
     // Its interaction, by name (or the first that starts with it).
-    const auto entries = m_interactions.entries(p.resource, true);
+    const auto entries = menu_of(p, true);
     const MenuEntry* chosen = nullptr;
     for (const MenuEntry& e : entries) {
         if (lower(e.name) == lower(request.interaction)) chosen = &e;
@@ -203,12 +203,13 @@ void NeighborhoodView::lab_update()
                 VmObject asking = me->second; // checks don't keep what they change
                 if (m_vm.run(e.guard, asking, owner->second, owner->second.id) == SimAntics::Result::False) continue;
                 for (const SimAntics::ActionString& a : m_vm.action_strings) {
-                    offered.push_back(a.name);
-                    const std::string n = lower(a.name);
+                    const std::string shown = offered_name(a, static_cast<int16_t>(m_walkers[static_cast<size_t>(sim)].object_id));
+                    offered.push_back(shown);
+                    const std::string n = lower(shown);
                     const auto slash = n.rfind('/');
                     if (n != want_action && (slash == std::string::npos || n.substr(slash + 1) != want_action)) continue;
-                    log::info("Lab: Sim {} goes to {} for '{}' (action tree 0x{:04X})", sim, p.resource, a.name, e.action);
-                    go_to_object(*object, a.name, e.action, sim, std::vector<int16_t>(a.args.begin(), a.args.end()));
+                    log::info("Lab: Sim {} goes to {} for '{}' (action tree 0x{:04X})", sim, p.resource, shown, e.action);
+                    go_to_object(*object, shown, e.action, sim, std::vector<int16_t>(a.args.begin(), a.args.end()));
                     return;
                 }
             }
@@ -292,7 +293,8 @@ void NeighborhoodView::lab_animation_started(const Walker& w, const std::string&
     if (!m_lab_cancel_on.empty() && m_lab_cancel_left < 0 && lower(name).find(m_lab_cancel_on) != std::string::npos) {
         m_lab_cancel_left = m_lab_cancel_delay;
     }
-    if (!m_lab_shown && !m_lab_log.is_open()) return;
+    const bool swept = m_sweep && m_sweep->sim >= 0 && &w == &m_walkers[static_cast<size_t>(m_sweep->sim)];
+    if (!m_lab_shown && !m_lab_log.is_open() && !swept) return;
     const Activity& a = *w.activity;
     if (layered) {
         lab_note("layer", std::format("\"sim\":{},\"anim\":{}", w.object_id, quoted(name)), name + " (over the last pose)");
@@ -311,6 +313,9 @@ void NeighborhoodView::lab_animation_started(const Walker& w, const std::string&
     const Place e = place_of(to_lot * a.anchor * root_transform(end));
     const float jump = std::hypot(s.x - before.x, s.y - before.y);
     const float turn = std::remainder(s.yaw - before.yaw, 6.28318531f);
+    if (swept && (jump > 0.35f || std::fabs(turn) > 0.8f)) {
+        sweep_note("jumps as an animation starts", std::format("{} {:.1f} tiles, {:.0f} degrees", name, jump, turn * kDegrees));
+    }
     lab_note("anim",
         std::format("\"sim\":{},\"anim\":{},\"mirrored\":{},\"scripted\":{},\"seated_in\":{},\"anchor\":[{:.3f},{:.3f},{:.1f}],"
                     "\"root_start\":[{:.3f},{:.3f},{:.1f}],\"root_end\":[{:.3f},{:.3f},{:.1f}],\"start_in_anim\":[{:.3f},{:.3f},{:.1f}],"

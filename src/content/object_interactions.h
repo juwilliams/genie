@@ -63,13 +63,20 @@ public:
     // "_cres"); empty when it has none or isn't known.
     std::vector<std::string> menu(const std::string& model, bool grown_up);
     std::vector<MenuEntry> entries(const std::string& model, bool grown_up);
+    // The interactions of the object's own kind: table `id` (its definition's
+    // field 7), in its own group or else in the behaviour it shares. Several
+    // kinds share a model, or a group: by model alone the teddy bear had the
+    // menu of a walking test that borrows its looks.
+    static constexpr size_t kTableField = 7;
+    std::vector<MenuEntry> entries(uint32_t group, uint32_t shared_group, uint16_t id, bool grown_up);
 
     size_t known_models() { index(); return m_group_of_model.size(); }
     // Interaction number `row` of an object group's own interaction table
     // (or, when it has none, of the shared behaviour's), with its name;
     // nullopt if none. Scripts (Push Interaction) number an entry by its
     // name's place in the names list, not by its place in the table.
-    std::optional<MenuEntry> row(uint32_t group, uint32_t shared_group, size_t row);
+    // `id` is the table the object names; without it, the group's first.
+    std::optional<MenuEntry> row(uint32_t group, uint32_t shared_group, size_t row, uint16_t id = 0);
 
 private:
     void index();
@@ -77,7 +84,9 @@ private:
         std::vector<InteractionEntry> entries;
         StringTable names;
     };
-    const Table* table(uint32_t group);
+    const Table* table(uint32_t group);              // its first table
+    const Table* table(uint32_t group, uint16_t id); // the one numbered so
+    const Table* load(uint64_t slot, const ResourceKey& key);
     std::optional<uint32_t> semi_global_group(uint32_t group) const;
 
     const ResourceIndex& m_resources;
@@ -85,7 +94,7 @@ private:
     std::unordered_map<std::string, uint32_t> m_group_of_model; // lower-case model name -> object group
     std::unordered_map<uint32_t, std::vector<ResourceKey>> m_tables;   // group -> TTAB keys
     std::unordered_map<uint32_t, ResourceKey> m_semi_globals;          // object group -> its GLOB
-    std::unordered_map<uint32_t, std::optional<Table>> m_loaded;       // group -> parsed table
+    std::unordered_map<uint64_t, std::optional<Table>> m_loaded;       // group and table id -> parsed table
 };
 
 } // namespace genie
