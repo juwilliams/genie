@@ -317,11 +317,36 @@ TEST_CASE("an object's mirrored animation moves the other door and leaves the re
     for (const auto& b : skeleton.bones) pose.push_back(b.world);
     pose[1].m[0][3] -= 0.1f;
     pose[1].m[1][3] -= 0.8f;
-    mirror_object_pose(skeleton, pose);
+    mirror_object_pose(skeleton, Animation{}, pose);
     CHECK(std::abs(pose[0].m[0][3] - 1) < 1e-5f);
     CHECK(std::abs(pose[1].m[0][3]) < 1e-5f && std::abs(pose[1].m[1][3]) < 1e-5f);
     CHECK(std::abs(pose[2].m[0][3] - 2.1f) < 1e-5f && std::abs(pose[2].m[1][3] + 0.8f) < 1e-5f);
     CHECK(std::abs(pose[3].m[0][3]) < 1e-5f);
+}
+
+TEST_CASE("what an object's animation moves from side to side is mirrored about its middle")
+{
+    // A pinball resting in its lane at the right, sent up the table's left.
+    SimSkeleton skeleton;
+    SimSkeleton::Bone ball;
+    ball.name = "ball";
+    ball.world.m[0][3] = 0.22f;
+    skeleton.bones.push_back(ball);
+    Animation shot;
+    shot.targets = {"pinball"};
+    AnimationChannel way;
+    way.name = "ball";
+    way.attribute = AnimationChannel::Position;
+    way.kind = AnimationChannel::Vector;
+    way.components = {{{0, 0.22f}, {100, -0.15f}}, {{0, 0}, {100, 0.4f}}, {{0, 0}}};
+    shot.channels.push_back(way);
+
+    std::vector<SimTransform> pose{ball.world};
+    pose[0].m[0][3] = -0.15f;
+    pose[0].m[1][3] = 0.4f;
+    mirror_object_pose(skeleton, shot, pose);
+    CHECK(std::abs(pose[0].m[0][3] - 0.15f) < 1e-5f); // 0.59, outside the machine, from where it rests
+    CHECK(std::abs(pose[0].m[1][3] - 0.4f) < 1e-5f);
 }
 
 TEST_CASE("audio quality caps how many sounds play at once")

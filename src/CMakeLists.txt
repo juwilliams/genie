@@ -97,6 +97,7 @@ add_library(genie_core STATIC
     app/action_queue_hud.cpp
     app/pie_head.cpp
     app/buy_mode.cpp
+    app/buy_slots.cpp
     app/build_mode.cpp
     app/options_pages.cpp
     app/cursors.cpp

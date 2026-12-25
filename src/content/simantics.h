@@ -233,6 +233,9 @@ public:
     // Runs an object's set-up script (its function table's first entry), as
     // the game does when an object is made: to its end or its first wait.
     void run_init(int16_t id);
+    // What follows an object's Init as it's made: its main script is to
+    // start, and a multi-tile object gets its parts, each set up the same.
+    void start_made(int16_t id);
     // The objects put away in an inventory (`whose`, `owner`: a family's,
     // by its number) as tokens of `token_guid`, taken out of it: each
     // one's GUID and attributes. (A shop's groceries, brought home.)

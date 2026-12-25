@@ -5,8 +5,10 @@
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 
+#include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace genie::gfx {
@@ -28,15 +30,11 @@ public:
     enum Slot { Smooth = 0, Rough = 1, Beach = 2, LightMap = 3, SlotCount = 4 };
     void set_texture(Slot slot, int width, int height, const std::vector<uint8_t>& rgba);
     void draw(const Mat4& view_proj, const Vec3& eye); // ground, then water
-    // Leaves out the ground inside a rectangle of scene x and z (an open
-    // lot, which draws its own ground), or nothing when min > max.
-    void set_cutout(float x0, float z0, float x1, float z1)
-    {
-        m_cutout[0] = x0;
-        m_cutout[1] = z0;
-        m_cutout[2] = x1;
-        m_cutout[3] = z1;
-    }
+    // Leaves out the ground inside rectangles of scene x and z (min x, min z,
+    // max x, max z): lots that draw their own ground, which can be dug out
+    // below it. At most kMaxCutouts of them; the rest are ignored.
+    static constexpr size_t kMaxCutouts = 32;
+    void set_cutouts(std::vector<std::array<float, 4>> cutouts) { m_cutouts = std::move(cutouts); }
     // `lamps` light the ground near them at night.
     void draw_ground(const Mat4& view_proj, const Lighting& lighting, const LampGrid* lamps = nullptr);
     void draw_water(const Mat4& view_proj, const Vec3& eye, const Lighting& lighting);
@@ -62,7 +60,7 @@ private:
     Vec3 m_center;
     float m_extent = 0;
     float m_sea_level = 0;
-    float m_cutout[4] = {1, 1, 0, 0};
+    std::vector<std::array<float, 4>> m_cutouts;
 };
 
 } // namespace genie::gfx

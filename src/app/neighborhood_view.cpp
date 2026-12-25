@@ -166,17 +166,8 @@ int NeighborhoodView::model_id(const std::string& cres_name)
     if (auto it = m_model_ids.find(cres_name); it != m_model_ids.end()) return it->second;
     std::string error;
     int id = -1;
-    // "#marker": an effect decoration's marker meshes, which its placed copies
-    // leave out (they show the effect instead).
-    const bool marker = cres_name.ends_with("#marker");
-    if (auto model = m_models.load(marker ? cres_name.substr(0, cres_name.size() - 7) : cres_name, error)) {
-        if (!marker && !model->effects.empty()) {
-            Model shown = *model;
-            shown.meshes.clear();
-            id = m_model_renderer.add(shown);
-        } else {
-            id = m_model_renderer.add(*model);
-        }
+    if (auto model = m_models.load(cres_name, error)) {
+        id = m_model_renderer.add(*model);
         note_glows(id, *model);
         note_bounds(id, *model);
         note_mirror(id, *model);
@@ -185,6 +176,20 @@ int NeighborhoodView::model_id(const std::string& cres_name)
     }
     m_model_ids[cres_name] = id;
     return id;
+}
+
+int NeighborhoodView::decoration_model(const std::string& cres_name)
+{
+    std::string error;
+    const auto model = m_models.load(cres_name, error);
+    if (!model || model->effects.empty()) return model_id(cres_name);
+    const std::string key = cres_name + "#effects";
+    if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
+    Model shown = *model;
+    shown.meshes.clear();
+    const int id = m_model_renderer.add(shown);
+    note_bounds(id, *model);
+    return m_model_ids[key] = id;
 }
 
 namespace {
@@ -1320,7 +1325,7 @@ void NeighborhoodView::load_decorations(const DbpfPackage& package)
     size_t placed = 0, missing = 0;
     auto place = [&](const ObjectDecoration& o) {
         const auto it = m_objects.find(o.guid);
-        const int id = it == m_objects.end() ? -1 : model_id(it->second);
+        const int id = it == m_objects.end() ? -1 : decoration_model(it->second);
         // Each one kept for the Decorations panel's hand and eyedropper.
         m_hood_decos.push_back({o.guid, o.position.x, o.position.y, o.position.z, o.rotation_deg, id < 0 ? SIZE_MAX : m_instances.size(), false});
         if (id < 0) {
@@ -1335,7 +1340,7 @@ void NeighborhoodView::load_decorations(const DbpfPackage& package)
     index_hood_flora(deco->flora);
     for (const auto& o : deco->props) place(o);
     for (const auto& b : deco->bridges) {
-        const int id = model_id(b.model_name());
+        const int id = decoration_model(b.model_name());
         if (id < 0) {
             ++missing;
             continue;
@@ -1802,20 +1807,7 @@ void NeighborhoodView::load_lot_ground(const LotRecord& lot, const GroundPaint* 
     index_lot_ambience(lot.id, *arch, water.vertices);
     m_lot_world = gfx::Mat4::game_to_view() * lot.world;
     // The neighborhood's terrain gives way inside the lot (pools are dug into it).
-    {
-        const float w = static_cast<float>(arch->elevation.width - 1), h = static_cast<float>(arch->elevation.height - 1);
-        float x0 = 1e30f, z0 = 1e30f, x1 = -1e30f, z1 = -1e30f;
-        for (const auto& [cx, cy] : {std::pair{0.0f, 0.0f}, std::pair{w, 0.0f}, std::pair{w, h}, std::pair{0.0f, h}}) {
-            const float* m = m_lot_world.m;
-            const float sx = m[0] * cx + m[4] * cy + m[12], sz = m[2] * cx + m[6] * cy + m[14];
-            x0 = std::min(x0, sx);
-            x1 = std::max(x1, sx);
-            z0 = std::min(z0, sz);
-            z1 = std::max(z1, sz);
-        }
-        const float inset = 0.05f;
-        m_terrain.set_cutout(x0 + inset, z0 + inset, x1 - inset, z1 - inset);
-    }
+    m_lot_cutout = ground_cutout(lot, *arch);
     if (lot.instance < m_instances.size()) {
         m_instances[lot.instance].visible = false;
         m_hidden_imposter = lot.instance;
@@ -2854,7 +2846,7 @@ void NeighborhoodView::unload_lot_contents()
     release_pie_head();
     m_walk_map = {};
     m_lot_terrain.clear();
-    m_terrain.set_cutout(1, 1, 0, 0);
+    m_lot_cutout.reset();
     if (m_hidden_imposter < m_instances.size()) m_instances[m_hidden_imposter].visible = true;
     m_hidden_imposter = SIZE_MAX;
     if (m_lot_contents_start > 0 && m_lot_contents_start <= m_instances.size()) m_instances.resize(m_lot_contents_start);
@@ -3207,6 +3199,7 @@ void NeighborhoodView::draw(int width, int height)
     // At night lamps light what is near them.
     m_lamp_grid.set(scene_lamps());
     const gfx::LampGrid* const lamps = &m_lamp_grid;
+    cut_out_lots();
     m_terrain.draw_ground(vp, light, lamps);
     if (m_selected >= 0) m_lot_terrain.draw_ground(vp, m_lot_world, light, lamps);
     // The neighbours first: glass on the lot writes no depth, so whatever is
@@ -4235,7 +4228,13 @@ std::optional<NeighborhoodView::DrawnPart> NeighborhoodView::drawn_part(int16_t 
         }
         return nullptr;
     };
-    if (auto part = m_virtual_parts.find(id); part != m_virtual_parts.end()) id = part->second; // by the part that was saved
+    if (auto part = m_virtual_parts.find(id); part != m_virtual_parts.end()) {
+        // One of a bought object's: its own tile, along the whole's axes.
+        const auto o = m_vm_objects.find(id);
+        const Pickable* whole = is_bought(part->second, lot) ? drawn(part->second) : nullptr;
+        if (whole && o != m_vm_objects.end()) return DrawnPart{whole, o->second.definition[11] >> 8, o->second.definition[11] & 0xFF};
+        id = part->second; // by the part that was saved
+    }
     if (const Pickable* p = drawn(id)) return DrawnPart{p, 0, 0};
     // Moved by the difference in the parts' sections along the drawn
     // part's own axes (the section's high byte along its x, the low byte
@@ -4803,11 +4802,52 @@ bool NeighborhoodView::adopt_lot_object(int16_t id)
     return true;
 }
 
+VmObject NeighborhoodView::new_vm_object(const ObjectDefinition& def, uint32_t guid, int16_t id)
+{
+    VmObject o;
+    o.id = id;
+    o.guid = guid;
+    o.definition = def.fields;
+    o.private_group = def.group;
+    o.semi_group = m_behaviors.semi_global_group(def.group);
+    o.definition_instance = def.instance;
+    o.data.assign(0x72, 0);
+    o.data[11] = o.id;
+    // It can stand on the floor, unless its Init says otherwise (object data
+    // 4, the heights it can be put down at).
+    o.data[4] = 1;
+    // Its lead tile is itself (one tile): scripts go from an object to
+    // its lead tile to reach the object as a whole (a social marker
+    // setting itself up).
+    constexpr size_t kLeadTile = 19;
+    o.data[kLeadTile] = o.id;
+    // How many things it can hold (scripts go round its slots by this),
+    // as the lot saves it for objects already there.
+    o.data[0x43] = static_cast<int16_t>(m_behaviors.slots(def.group, def.fields[20], 0).size());
+    // When it was made, as the game stamps a new object: year, month and
+    // day (object data 45-47), hour (24) and minute (21), from the clock
+    // scripts read. A meal's Init keeps them and it goes off by its age;
+    // left 0, every meal was a year old as it was made, and spoiled
+    // (flies, stink) before it was eaten.
+    const auto clock = [this](int g) {
+        const auto it = m_vm.globals.find(g);
+        return it == m_vm.globals.end() ? int16_t{0} : it->second;
+    };
+    o.data[45] = clock(8);
+    o.data[46] = clock(7);
+    o.data[47] = clock(1);
+    o.data[24] = clock(0);
+    o.data[21] = clock(5);
+    return o;
+}
+
 void NeighborhoodView::set_up_script_hooks()
 {
     m_vm.where = [this](int16_t id) -> std::optional<SimAntics::Place> {
         if (auto held = m_script_held.find(id); held != m_script_held.end()) id = held->second; // where its holder is
-        if (auto part = m_virtual_parts.find(id); part != m_virtual_parts.end()) id = part->second; // by the part that was saved
+        if (auto part = m_virtual_parts.find(id); part != m_virtual_parts.end() && !(m_selected >= 0 && is_bought(part->second, m_lots[static_cast<size_t>(m_selected)].id))) {
+            id = part->second; // by the part that was saved
+        }
         for (const Walker& w : m_walkers) {
             if (static_cast<int16_t>(w.object_id) == id) return SimAntics::Place{w.x, w.y, w.level};
         }
@@ -4846,37 +4886,7 @@ void NeighborhoodView::set_up_script_hooks()
         const ObjectDefinition* def = m_definitions.find(guid);
         if (!def) return std::nullopt;
         while (m_vm_objects.count(m_next_script_object)) --m_next_script_object;
-        VmObject o;
-        o.id = m_next_script_object--;
-        o.guid = guid;
-        o.definition = def->fields;
-        o.private_group = def->group;
-        o.semi_group = m_behaviors.semi_global_group(def->group);
-        o.definition_instance = def->instance;
-        o.data.assign(0x72, 0);
-        o.data[11] = o.id;
-        // Its lead tile is itself (one tile): scripts go from an object to
-        // its lead tile to reach the object as a whole (a social marker
-        // setting itself up).
-        constexpr size_t kLeadTile = 19;
-        o.data[kLeadTile] = o.id;
-        // How many things it can hold (scripts go round its slots by this),
-        // as the lot saves it for objects already there.
-        o.data[0x43] = static_cast<int16_t>(m_behaviors.slots(def->group, def->fields[20], 0).size());
-        // When it was made, as the game stamps a new object: year, month and
-        // day (object data 45-47), hour (24) and minute (21), from the clock
-        // scripts read. A meal's Init keeps them and it goes off by its age;
-        // left 0, every meal was a year old as it was made, and spoiled
-        // (flies, stink) before it was eaten.
-        const auto clock = [this](int g) {
-            const auto it = m_vm.globals.find(g);
-            return it == m_vm.globals.end() ? int16_t{0} : it->second;
-        };
-        o.data[45] = clock(8);
-        o.data[46] = clock(7);
-        o.data[47] = clock(1);
-        o.data[24] = clock(0);
-        o.data[21] = clock(5);
+        VmObject o = new_vm_object(*def, guid, m_next_script_object--);
         const int16_t id = o.id;
         m_vm_objects.emplace(id, std::move(o));
         m_script_objects.insert(id);
@@ -4928,6 +4938,9 @@ void NeighborhoodView::set_up_script_hooks()
         }
         if (!adopt_lot_object(id) || !m_script_objects.erase(id)) return;
         m_adopted.erase(id); // gone for good
+        // What played on it goes too: the flies and the stink of spoiled food
+        // stayed in the air for good once it was cleaned up.
+        m_vm.effect(id, false, {}, {});
         hide_script_object(id);
         if (auto it = m_script_pickables.find(id); it != m_script_pickables.end()) {
             auto& pickables = m_lot_pickables[m_script_lot];
@@ -5056,6 +5069,8 @@ void NeighborhoodView::set_up_script_hooks()
             if (!anim) continue;
             if (w.seated_in && m_script_objects.count(w.seated_in) && anim->moves_sim_root()) {
                 w.seat_pose = anim;
+                w.seat_turn = 0;
+                if (const auto rig = m_animated_sims.find(w.model); rig != m_animated_sims.end()) w.seat_turn = root_placement(rig->second.rig.skeleton, *anim, 0).yaw;
                 w.seat_time = 0; // its sounds are heard again (a taxi driver's horn)
                 log::debug("{}: Sim {} sits that way in {}", o.animation, sim, w.seated_in);
                 continue;
@@ -5932,7 +5947,7 @@ std::optional<SimTransform> NeighborhoodView::object_node(int16_t object, uint32
                 const double length = std::max(a.animation->seconds(), 1e-3f);
                 const double t = a.loop ? std::fmod(a.time, length) : std::min(a.time, length);
                 auto posed = pose_skeleton(a.skeleton, *a.animation, static_cast<float>(t / Animation::kSecondsPerTick), Animation::Skeletons::Object);
-                if (a.mirrored) mirror_object_pose(a.skeleton, posed);
+                if (a.mirrored) mirror_object_pose(a.skeleton, *a.animation, posed);
                 // (As it has moved from its rest, onto the node's own rest.)
                 if (b < posed.size()) n = posed[b] * a.skeleton.bones[b].world.inverse() * n;
                 break;
@@ -6178,7 +6193,7 @@ std::optional<gfx::Mat4> NeighborhoodView::posed_container_slot(const VmObject& 
                 SlotPose& sp = m_slot_pose;
                 if (sp.key != key || sp.animation != ao.animation.get() || sp.time != t || sp.mirrored != ao.mirrored) {
                     sp.world = pose_skeleton(ao.skeleton, *ao.animation, static_cast<float>(t / Animation::kSecondsPerTick), Animation::Skeletons::Object);
-                    if (ao.mirrored) mirror_object_pose(ao.skeleton, sp.world);
+                    if (ao.mirrored) mirror_object_pose(ao.skeleton, *ao.animation, sp.world);
                     sp.key = key, sp.animation = ao.animation.get(), sp.time = t, sp.mirrored = ao.mirrored;
                 }
                 if (static_cast<size_t>(b) < sp.world.size()) {
@@ -6261,7 +6276,9 @@ void NeighborhoodView::ride_along(double dt)
         if (w.away) continue;
         w.x = (*seat)[0];
         w.y = (*seat)[1];
-        w.yaw = (*seat)[2];
+        // Facing as the seat does. A passenger's pose is made turned from the
+        // way it got in by, facing the car's side; the driver's isn't.
+        w.yaw = std::remainder((*seat)[2] - w.seat_turn, 6.28318531f);
         w.z = vehicle->local.m[14];
         place_walker(w);
         const double before = w.seat_time;

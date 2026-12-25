@@ -62,6 +62,8 @@ public:
     // game's). `on_water`: what it sends roaming stays on the water. Returns
     // its id, or -1 when there's no such effect.
     int start(const std::string& name, const gfx::Mat4& where, bool on_water = false);
+    // Where it is now, when what it's on has moved.
+    void move(int id, const gfx::Mat4& where);
     void stop(int id);
     // Stops it making more: what it has made plays out, then it's gone (an
     // animation's "softStop": the steam over a bath thins away).

@@ -180,6 +180,31 @@ std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& 
     return out;
 }
 
+std::vector<int> container_slot_kinds(const ResourceIndex& resources, const ObjectDefinition& def)
+{
+    constexpr uint32_t kSlotType = 0x534C4F54; // SLOT
+    constexpr size_t kSlotIdField = 20;        // OBJD field: the SLOT's instance
+    std::vector<int> kinds;
+    std::string error;
+    // (Laid out as container_slot_bone reads it.)
+    const auto data = resources.read({kSlotType, def.group, def.fields[kSlotIdField], 0}, error);
+    if (!data || data->size() < 80) return kinds;
+    Reader r{*data, 68};
+    const uint32_t version = r.get<uint32_t>();
+    r.get<uint32_t>();
+    const uint32_t count = r.get<uint32_t>();
+    if (version < 0x40 || count == 0 || count > 256) return kinds;
+    const size_t size = (data->size() - 80) / count;
+    if (size < 78) return kinds;
+    for (uint32_t i = 0; i < count; ++i) {
+        Reader item{*data, 80 + i * size};
+        if (item.get<uint16_t>() != 0) continue;
+        item.at = 80 + i * size + 58;
+        kinds.push_back(item.get<int32_t>());
+    }
+    return kinds;
+}
+
 std::optional<std::string> container_slot_bone(const ResourceIndex& resources, const ObjectDefinition& def, int slot)
 {
     constexpr uint32_t kSlotType = 0x534C4F54; // SLOT

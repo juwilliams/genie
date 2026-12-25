@@ -96,7 +96,7 @@ bool NeighborhoodView::render_thumbnail(const std::string& model, int size, std:
     const float radius = std::max(0.05f, std::sqrt(rx * rx + ry * ry + rz * rz));
     const float fov = 0.5f;
     const gfx::Vec3 dir = gfx::normalize(gfx::Vec3{-0.55f, 1.0f, 0.62f});
-    const float distance = radius / std::sin(fov / 2) * 0.82f;
+    const float distance = radius / std::sin(fov / 2) * 0.92f;
     const gfx::Vec3 eye{center.x + dir.x * distance, center.y + dir.y * distance, center.z + dir.z * distance};
     const gfx::Mat4 vp = gfx::Mat4::perspective(fov, 1.0f, distance * 0.1f, distance * 3) * gfx::Mat4::look_at(eye, center, {0, 0, 1});
     gfx::Lighting light;
@@ -111,7 +111,11 @@ bool NeighborhoodView::render_thumbnail(const std::string& model, int size, std:
     gl::Disable(gl::SCISSOR_TEST);
     gl::ClearColor(0, 0, 0, 0);
     gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+    // (The scene is mirrored on its way to the camera, which turns every
+    // triangle over; this isn't.)
+    gl::FrontFace(gl::CW);
     m_model_renderer.draw(vp, {inst}, light);
+    gl::FrontFace(gl::CCW);
     std::vector<uint8_t> pixels(static_cast<size_t>(big) * big * 4);
     std::vector<float> depth(static_cast<size_t>(big) * big);
     gl::PixelStorei(gl::PACK_ALIGNMENT, 1);

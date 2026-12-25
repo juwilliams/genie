@@ -13,6 +13,7 @@
 #include "core/log.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 
@@ -104,6 +105,7 @@ void NeighborhoodView::build_lot_preview(size_t index)
             const LotSurface water = build_water(*arch, *ground);
             renderer->set_water(water.vertices, water.indices);
             if (renderer->has_ground()) preview.ground = std::move(renderer);
+            if (preview.ground && !water.indices.empty()) preview.cutout = ground_cutout(lot, *arch);
         }
     }
     if (!preview.ground) log::debug("Lot {} preview keeps its imposter ground: {}", lot.id, error);
@@ -157,6 +159,33 @@ float NeighborhoodView::lot_previews_loaded() const
     size_t built = 0;
     for (size_t i = 0; i < m_previews.size() && i < m_lots.size(); ++i) built += m_previews[i].state != LotPreview::State::None;
     return static_cast<float>(built) / static_cast<float>(m_lots.size());
+}
+
+std::array<float, 4> NeighborhoodView::ground_cutout(const LotRecord& lot, const LotArchitecture& arch)
+{
+    const gfx::Mat4 world = gfx::Mat4::game_to_view() * lot.world;
+    const float w = static_cast<float>(arch.elevation.width - 1), h = static_cast<float>(arch.elevation.height - 1);
+    std::array<float, 4> r{1e30f, 1e30f, -1e30f, -1e30f};
+    for (const auto& [cx, cy] : {std::pair{0.0f, 0.0f}, std::pair{w, 0.0f}, std::pair{w, h}, std::pair{0.0f, h}}) {
+        const gfx::Vec3 p = world.project({cx, cy, 0});
+        r = {std::min(r[0], p.x), std::min(r[1], p.z), std::max(r[2], p.x), std::max(r[3], p.z)};
+    }
+    constexpr float kInset = 0.05f;
+    return {r[0] + kInset, r[1] + kInset, r[2] - kInset, r[3] - kInset};
+}
+
+void NeighborhoodView::cut_out_lots()
+{
+    std::vector<std::array<float, 4>> cutouts;
+    if (m_lot_cutout) cutouts.push_back(*m_lot_cutout);
+    // (Nearest first, as only so many can be cut.)
+    std::vector<std::pair<float, size_t>> near;
+    for (size_t i = 0; i < m_previews.size(); ++i) {
+        if (m_previews[i].cutout && preview_shown(i)) near.emplace_back(lot_distance(m_lots[i]), i);
+    }
+    std::sort(near.begin(), near.end());
+    for (const auto& [distance, i] : near) cutouts.push_back(*m_previews[i].cutout);
+    m_terrain.set_cutouts(std::move(cutouts));
 }
 
 bool NeighborhoodView::preview_shown(size_t index) const

@@ -11,6 +11,7 @@
 #include "gfx/particle_renderer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 
@@ -49,9 +50,7 @@ struct HoodEffects {
 
 int NeighborhoodView::decoration_ghost_model(const std::string& cres_name)
 {
-    std::string error;
-    auto model = m_models.load(cres_name, error);
-    if (model && !model->effects.empty()) return model_id(cres_name + "#marker");
+    // (Its marker's meshes, which its placed copies leave out.)
     return model_id(cres_name);
 }
 
@@ -320,6 +319,17 @@ void NeighborhoodView::rename_lot_effects(const std::function<std::string(const 
 void NeighborhoodView::update_lot_effects(double dt)
 {
     if (m_selected < 0 || !m_lot_fx || !m_lot_fx->player) return;
+    // They go where what they're on goes: the flies on spoiled food come
+    // along to the sink.
+    for (const auto& [key, bone] : m_effect_bones) {
+        const auto playing = m_lot_fx->keyed.find(key);
+        const size_t colon = key.find(':');
+        size_t instance = 0;
+        if (playing == m_lot_fx->keyed.end() || colon == std::string::npos) continue;
+        if (std::from_chars(key.data(), key.data() + colon, instance).ptr != key.data() + colon) continue;
+        const std::string slot = effect_slot(instance, key.substr(colon + 1));
+        m_lot_fx->player->move(playing->second, gfx::Mat4::game_to_view().inverse() * bone_world(instance, slot.empty() ? bone : slot));
+    }
     m_lot_fx->player->update(static_cast<float>(dt));
 }
 
