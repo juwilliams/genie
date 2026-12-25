@@ -870,7 +870,7 @@ bool NeighborhoodView::buy_event(const SDL_Event& ev)
     }
 }
 
-void NeighborhoodView::draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps)
+void NeighborhoodView::draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps)
 {
     if (!m_buy_held || !m_buy_held->on_lot || m_buy_held->model < 0) return;
     const BuyHeld& h = *m_buy_held;

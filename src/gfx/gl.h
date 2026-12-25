@@ -64,6 +64,7 @@ inline constexpr GLenum QUERY_RESULT_AVAILABLE = 0x8867;
 inline constexpr GLenum COLOR_BUFFER_BIT = 0x00004000;
 inline constexpr GLenum DEPTH_BUFFER_BIT = 0x00000100;
 inline constexpr GLenum ARRAY_BUFFER = 0x8892;
+inline constexpr GLenum SHADER_STORAGE_BUFFER = 0x90D2;
 inline constexpr GLenum ELEMENT_ARRAY_BUFFER = 0x8893;
 inline constexpr GLenum COPY_READ_BUFFER = 0x8F36;
 inline constexpr GLenum STATIC_DRAW = 0x88E4;
@@ -122,6 +123,7 @@ inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
     X(void, GenBuffers, GLsizei, GLuint*) \
     X(void, DeleteBuffers, GLsizei, const GLuint*) \
     X(void, BindBuffer, GLenum, GLuint) \
+    X(void, BindBufferBase, GLenum, GLuint, GLuint) \
     X(void, BufferData, GLenum, GLsizeiptr, const void*, GLenum) \
     X(void, BufferSubData, GLenum, GLintptr, GLsizeiptr, const void*) \
     X(void, GetBufferSubData, GLenum, GLintptr, GLsizeiptr, void*) \
@@ -148,6 +150,7 @@ inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
     X(GLint, GetUniformLocation, GLuint, const GLchar*) \
     X(void, Uniform1i, GLint, GLint) \
     X(void, Uniform1f, GLint, GLfloat) \
+    X(void, Uniform2i, GLint, GLint, GLint) \
     X(void, Uniform2f, GLint, GLfloat, GLfloat) \
     X(void, Uniform3f, GLint, GLfloat, GLfloat, GLfloat) \
     X(void, Uniform4f, GLint, GLfloat, GLfloat, GLfloat, GLfloat) \

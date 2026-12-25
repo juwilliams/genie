@@ -62,11 +62,12 @@ Lighting neighborhood_lighting();
 // relative to noon.
 float brightness(const Lighting& lighting);
 
-// Lamps that are on at night: where they are in scene space, and how far
-// their light reaches.
+// Lamps that are on at night: where they are in scene space, how far their
+// light reaches, and how strong it is (1 for one in a room).
 struct PointLight {
     Vec3 position;
     float radius = 4;
+    float strength = 1;
 };
 
 // One of the game's lighting states (a `lightingState` block of

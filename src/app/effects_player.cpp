@@ -59,17 +59,27 @@ Vec3 direction_of(const Mat4& m, const Vec3& d)
 
 float length(const Vec3& v) { return std::sqrt(gfx::dot(v, v)); }
 
-// A part's place in its effect: scaled, turned (row-major 3x3) and moved.
+// A part's place in its effect: scaled, turned and moved. Each row of its
+// turn is where one of the part's own axes points (a stove's smoke, sent up
+// its own z, comes out of the front; a helicopter's dust is thrown up).
 Mat4 part_matrix(const FxPart& p)
 {
     Mat4 m;
     for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) m.m[c * 4 + r] = p.rotation[static_cast<size_t>(r * 3 + c)] * p.scale;
+        for (int c = 0; c < 3; ++c) m.m[c * 4 + r] = p.rotation[static_cast<size_t>(c * 3 + r)] * p.scale;
     }
     m.m[12] = p.offset[0];
     m.m[13] = p.offset[1];
     m.m[14] = p.offset[2];
     return m;
+}
+
+// A direction in the effect as a turned part's own axes have it.
+Vec3 in_part(const Mat4& part, const Vec3& d)
+{
+    const Vec3 x{part.m[0], part.m[1], part.m[2]}, y{part.m[4], part.m[5], part.m[6]}, z{part.m[8], part.m[9], part.m[10]};
+    const float scale = std::max(gfx::dot(z, z), 1e-6f);
+    return {gfx::dot(d, x) / scale, gfx::dot(d, y) / scale, gfx::dot(d, z) / scale};
 }
 
 Mat4 scaled(float s)
@@ -113,6 +123,7 @@ struct EffectsPlayer::Visual {
     };
     struct Meta {
         Vec3 pos, vel;
+        Vec3 from, set_off; // where it started, and how fast
         float age = 0, life = 1, phase = 0;
         float walk = 0;
         std::unique_ptr<Visual> child;
@@ -213,7 +224,9 @@ void steer(const FxEmitter& e, const Vec3& pos, Vec3& vel, float& walk, float ag
 void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, bool spawning = true)
 {
     const FxParticles& p = *e.p;
-    const Vec3 force = v3(p.force);
+    // What pulls on them pulls the effect's way, however the part is turned
+    // (smoke blown out of an oven rises, bubbles do too).
+    const Vec3 force = in_part(e.local, v3(p.force));
     for (auto& q : e.live) {
         q.age += dt;
         q.vel = q.vel + force * dt;
@@ -465,6 +478,11 @@ void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool o
         };
         for (auto& m : e.live) {
             m.age += dt;
+            if (!mp.course.empty()) {
+                const FxVec3 at = mp.on_course({m.from.x, m.from.y, m.from.z}, {m.set_off.x, m.set_off.y, m.set_off.z}, m.age);
+                m.pos = {at[0], at[1], at[2]};
+                continue;
+            }
             if (dt > 0) steer(mp, m.pos, m.vel, m.walk, m.age / m.life, dt, m_random, true);
             const Vec3 next = m.pos + m.vel * dt;
             if (wet(next)) {
@@ -491,6 +509,8 @@ void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool o
             }
             if (!ok) return;
             m.vel = in_box(m_random, mp.direction, false) * random(m_random, mp.speed[0], mp.speed[1]);
+            m.from = m.pos;
+            m.set_off = m.vel;
             m.life = std::max(0.5f, random(m_random, mp.life[0], mp.life[1]));
             // When it starts, those already about are some way through their lives.
             if (any_age) m.age = random(m_random, 0, m.life * 0.8f);

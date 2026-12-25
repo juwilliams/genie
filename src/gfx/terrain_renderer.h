@@ -1,6 +1,7 @@
 #pragma once
 
 #include "content/terrain.h"
+#include "gfx/lamps.h"
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 
@@ -36,8 +37,8 @@ public:
         m_cutout[2] = x1;
         m_cutout[3] = z1;
     }
-    // `lamps` light the ground near them at night (at most 32, nearest first).
-    void draw_ground(const Mat4& view_proj, const Lighting& lighting, const std::vector<PointLight>& lamps = {});
+    // `lamps` light the ground near them at night.
+    void draw_ground(const Mat4& view_proj, const Lighting& lighting, const LampGrid* lamps = nullptr);
     void draw_water(const Mat4& view_proj, const Vec3& eye, const Lighting& lighting);
 
     // World-space centre and size, for framing the camera.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gfx/lamps.h"
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 
@@ -40,8 +41,8 @@ public:
     bool has_ground() const { return m_ground.count > 0; }
 
     // `world` maps the lot's space to the scene; `lighting` is in scene space.
-    // `lamps` light the ground at night (at most 32, nearest first).
-    void draw_ground(const Mat4& view_proj, const Mat4& world, const Lighting& lighting, const std::vector<PointLight>& lamps = {});
+    // `lamps` light the ground at night.
+    void draw_ground(const Mat4& view_proj, const Mat4& world, const Lighting& lighting, const LampGrid* lamps = nullptr);
     // `eye` is the camera in scene space; `time` in seconds moves the ripples.
     void draw_water(const Mat4& view_proj, const Mat4& world, const Vec3& eye, const Lighting& lighting, float time);
 

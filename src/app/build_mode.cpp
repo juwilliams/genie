@@ -1349,7 +1349,7 @@ void NeighborhoodView::update_build_preview()
     }
 }
 
-void NeighborhoodView::draw_build_preview(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps)
+void NeighborhoodView::draw_build_preview(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps)
 {
     if (!build_mode()) return;
     update_build_grid();
@@ -1373,7 +1373,7 @@ void NeighborhoodView::draw_build_preview(const gfx::Mat4& vp, const gfx::Lighti
     if (!draw.empty()) m_model_renderer.draw(vp, draw, light, lamps);
 }
 
-bool NeighborhoodView::draw_build_overlay(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps)
+bool NeighborhoodView::draw_build_overlay(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps)
 {
     if (!build_mode() || m_build_preview_bad < 0 || (m_build_tool.kind != BuildTool::Kind::Floor && m_build_tool.kind != BuildTool::Kind::Platform)) return false;
     gfx::ModelInstance bad{m_build_preview_bad, m_lot_world};

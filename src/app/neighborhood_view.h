@@ -226,6 +226,7 @@ public:
         std::function<int(const std::string& name, float volume, float pan, bool loop, int level)> play;
         std::function<void(int voice)> stop;
         std::function<bool(int voice)> playing;
+        std::function<void(int voice, float volume, float pan)> move; // it is now heard from elsewhere
     };
     void set_script_sounds(ScriptSounds sounds) { m_script_sounds = std::move(sounds); }
 
@@ -510,8 +511,7 @@ private:
     void build_lot_preview(size_t index);
     void update_lot_previews();
     // The full lots' ground and models, or (`water`) their pools and ponds.
-    // `lamps` are all the scene's lamps: each lot is lit by those nearest it.
-    void draw_lot_previews(const gfx::Mat4& vp, const std::vector<gfx::PointLight>& lamps, bool water);
+    void draw_lot_previews(const gfx::Mat4& vp, const gfx::LampGrid* lamps, bool water);
     size_t m_lot_contents_start = 0; // first instance belonging to the open lot
     std::vector<bool> m_cut_hidden;  // open lot's contents hidden only by a cut wall
 
@@ -593,10 +593,10 @@ private:
     // a change; `map` says where the old wall lines went, `ground` that the
     // ground was levelled.
     void rebuild_architecture(const lot_edit::LineMap* map, bool ground = false);
-    void draw_build_preview(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps);
+    void draw_build_preview(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps);
     // Drawn last, over everything: what the drag can't build on the street
     // and sidewalk. Returns whether anything was drawn.
-    bool draw_build_overlay(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps);
+    bool draw_build_overlay(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps);
 
     const ResourceIndex& m_resources;
     bool m_edge_scrolling = true;
@@ -724,11 +724,16 @@ private:
         // trip comes off it, and is what they have when they're home.
         std::optional<int64_t> funds;
         std::optional<uint32_t> family;
+        bool got_out = false;   // of the taxi that brought them to `at`
+        bool returning = false; // driven off from a community lot, for home or another one
     };
     std::optional<Trip> m_trip;
     std::optional<Trip> m_trip_over; // for the lot they're home on, as it opens
     std::optional<int16_t> m_trip_leaving; // a Sim set off: the lot closes once this update is done
     void start_trip(int16_t sim);
+    // Everyone on the trip has been driven off the community lot: one of
+    // them. The taxi's scripts end with it off the lot, and the visit is over.
+    std::optional<int16_t> trip_driven_off();
     // The Sim out of what it was doing and of the taxi, which goes, so that
     // the lot can be kept without either.
     void send_off(int16_t sim);
@@ -872,7 +877,7 @@ private:
     void add_bought_vm_object(uint32_t guid, int16_t object_id);
     void restore_buy_changes(const LotRecord& lot);
     void rebuild_walk_map();
-    void draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& light, const std::vector<gfx::PointLight>& lamps);
+    void draw_purchase(const gfx::Mat4& vp, const gfx::Lighting& light, const gfx::LampGrid* lamps);
     // The pickable object under the cursor ray (a, b in lot space); -1 if none.
     int pick_object(const gfx::Vec3& a, const gfx::Vec3& b) const;
     // Walls and floors of each lot (lot space, 9 floats a triangle), and
@@ -963,6 +968,7 @@ private:
         // its passengers): played in its seat, once what the Sim's own
         // script played is over, and carried along as the vehicle moves.
         std::shared_ptr<const Animation> seat_pose;
+        double seat_time = 0; // how long it has been doing that, in seconds
         std::optional<std::array<float, 3>> got_in_from; // where it stood (x, y, yaw) before it was snapped in
         float pending_turn = 0; // the turn the animation playing ends with (its heading offset), not yet taken
         int level = 0;
@@ -1202,7 +1208,7 @@ private:
     void lay_over(Walker& w, std::shared_ptr<const Animation> anim, const std::string& name, bool mirrored, bool loop, int priority);
     void end_overlays(); // those that play once and are through
     void leave_seat(Walker& w); // out of the seat it was snapped into, for the scripts too
-    void ride_along();
+    void ride_along(double dt);
     // Takes the turn the Sim's last animation ended with into its heading.
     void settle_heading(Walker& w);
     // The spots a routing slot of an object puts a Sim (the bones its
@@ -1232,6 +1238,9 @@ private:
     // it did nothing.
     int part_span(uint32_t group, uint16_t part_set);
     std::map<std::pair<uint32_t, uint16_t>, int> m_part_spans;
+    // The GUID of the whole of a multi-tile object, which no tile of it has (0: none).
+    uint32_t master_guid(uint32_t group, uint16_t part_set);
+    std::map<std::pair<uint32_t, uint16_t>, uint32_t> m_master_guids;
     // Where script objects with nothing to draw were put (the marker a
     // script drops a book by): where() finds them there.
     std::unordered_map<int16_t, SimAntics::Place> m_script_places;
@@ -1277,6 +1286,9 @@ private:
         int jig_slot = -1, std::optional<gfx::Mat4>* jig_world = nullptr);
     // `root_before`: where the last animation left the Sim's root (world),
     // when this one follows it with no walk between; it starts there.
+    // How far round an animation turns the Sim as it starts and ends, if it
+    // starts where the Sim stands but facing the other way.
+    std::optional<std::array<float, 2>> turned_round(const Walker& w, const Animation& animation, bool as_mirrored) const;
     gfx::Mat4 place_animation(Walker& w, const Animation& next, const std::string& name, const gfx::Mat4* root_before = nullptr);
     void advance_activities(double dt, double game_hours = 0);
     // A plan from the object's own animation list (STR# 0x81) by the
@@ -1453,6 +1465,19 @@ private:
     // How loud and where (pan) a sound at a place (view space) is heard; false when out of earshot.
     bool heard_at(const gfx::Mat4& where, float& volume, float& pan) const;
     ScriptSounds m_script_sounds;
+    // Where a Sim or lot object is drawn, by its object id.
+    std::optional<size_t> instance_of(int16_t object);
+    // Each frame: ends objects' own loops with their animations, and has
+    // what plays heard from where its object is now.
+    void follow_sounds();
+    void silence_object(int16_t object); // it's gone: whatever it had playing stops
+    static constexpr float kFaintest = 0.02f; // a loop too far off to hear, kept going
+    struct LoopVoice {
+        int voice = 0;
+        size_t offset = 0; // the object, by its place in the lot's contents
+    };
+    std::unordered_map<std::string, LoopVoice> m_loop_voices; // loops objects' animations started, named as m_script_voices names them
+    std::unordered_set<int> m_placed_voices; // those heard from a place on the lot
     std::unordered_map<std::string, int> m_script_voices; // "<object id>:<sound>": its voice
     // A script's sound on an object started (again, unless it still plays) or stopped.
     void script_sound(int16_t object, bool start, const std::string& name);
@@ -1474,7 +1499,7 @@ private:
     gfx::Lighting m_lighting;
     // Where each model's lamp glows are, in its own space (by renderer model
     // id); models without any are absent.
-    std::unordered_map<int, std::vector<gfx::Vec3>> m_glow_points;
+    std::unordered_map<int, std::vector<gfx::PointLight>> m_glow_points;
     void note_glows(int id, const Model& model);
     // Mirrors (lot_mirrors.cpp): each mirror model's glass, by renderer model
     // id, in the model's own space: its triangles (xyz per corner), middle,
@@ -1497,13 +1522,11 @@ private:
     void release_lot_mirror();
     // Draws the open lot's mirrors (those in view, nearest first) with what
     // they reflect, over their glass. After the scene, before water.
-    void draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const std::vector<gfx::PointLight>& all_lamps);
-    std::vector<gfx::PointLight> lamps_near_camera() const;
+    void draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const gfx::LampGrid* lamps);
     // Every lamp lit at night (none by day): the neighborhood's own (street
     // lamps), the open lot's and those of lots drawn in full. Scene space.
     std::vector<gfx::PointLight> scene_lamps() const;
-    // The renderers' share of `lamps`: those nearest `to` (scene space).
-    static std::vector<gfx::PointLight> nearest_lamps(std::vector<gfx::PointLight> lamps, const gfx::Vec3& to);
+    gfx::LampGrid m_lamp_grid; // those, for the renderers
 
     // The plumbob over the picked Sim, spinning slowly.
     int m_plumbob_model = -1;

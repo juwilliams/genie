@@ -79,7 +79,7 @@ void NeighborhoodView::build_lot_preview(size_t index)
     for (const gfx::ModelInstance& inst : preview.instances) {
         auto it = m_glow_points.find(inst.model);
         if (it == m_glow_points.end()) continue;
-        for (const gfx::Vec3& p : it->second) preview.lamps.push_back({inst.world.project(p), 4.5f});
+        for (const gfx::PointLight& p : it->second) preview.lamps.push_back({inst.world.project(p.position), p.radius, p.strength});
     }
 
     // The lot's own painted ground and its pools and ponds.
@@ -165,11 +165,8 @@ bool NeighborhoodView::preview_shown(size_t index) const
            static_cast<int>(index) != m_selected && lot_distance(m_lots[index]) < kPreviewDistance;
 }
 
-void NeighborhoodView::draw_lot_previews(const gfx::Mat4& vp, const std::vector<gfx::PointLight>& all_lamps, bool water)
+void NeighborhoodView::draw_lot_previews(const gfx::Mat4& vp, const gfx::LampGrid* lamps, bool water)
 {
-    // By day one draw takes every lot; at night each lot is drawn with the
-    // lamps nearest it.
-    const bool night = !all_lamps.empty();
     if (!water) m_preview_draw.clear();
     for (size_t i = 0; i < m_previews.size(); ++i) {
         if (!preview_shown(i)) continue;
@@ -179,12 +176,8 @@ void NeighborhoodView::draw_lot_previews(const gfx::Mat4& vp, const std::vector<
             if (preview.ground) preview.ground->draw_water(vp, world, {m_camera.eye().x, m_camera.eye().y, -m_camera.eye().z}, m_lighting, static_cast<float>(m_animation_time));
             continue;
         }
-        const LotRecord& lot = m_lots[i];
-        const std::vector<gfx::PointLight> lamps =
-            night ? nearest_lamps(all_lamps, {(lot.x0 + lot.x1) * 0.5f, lot.z, (lot.y0 + lot.y1) * 0.5f}) : all_lamps;
         if (preview.ground) preview.ground->draw_ground(vp, world, m_lighting, lamps);
-        if (night) m_preview_draw.clear();
-        const float highlight = static_cast<int>(i) == m_hovered ? 0.6f : 0.0f;
+        const float highlight = m_selected < 0 && static_cast<int>(i) == m_hovered ? 0.6f : 0.0f;
         if (preview.merged >= 0) {
             gfx::ModelInstance inst;
             inst.model = preview.merged;
@@ -196,9 +189,8 @@ void NeighborhoodView::draw_lot_previews(const gfx::Mat4& vp, const std::vector<
                 m_preview_draw.push_back(inst);
             }
         }
-        if (night) m_model_renderer.draw(vp, m_preview_draw, m_lighting, lamps);
     }
-    if (!water && !night && !m_preview_draw.empty()) m_model_renderer.draw(vp, m_preview_draw, m_lighting);
+    if (!water && !m_preview_draw.empty()) m_model_renderer.draw(vp, m_preview_draw, m_lighting, lamps);
 }
 
 } // namespace genie
