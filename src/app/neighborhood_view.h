@@ -129,7 +129,9 @@ public:
     // the lab's Sim does every interaction its objects offer, one after
     // another; what each needed that genie can't do yet is written to
     // `path` (a JSON line each) and ranked in "<path>.summary.md".
-    void start_sweep(std::filesystem::path path);
+    // `catalog`: over what Buy mode sells, not the lot's own objects; part
+    // `part` of `parts`, and only models with `only` in their name.
+    void start_sweep(std::filesystem::path path, bool catalog = false, int part = 1, int parts = 1, std::string only = {});
     bool sweep_done() const { return m_sweep_done; }
     // What the lab draws over the lot, in window pixels.
     struct LabOverlay {
@@ -724,6 +726,7 @@ private:
     std::vector<NoticeEvent> m_notices;
     int m_next_notice = 1;
     int script_notice(const SimAntics::Notification& n);
+    std::string offered_name(const SimAntics::ActionString& a, int16_t me); // "Read to $Object" as the menu shows it
     std::string fill_notice_tokens(const SimAntics::Notification& n);
     std::string notice_name(int16_t object, bool full = false);
     // A trip by taxi: who's going, from which lot, and the community lot
@@ -841,6 +844,7 @@ private:
     bool find_slot(float nx, float ny, BuyHeld& h);
     bool slot_is_free(const VmObject& holder, const std::vector<int>& kinds, size_t slot, int16_t held) const;
     std::unordered_map<uint32_t, std::vector<int>> m_slot_kinds; // container_slot_kinds, by GUID
+    void snap_held(float x, float y); // what's held, over whole tiles nearest a point
     bool turned_in_slot(BuyHeld& h, int quarter); // turns what's held, where it is; false if it faces so already
     // Puts an object in another's slot, or (holder 0) takes it out of what
     // holds it, and has the scripts of both react: a counter shows its open
@@ -968,6 +972,7 @@ private:
         // the chair, then Animate Sim for the Sim's get-in), so the get-in
         // remembers the chair's part too and the get-out moves the chair back.
         std::optional<SimAntics::PlanStep> object_half;
+        std::set<int16_t> working_on; // what its script made and runs the scripts of (count_uses)
         bool standing_to_route = false; // getting up first, then walking to the spot
         SimAntics::Plan plan;
         size_t step = 0;
@@ -1238,6 +1243,9 @@ private:
     std::string script_object_model(const VmObject& o);
     int16_t m_next_script_object = 32000;
     const Pickable* pickable_of(int16_t object_id) const;
+    // What an object's pie menu can offer, before its checks.
+    int16_t m_bought_tile = 0; // being set up: the tile of a bigger object that stands for it
+    std::vector<MenuEntry> menu_of(const Pickable& p, bool grown_up);
     // The drawn object a part of a multi-tile object is shown by: the part
     // itself, else a drawn part of the same object (the far end of a dining
     // table isn't drawn; the near end's model has both ends' slots), with
@@ -1290,8 +1298,8 @@ private:
     int part_span(uint32_t group, uint16_t part_set);
     std::map<std::pair<uint32_t, uint16_t>, int> m_part_spans;
     // The GUID of the whole of a multi-tile object, which no tile of it has (0: none).
-    uint32_t master_guid(uint32_t group, uint16_t part_set);
-    std::map<std::pair<uint32_t, uint16_t>, uint32_t> m_master_guids;
+    uint32_t master_guid(uint32_t group, uint16_t part_set) const;
+    mutable std::map<std::pair<uint32_t, uint16_t>, uint32_t> m_master_guids;
     // Where script objects with nothing to draw were put (the marker a
     // script drops a book by): where() finds them there.
     std::unordered_map<int16_t, SimAntics::Place> m_script_places;
@@ -1465,7 +1473,7 @@ private:
         std::vector<SweepItem> items;
         size_t next = 0;
         int sim = -1;
-        enum class Phase { Settling, Listing, Starting, Running } phase = Phase::Settling;
+        enum class Phase { Settling, Buying, Bought, Listing, Starting, Running } phase = Phase::Settling;
         double clock = 0, started = 0, cancelled_at = 0, idle = 0;
         bool began = false, cancelled = false, reset = false;
         float home_x = 0, home_y = 0, home_yaw = 0; // where the Sim starts, to go back to when stuck
@@ -1478,12 +1486,35 @@ private:
         std::map<std::string, int> gap_hits, outcomes;
         std::vector<std::pair<size_t, std::string>> results;
         int not_offered = 0, undecided = 0;
+        // What looked wrong (catalog_sweep.cpp), by kind: the current
+        // interaction's, and the interactions each kind showed up in.
+        std::map<std::string, std::set<std::string>> findings;
+        std::map<std::string, std::map<size_t, std::string>> by_finding;
+        std::set<int16_t> made_before, lot_made; // script-made objects before the interaction, and on the lot from the start
+        int part = 1, parts = 1;
+        std::string only;
+        // Over the catalog: what there is to buy, and where the one bought is
+        // in the lot's pickables.
+        bool over_catalog = false;
+        std::vector<BuyItem> catalog;
+        size_t catalog_next = 0;
+        double bought_at = 0;
+        std::optional<size_t> bought;
+        std::vector<std::pair<std::string, std::string>> not_placed;
     };
     std::unique_ptr<Sweep> m_sweep;
     bool m_sweep_done = false;
     void sweep_update(double dt);
     void sweep_list();
     void sweep_finish_item();
+    void sweep_note(const std::string& kind, const std::string& detail);
+    void sweep_heard(std::string_view message);
+    void sweep_begin_checks();
+    void sweep_end_checks();
+    void sweep_buy_next();
+    bool sweep_place(std::string& why);
+    void sweep_sell();
+    std::vector<std::string> effects_on_nothing() const; // effects playing on what is no longer there
     void sweep_write_summary();
     void sweep_activity_ended(const Walker& w, const Activity& a, const std::string& how, int animations, int assumed,
         const std::vector<std::string>& reasons);

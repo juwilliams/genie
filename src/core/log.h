@@ -1,6 +1,7 @@
 #pragma once
 
 #include <format>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -15,6 +16,10 @@ bool parse_level(std::string_view text, Level& out);
 // Also mirror output to a file (in addition to stderr / the debugger).
 void open_file(const std::string& path);
 void close_file();
+
+// Hears every message, whatever the level (the interaction sweep listens for
+// what scripts asked for that isn't there). Set from the main thread; null: no one.
+void set_listener(std::function<void(std::string_view)> listener);
 
 void write(Level level, std::string_view message);
 

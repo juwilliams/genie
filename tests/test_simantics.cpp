@@ -831,3 +831,109 @@ TEST_CASE("a tile of a multi-tile object is of the whole object's kind too")
     tile.definition[10] = 8;
     CHECK(!vm.start(0x1000, me, tile, 2).result); // part of another kind
 }
+
+TEST_CASE("an animation list's entry can carry notes and name several")
+{
+    CHECK(animation_entry("a-react-laughStrong-start-standing(reaction)") == "a-react-laughStrong-start-standing");
+    CHECK(animation_entry("a2o-snackBag-grasp, a2o-snackBag-carry(carry)") == "a2o-snackBag-grasp,a2o-snackBag-carry");
+    CHECK(animation_entry("a2o-stove-fry-start ") == "a2o-stove-fry-start");
+    CHECK(animation_entry(".") == ".");
+    CHECK(animation_entry("").empty());
+}
+
+TEST_CASE("a Sim's career is found as an object, made when it isn't there yet")
+{
+    // Set to Next, kind 14, on the Sim the stack object is.
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0},
+            script("Career?", 0x8007, 0, 0, {{0x001F, T, F, {0, 0, 0, 0, 0x8E, 10 /* stack object id */, 0, 0, 0}}})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::map<int16_t, VmObject> objects;
+    objects[1].id = 1, objects[1].person = true;
+    objects[1].private_group = kGroup;
+    objects[1].person_data.assign(100, 0);
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : &it->second;
+    });
+    vm.object_ids = {1};
+    int made = 0;
+    vm.create_object = [&](uint32_t guid, int16_t) -> std::optional<int16_t> {
+        ++made;
+        objects[50].id = 50;
+        objects[50].guid = guid;
+        return int16_t{50};
+    };
+    CHECK(!vm.start(0x1000, objects[1], objects[1], 1).result && made == 0); // no job
+    objects[1].person_data[89] = 0x5678;
+    objects[1].person_data[90] = 0x1234;
+    CHECK(vm.start(0x1000, objects[1], objects[1], 1).result);
+    CHECK(made == 1 && objects[50].guid == 0x12345678u);
+    CHECK(vm.start(0x1000, objects[1], objects[1], 1).result && made == 1); // found again
+}
+
+TEST_CASE("an object defined as a person is one to the check for a person")
+{
+    // Set to Next, kind 30, on the stack object: the driver of a remote control car.
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0},
+            script("Person?", 0x8007, 0, 0, {{0x001F, T, F, {0, 0, 0, 0, 0x9E, 10 /* stack object id */, 0, 0, 0}}})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::map<int16_t, VmObject> objects;
+    objects[1].id = 1, objects[1].person = true, objects[1].private_group = kGroup;
+    objects[2].id = 2, objects[2].private_group = kGroup;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : &it->second;
+    });
+    CHECK(vm.start(0x1000, objects[1], objects[1], 1).result);
+    CHECK(!vm.start(0x1000, objects[1], objects[2], 2).result);
+    objects[2].definition[9] = 2; // its type
+    CHECK(vm.start(0x1000, objects[1], objects[2], 2).result);
+}
+
+TEST_CASE("a routing slot every object shares is read from the globals")
+{
+    // Slot 1 of the globals' SLOT 0x64: two tiles or more from the object.
+    std::vector<uint8_t> slots(64, 0);
+    slots.insert(slots.end(), {'T', 'O', 'L', 'S', 67, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0});
+    for (const float nearest : {1.0f, 2.0f}) {
+        std::vector<uint8_t> item(78, 0);
+        item[0] = 3; // routing
+        const float farthest = 5.0f;
+        std::memcpy(item.data() + 34, &nearest, 4);
+        std::memcpy(item.data() + 38, &farthest, 4);
+        std::memcpy(item.data() + 42, &nearest, 4);
+        slots.insert(slots.end(), item.begin(), item.end());
+    }
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0},
+                        script("Walk Away", 0x8007, 0, 0, {{0x002D, T, F, {1, 0, 2 /* a shared slot */, 0}}})},
+            {ResourceKey{0x534C4F54, group_ids::GlobalBehavior, 0x64, 0}, slots}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::map<int16_t, VmObject> objects;
+    objects[1].id = 1, objects[1].person = true, objects[1].private_group = kGroup;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : &it->second;
+    });
+    const auto t = vm.start(0x1000, objects[1], objects[1], 1);
+    CHECK(t.wait.kind == SimAntics::WaitKind::Route);
+    CHECK(t.wait.shared);
+    CHECK(t.wait.spot && t.wait.spot->min_proximity == 2.0f);
+}

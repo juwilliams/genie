@@ -578,7 +578,12 @@ void SimAntics::overlay_ran_out(int16_t sim, const std::string& animation)
     VmObject* o = m_objects(sim);
     if (it == m_overlay_events.end() || !o) return;
     auto& events = it->second;
-    const auto e = std::find_if(events.begin(), events.end(), [&](const OverlayEvents& x) { return x.name == animation; });
+    const auto e = std::find_if(events.begin(), events.end(), [&](const OverlayEvents& x) {
+        // (The name may come back in small letters, and be one of an entry's several.)
+        return std::ranges::search(x.name, animation, [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+        }).begin() != x.name.end();
+    });
     if (e == events.end()) return;
     const OverlayEvents ended = *e;
     events.erase(e);
@@ -680,20 +685,23 @@ void SimAntics::run_init(int16_t id)
     m_reason = outer_reason;
 }
 
-void SimAntics::start_made(int16_t id)
+void SimAntics::start_made(int16_t id, bool set_up)
 {
     if (!m_objects(id)) return;
     pending_mains.push_back(id);
-    if (!make_parts) return;
+    const std::vector<int16_t> parts = make_parts ? make_parts(id) : std::vector<int16_t>{};
     constexpr size_t kCategory = 59;
-    for (const int16_t part : make_parts(id)) {
-        object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), part), part);
+    // All its tiles are there before any is set up: a hot tub's set-up looks
+    // round them for its four ways in.
+    for (const int16_t part : parts) object_ids.insert(std::upper_bound(object_ids.begin(), object_ids.end(), part), part);
+    if (set_up) run_init(id);
+    for (const int16_t part : parts) {
         run_init(part);
         VmObject* p = m_objects(part);
         if (!p) continue;
         pending_mains.push_back(part);
         VmObject* whole = m_objects(id);
-        if (whole && p->data.size() > kCategory && whole->data.size() > kCategory && p->data[kCategory] && !whole->data[kCategory]) {
+        if (whole && whole->definition[11] == 0xFFFF && p->data.size() > kCategory && whole->data.size() > kCategory && p->data[kCategory] && !whole->data[kCategory]) {
             whole->data[kCategory] = p->data[kCategory];
             p->data[kCategory] = 0;
             whole->definition = p->definition; // its GUID stays its own
@@ -708,6 +716,24 @@ void SimAntics::run_entry(int16_t id, size_t entry, const std::function<void(con
     const auto& functions = m_library.functions(o->private_group, o->definition_instance);
     if (entry >= functions.size() || !functions[entry].second) return;
     run_scratch(id, functions[entry].second, o->private_group, o->semi_group, {}, animate);
+}
+
+void SimAntics::got_up(int16_t sim, int16_t seat)
+{
+    constexpr uint16_t kStandardExit = 0x0111;
+    constexpr size_t kFlags = 8;
+    constexpr int kInUse = 1 << 5; // flag 6
+    VmObject* o = m_objects(sim);
+    if (!o) return;
+    // Standing again (person data 0, its posture, 0 for standing). Left
+    // sitting, a chair's scripts thought it was in some other seat still.
+    for (const size_t k : {size_t{0}, size_t{0x3B}}) {
+        if (k < o->person_data.size()) o->person_data[k] = 0;
+    }
+    if (constexpr size_t k = 0x44; k < o->data.size()) o->data[k] = 0;
+    const VmObject* s = m_objects(seat);
+    if (!s || s->data.size() <= kFlags || !(s->data[kFlags] & kInUse)) return;
+    run_scratch(sim, kStandardExit, s->private_group, s->semi_group, {0}, [](const PlanStep&) {}, seat);
 }
 
 bool SimAntics::run_named(int16_t id, const std::string& name)
@@ -916,14 +942,14 @@ SimAntics::Step SimAntics::on_timer(const BehaviorInstruction& ins, Frame& f, Vm
 }
 
 void SimAntics::run_scratch(int16_t id, uint16_t tree, uint32_t private_group, uint32_t semi_group, std::vector<int16_t> args,
-    const std::function<void(const PlanStep&)>& animate)
+    const std::function<void(const PlanStep&)>& animate, int16_t stack_object)
 {
     VmObject* o = m_objects(id);
     if (!o) return;
     const size_t entry = tree; // (for what a stop is reported as)
     Thread scratch;
     scratch.me = id;
-    if (!push(scratch.stack, tree, private_group, semi_group, o->id, std::move(args))) return;
+    if (!push(scratch.stack, tree, private_group, semi_group, stack_object ? stack_object : o->id, std::move(args))) return;
     Thread* const outer = m_thread;
     const Mode outer_mode = m_mode;
     const size_t outer_steps = m_steps;
@@ -1114,7 +1140,7 @@ SimAntics::Step SimAntics::execute(std::vector<Frame>& stack, VmObject& me, std:
             returned.reset();
         } else {
             const size_t limit = m_mode == Mode::Plan ? kMaxSteps / 10 : m_mode == Mode::Live ? kLiveLimit : kMaxSteps;
-            if (++m_steps > limit) return unknown(m_mode == Mode::Live ? "ran too long without waiting" : "script ran too long");
+            if (++m_steps > limit) return unknown(std::format("{}, in '{}'", m_mode == Mode::Live ? "ran too long without waiting" : "script ran too long", f.code->name));
             if (m_thread) ++m_thread->steps_since_wait;
             m_running = me.id;
             s = ins.opcode >= 0x100 ? call(ins, stack, me) : primitive(ins, stack, me);
@@ -1580,7 +1606,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // Checks on the id held rather than searches.
         if (kind == 26 || kind == 30) {
             const VmObject* o = *current ? m_objects(*current) : nullptr;
-            return truth(o && (kind == 26 || o->person));
+            // (The remote control car's driver is a person to the scripts:
+            // told it wasn't, they took the toy for wrecked and it was gone.)
+            constexpr size_t kType = 9;
+            constexpr int kPersonType = 2;
+            return truth(o && (kind == 26 || o->person || o->definition[kType] == kPersonType));
         }
         if (kind == 3) {
             // The next part of the same multi-tile object, round and round.
@@ -1759,6 +1789,32 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 return set(owner, index, n, f, me) ? Step::True : unknown("can't store the next neighbor");
             }
             return Step::False;
+        }
+        if (kind == 14 || kind == 15) {
+            // The career of a Sim (14: the Sim's object held; 15: a neighbor),
+            // as the object whose scripts and tables describe it. Person data
+            // 89 and 90 are its GUID. The game has one of each career about;
+            // here it's made, off the lot, when first asked for.
+            constexpr size_t kCareer = 89;
+            uint32_t career = 0;
+            if (kind == 14) {
+                const VmObject* sim = *current ? m_objects(*current) : nullptr;
+                if (!sim || !sim->person || sim->person_data.size() <= kCareer + 1) return Step::False;
+                career = static_cast<uint16_t>(sim->person_data[kCareer]) | static_cast<uint32_t>(static_cast<uint16_t>(sim->person_data[kCareer + 1])) << 16;
+            } else {
+                if (!neighbor_data) return unknown("the neighborhood's Sims aren't known");
+                const auto low = neighbor_data(*current, kCareer, true), high = neighbor_data(*current, kCareer + 1, true);
+                if (!low || !high) return Step::False;
+                career = static_cast<uint16_t>(*low) | static_cast<uint32_t>(static_cast<uint16_t>(*high)) << 16;
+            }
+            if (!career) return Step::False;
+            std::optional<int16_t> found;
+            for (const int16_t id : object_ids) {
+                if (const VmObject* o = m_objects(id); !found && o && o->guid == career) found = id;
+            }
+            if (!found) found = make_away(career);
+            if (!found) return Step::False;
+            return set(owner, index, *found, f, me) ? Step::True : unknown("can't store the career");
         }
         if (kind == 18) { // object of the GUID in temps 0 and 1
             guid = static_cast<uint16_t>(me.temps[0]) | static_cast<uint32_t>(static_cast<uint16_t>(me.temps[1])) << 16;
@@ -1970,6 +2026,13 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 w.slot = get(scope == kLocalSlot ? source::Local : source::Param, data, f, me).value_or(0);
                 w.exact = true;
             }
+            else if (scope == 2) {
+                // The slots every object shares: beside it, a step away from
+                // where a Sim is, somewhere near.
+                const auto& shared = m_library.routing_slots(group_ids::GlobalBehavior, 0x64);
+                if (data >= 0 && static_cast<size_t>(data) < shared.size()) w.spot = shared[static_cast<size_t>(data)];
+                w.shared = w.spot.has_value();
+            }
             if (w.slot >= 0) {
                 if (const VmObject* o = m_objects(f.stack_object); o && !o->person) {
                     const auto& slots = m_library.routing_slots(o->private_group, o->definition[20]);
@@ -1995,7 +2058,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         }
         int levels = 0;
         const auto d = distance(f.stack_object, other, levels);
-        if (!d) return unknown("where objects are isn't known");
+        if (!d) return unknown(std::format("where {} or {} is isn't known", f.stack_object, other));
         return put(me.temps, ins.operand16(0), static_cast<int16_t>(std::floor(*d) + 20 * levels)) ? Step::True : unknown("no such temp");
     }
     case 0x0C: { // Get Direction To: from me (or an object named) to the stack object, in eighths of a turn
@@ -2191,7 +2254,8 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             std::string name;
             for (uint32_t g : {f.private_group, f.group, f.semi_group}) {
                 if (!g) continue;
-                name = m_names ? m_names(g, 0x92, entry) : m_library.text(g, 0x92, entry);
+                name = animation_entry(m_names ? m_names(g, 0x92, entry) : m_library.text(g, 0x92, entry));
+                name = name.substr(0, name.find(','));
                 if (!name.empty()) break;
             }
             if (!name.empty()) {
@@ -2377,8 +2441,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 break;
             }
             // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
-            name = name.substr(0, name.find('('));
-            while (!name.empty() && name.back() == ' ') name.pop_back();
+            name = animation_entry(name);
         }
         if (ins.opcode == 0x6B && !name.empty()) {
             auto& events = m_overlay_events[whose->id];
@@ -2428,8 +2491,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 for (uint32_t g : {o->private_group, f.group, f.private_group, f.semi_group, o->semi_group}) {
                     if (g && !(name = m_library.text(g, table, entry)).empty() && name != ".") break;
                 }
-                name = name.substr(0, name.find('('));
-                while (!name.empty() && name.back() == ' ') name.pop_back();
+                name = animation_entry(name);
                 if (!name.empty() && name != "." && name != "-") object_overlay(o->id, name);
             }
         }
@@ -2590,10 +2652,33 @@ std::optional<float> SimAntics::distance(int16_t a, int16_t b, int& levels)
     return std::hypot(pa->x - pb->x, pa->y - pb->y);
 }
 
+std::string animation_entry(std::string_view entry)
+{
+    std::string out;
+    for (size_t at = 0; at <= entry.size();) {
+        const size_t end = std::min(entry.find(',', at), entry.size());
+        std::string_view one = entry.substr(at, end - at);
+        one = one.substr(0, one.find('('));
+        while (!one.empty() && one.front() == ' ') one.remove_prefix(1);
+        while (!one.empty() && one.back() == ' ') one.remove_suffix(1);
+        if (!one.empty()) {
+            if (!out.empty()) out += ',';
+            out += one;
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
 std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed)
 {
     failed = false;
-    auto names = [&](uint32_t g, uint16_t t, uint16_t i) { return m_names ? m_names(g, t, i) : m_library.text(g, t, i); };
+    // (One entry can list a pose for the hand and one for the arm; the first is
+    // what's played here, the rest is for overlays.)
+    auto names = [&](uint32_t g, uint16_t t, uint16_t i) {
+        const std::string entry = animation_entry(m_names ? m_names(g, t, i) : m_library.text(g, t, i));
+        return entry.substr(0, entry.find(','));
+    };
     // Operands: the animation's index (a literal, or with flag 0x04 in
     // operand 2 the parameter it is in).
     int16_t index = static_cast<int16_t>(ins.operand16(0));

@@ -62,6 +62,16 @@ LaunchOptions parse_command_line(int argc, char** argv)
         } else if (arg == "--sweep" && i + 1 < argc) {
             opts.sweep = argv[++i];
             if (opts.lab.empty()) opts.lab = "*";
+        } else if (arg == "--sweep-catalog" && i + 1 < argc) {
+            opts.sweep = argv[++i];
+            opts.sweep_catalog = true;
+            if (opts.lab.empty()) opts.lab = "*";
+        } else if (arg == "--sweep-part" && i + 1 < argc) {
+            const std::string part = argv[++i];
+            opts.sweep_part = std::max(1, std::atoi(part.c_str()));
+            if (const auto slash = part.find('/'); slash != std::string::npos) opts.sweep_parts = std::max(1, std::atoi(part.c_str() + slash + 1));
+        } else if (arg == "--sweep-only" && i + 1 < argc) {
+            opts.sweep_only = argv[++i];
         }
     }
     return opts;
@@ -355,7 +365,7 @@ bool Application::init(const LaunchOptions& options)
         lab.log_path = options.lab_log;
         lab.cancel = options.lab_cancel;
         m_hood_view->start_lab(std::move(lab));
-        if (!options.sweep.empty()) m_hood_view->start_sweep(options.sweep);
+        if (!options.sweep.empty()) m_hood_view->start_sweep(options.sweep, options.sweep_catalog, options.sweep_part, options.sweep_parts, options.sweep_only);
         if (!options.lab_shots.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(options.lab_shots, ec);

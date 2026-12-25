@@ -95,6 +95,9 @@ std::vector<BuyItem> load_buy_catalog(const ResourceIndex& resources, uint8_t la
         // Build mode's objects have a build type instead of a function
         // (fireplaces have neither, and are known by their model).
         if (item.price <= 0) continue;
+        // (The swing set's parts carry its price too: it was on sale
+        // thirteen times over, and a single part of it can't be swung on.)
+        if (word(objd_field::MasterId) != 0 && word(objd_field::PartNumber) != 0xFFFF) continue;
         item.build = item.function_sort == 0;
         if (item.build && item.build_type == 0 && !is_fireplace(key.group)) continue;
         item.guid = static_cast<uint32_t>(word(objd_field::Guid)) | static_cast<uint32_t>(word(objd_field::Guid + 1)) << 16;

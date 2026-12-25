@@ -539,6 +539,9 @@ TEST_CASE("the buy catalog lists what's sold, cheapest first, with names, sorts 
 <AnyString key="subsort" type="0x0b8bea18">carpet</AnyString>
 <AnyString key="type" type="0x0b8bea18">floor</AnyString>
 </cGZPropertySetString>)";
+    std::vector<uint8_t> priced_part = object_definition(0x2223, 2000, buy_function::General, 0x01);
+    priced_part[64 + objd_field::MasterId * 2] = 1; // tile 0, 1 of what is number 1 in its group
+    priced_part[64 + objd_field::PartNumber * 2] = 1;
     std::string error;
     auto pkg = DbpfPackage::from_memory(build_package({
         {ResourceKey{type_ids::ObjectDefinition, chair, 0x41A7, 0}, object_definition(0x1111, 80, buy_function::Seating, 0x01), 0},
@@ -547,6 +550,8 @@ TEST_CASE("the buy catalog lists what's sold, cheapest first, with names, sorts 
         // A part of a bigger object: no price, not sold on its own.
         {ResourceKey{type_ids::ObjectDefinition, part, 0x41A7, 0}, object_definition(0x2222, 0, buy_function::Seating, 0x01), 0},
         {ResourceKey{type_ids::CatalogStrings, part, 2000, 0}, text_list({"Part"}), 0},
+        // A part that carries the whole's price isn't sold on its own either.
+        {ResourceKey{type_ids::ObjectDefinition, part, 0x41A8, 0}, priced_part, 0},
         {ResourceKey{type_ids::ObjectDefinition, door, 0x41A7, 0}, object_definition(0x3333, 400, 0, 0, build_type::Openings, 0x01), 0},
         {ResourceKey{type_ids::CatalogStrings, door, 2000, 0}, text_list({"Front Door", "Knock knock."}), 0},
         {ResourceKey{type_ids::TextList, door, 0x85, 0}, text_list({"", "doorFront"}), 0},
@@ -663,4 +668,49 @@ TEST_CASE("a family moves from the Families bin onto an empty house lot")
     CHECK(hood.household_on_lot(2) && hood.household_on_lot(2)->name == "Jones");
     CHECK(hood.move_in_check(2) == MoveIn::Occupied);
     CHECK(!hood.move_in(2, 2));
+}
+
+#include "content/object_interactions.h"
+
+TEST_CASE("an object's menu is the table its definition names, its own or its kind's")
+{
+    using namespace genie;
+    const uint32_t own = 0x7F000001, shared = 0x7F000002;
+    // One entry each (a format-0x4E table).
+    auto table = [] {
+        std::vector<uint8_t> d(64, 0);
+        auto put = [&](uint32_t v, int bytes) {
+            for (int k = 0; k < bytes; ++k) d.push_back(static_cast<uint8_t>(v >> (8 * k)));
+        };
+        put(0xFFFFFFFF, 4), put(0x4E, 4), put(0, 4), put(1, 2);
+        put(0x1001, 2), put(0, 2); // its script, no check
+        for (int k = 0; k < 7; ++k) put(0, 4);
+        put(0x0C00, 2), put(0, 2), put(0, 4); // for grown-ups; the first name
+        d.insert(d.end(), 34, 0);
+        return d;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(build_package({
+        {ResourceKey{type_ids::InteractionTable, own, 1, 0}, table(), 0},
+        {ResourceKey{type_ids::InteractionStrings, own, 1, 0}, text_list({"Walk To All"}), 0},
+        {ResourceKey{type_ids::InteractionTable, own, 0x80, 0}, table(), 0},
+        {ResourceKey{type_ids::InteractionStrings, own, 0x80, 0}, text_list({"Hug"}), 0},
+        {ResourceKey{type_ids::InteractionTable, shared, 2, 0}, table(), 0},
+        {ResourceKey{type_ids::InteractionStrings, shared, 2, 0}, text_list({"Change Into"}), 0},
+    }), error);
+    CHECK(pkg.has_value());
+    if (!pkg) return;
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    ObjectInteractions interactions(index);
+    auto first = [&](uint16_t id) {
+        const auto e = interactions.entries(own, shared, id, true);
+        return e.empty() ? std::string() : e.front().name;
+    };
+    CHECK(first(1) == "Walk To All");
+    CHECK(first(0x80) == "Hug");
+    CHECK(first(2) == "Change Into"); // not in its own group: its kind's
+    CHECK(first(0xFFFF).empty() && first(0).empty() && first(3).empty());
+    CHECK(interactions.row(own, shared, 0, 0x80)->name == "Hug");
+    CHECK(interactions.row(own, shared, 0)->name == "Walk To All"); // none named: the first
 }

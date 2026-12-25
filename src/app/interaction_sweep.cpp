@@ -14,6 +14,7 @@
 
 #include "app/neighborhood_view.h"
 
+#include "content/buy_catalog.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -59,17 +60,35 @@ constexpr double kSettle = 2.0;    // seconds after the lot opens before the fir
 constexpr double kNeverStarted = 15.0; // nothing happening this long: it didn't start
 constexpr double kIdleDone = 1.5;   // idle this long after doing something: done
 constexpr double kCancelAfter = 150.0; // still going: cancel it
+constexpr double kCancelCatalogAfter = 40.0; // over the catalog, sooner: there is so much of it
 constexpr double kResetAfter = 60.0;   // after the cancel: take it off the Sim
 
 } // namespace
 
-void NeighborhoodView::start_sweep(std::filesystem::path path)
+void NeighborhoodView::start_sweep(std::filesystem::path path, bool catalog, int part, int parts, std::string only)
 {
     m_sweep = std::make_unique<Sweep>();
     m_sweep->path = std::move(path);
+    m_sweep->over_catalog = catalog;
+    m_sweep->part = part;
+    m_sweep->parts = parts;
+    m_sweep->only = lower_text(std::move(only));
+    if (catalog) {
+        std::set<std::string> seen;
+        std::vector<BuyItem> all;
+        for (BuyItem& item : load_buy_catalog(m_resources, 1)) {
+            const std::string model = lower_text(item.model);
+            if (item.kind != BuyItem::Kind::Object || item.build || model.empty() || !seen.insert(std::format("{:08X}", item.group)).second) continue;
+            if (model.find(m_sweep->only) != std::string::npos) all.push_back(std::move(item));
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (static_cast<int>(i % static_cast<size_t>(parts)) == part - 1) m_sweep->catalog.push_back(std::move(all[i]));
+        }
+    }
+    log::set_listener([this](std::string_view message) { sweep_heard(message); });
     m_sweep->out.open(m_sweep->path, std::ios::out | std::ios::trunc);
     if (!m_sweep->out) log::warn("Sweep: can't write {}", m_sweep->path.string());
-    log::info("Sweep: every interaction on the lot, written to {}", m_sweep->path.string());
+    log::info("Sweep: every interaction {}, written to {}", catalog ? std::format("of {} objects from the catalog", m_sweep->catalog.size()) : std::string("on the lot"), m_sweep->path.string());
     m_vm.on_gap = [this](int16_t object, const std::string& gap) {
         if (!m_sweep) return;
         Sweep& s = *m_sweep;
@@ -86,36 +105,42 @@ void NeighborhoodView::start_sweep(std::filesystem::path path)
     };
 }
 
+// The object of a flame (as the Grim Reaper's "Fire - Put Out" looks for).
+static constexpr uint32_t kFireGuid = 0x24C95F99;
+
 void NeighborhoodView::sweep_list()
 {
     Sweep& s = *m_sweep;
-    // The Sim: the family's first adult.
-    s.sim = -1;
-    for (size_t i = 0; i < m_walkers.size() && s.sim < 0; ++i) {
-        const auto it = m_animated_sims.find(m_walkers[i].model);
-        if (m_walkers[i].household && it != m_animated_sims.end() && it->second.rig.age == 'a') s.sim = static_cast<int>(i);
+    if (s.sim < 0) {
+        // The Sim: the family's first adult.
+        for (size_t i = 0; i < m_walkers.size() && s.sim < 0; ++i) {
+            const auto it = m_animated_sims.find(m_walkers[i].model);
+            if (m_walkers[i].household && it != m_animated_sims.end() && it->second.rig.age == 'a') s.sim = static_cast<int>(i);
+        }
+        if (s.sim < 0) s.sim = 0;
+        const Walker& home = m_walkers[static_cast<size_t>(s.sim)];
+        s.home_x = home.x;
+        s.home_y = home.y;
+        s.home_yaw = home.yaw;
+        s.home_level = home.level;
     }
-    if (s.sim < 0) s.sim = 0;
-    const Walker& home = m_walkers[static_cast<size_t>(s.sim)];
-    s.home_x = home.x;
-    s.home_y = home.y;
-    s.home_yaw = home.yaw;
-    s.home_level = home.level;
     select_sim(s.sim);
     const Walker& w = m_walkers[static_cast<size_t>(s.sim)];
     const auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
     set_script_globals();
 
     // Each object's pie menu as the Sim would see it, once per kind of
-    // object (by model).
+    // object (by model). Over the catalog, that of the one just bought.
+    const size_t first = s.items.size();
     std::set<std::string> seen;
     const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
     for (size_t k = 0; k < pickables.size(); ++k) {
         const Pickable& p = pickables[k];
+        if (s.over_catalog ? s.bought != k : lower_text(p.resource).find(s.only) == std::string::npos) continue;
         if (!p.object_id || !seen.insert(lower_text(p.resource)).second) continue;
         const auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
         if (owner == m_vm_objects.end() || owner->second.person) continue;
-        for (const MenuEntry& e : m_interactions.entries(p.resource, true)) {
+        for (const MenuEntry& e : menu_of(p, true)) {
             m_vm.action_strings.clear();
             bool offered = true;
             if (e.guard && me != m_vm_objects.end() && owner->second.guid) {
@@ -133,19 +158,27 @@ void NeighborhoodView::sweep_list()
             }
             auto add = [&](const std::string& name, std::vector<int16_t> args) {
                 if (left_alone(name)) return;
-                for (const SweepItem& i : s.items) {
-                    if (i.pick == k && i.interaction == name) return;
+                for (size_t i = first; i < s.items.size(); ++i) {
+                    if (s.items[i].pick == k && s.items[i].interaction == name) return;
                 }
                 s.items.push_back({k, p.resource, name, e.action, std::move(args)});
             };
             if (!m_vm.action_strings.empty()) {
-                for (const SimAntics::ActionString& a : m_vm.action_strings) add(a.name, std::vector<int16_t>(a.args.begin(), a.args.end()));
+                for (const SimAntics::ActionString& a : m_vm.action_strings) add(offered_name(a, static_cast<int16_t>(w.object_id)), std::vector<int16_t>(a.args.begin(), a.args.end()));
             } else {
                 add(e.name, {});
             }
         }
     }
     m_vm.action_strings.clear();
+    if (s.over_catalog) return;
+    if (s.parts > 1) {
+        std::vector<SweepItem> mine;
+        for (size_t i = 0; i < s.items.size(); ++i) {
+            if (static_cast<int>(i % static_cast<size_t>(s.parts)) == s.part - 1) mine.push_back(std::move(s.items[i]));
+        }
+        s.items = std::move(mine);
+    }
     log::info("Sweep: {} interactions on {} kinds of object ({} not offered by their checks, {} checks undecided)", s.items.size(),
         seen.size(), s.not_offered, s.undecided);
 }
@@ -171,6 +204,7 @@ void NeighborhoodView::sweep_finish_item()
     Sweep& s = *m_sweep;
     const SweepItem& item = s.items[s.next];
     Walker& w = m_walkers[static_cast<size_t>(s.sim)];
+    sweep_end_checks();
 
     // Anything left in the Sim's hand is noted, then put out of sight so
     // the next interaction starts with empty hands.
@@ -202,6 +236,8 @@ void NeighborhoodView::sweep_finish_item()
         for (const std::string& a : s.activities) {
             if (a.find("ended early") != std::string::npos || a.find("cut off") != std::string::npos) outcome = "ended early";
         }
+        // The Sim went there and did nothing: a script that turned back.
+        if (outcome == "ended" && s.animations == 0) outcome = "ended with nothing played";
     }
     if (!holding.empty()) outcome += ", left holding something";
     ++s.outcomes[outcome];
@@ -212,17 +248,21 @@ void NeighborhoodView::sweep_finish_item()
         s.gap_hits[gap] += count;
     }
     if (s.out) {
-        std::string gaps, acts, held, reasons;
+        std::string gaps, acts, held, reasons, looks;
+        for (const auto& [kind, details] : s.findings) {
+            for (const std::string& d : details) looks += (looks.empty() ? "" : ",") + json(kind + ": " + d);
+        }
         for (const auto& [gap, count] : s.item_gaps) gaps += std::format("{}{{\"gap\":{},\"times\":{}}}", gaps.empty() ? "" : ",", json(gap), count);
         for (const std::string& a : s.activities) acts += (acts.empty() ? "" : ",") + json(a);
         for (const std::string& h : holding) held += (held.empty() ? "" : ",") + json(h);
         for (const std::string& r : s.reasons) reasons += (reasons.empty() ? "" : ",") + json(r);
         s.out << std::format("{{\"object\":{},\"interaction\":{},\"outcome\":{},\"seconds\":{:.1f},\"animations\":{},\"scripts\":[{}],"
-                             "\"gaps\":[{}],\"taken_to_succeed\":[{}],\"holding\":[{}],\"lab\":{}}}\n",
-            json(item.object), json(item.interaction), json(outcome), s.clock - s.started, s.animations, acts, gaps, reasons, held,
+                             "\"gaps\":[{}],\"taken_to_succeed\":[{}],\"holding\":[{}],\"looks_wrong\":[{}],\"lab\":{}}}\n",
+            json(item.object), json(item.interaction), json(outcome), s.clock - s.started, s.animations, acts, gaps, reasons, held, looks,
             json(item.object + ":" + item.interaction));
         s.out.flush();
     }
+    for (const auto& [kind, details] : s.findings) s.by_finding[kind].emplace(n, details.empty() ? std::string() : *details.begin());
     log::info("Sweep {}/{}: {} on {}: {}", n + 1, s.items.size(), item.interaction, item.object, outcome);
     s.results.push_back({n, outcome});
 }
@@ -244,6 +284,25 @@ void NeighborhoodView::sweep_write_summary()
     std::vector<std::pair<std::string, int>> outcomes(s.outcomes.begin(), s.outcomes.end());
     std::sort(outcomes.begin(), outcomes.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     for (const auto& [o, n] : outcomes) md << std::format("- {}: {}\n", o, n);
+
+    md << "\n## What looked wrong\n\nRanked by how many interactions it showed up in.\n\n| Interactions | What | For example |\n|---:|---|---|\n";
+    std::vector<std::pair<std::string, size_t>> wrong;
+    for (const auto& [kind, where] : s.by_finding) wrong.emplace_back(kind, where.size());
+    std::stable_sort(wrong.begin(), wrong.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (const auto& [kind, n] : wrong) {
+        std::string examples;
+        size_t shown = 0;
+        for (const auto& [i, detail] : s.by_finding[kind]) {
+            if (shown++ == 4) break;
+            examples += std::format("{}{} on {} ({})", examples.empty() ? "" : "; ", s.items[i].interaction, s.items[i].object, detail);
+        }
+        std::replace(examples.begin(), examples.end(), '|', '/');
+        md << std::format("| {} | {} | {} |\n", n, kind, examples);
+    }
+    if (!s.not_placed.empty()) {
+        md << "\n## Couldn't be placed\n\n";
+        for (const auto& [model, why] : s.not_placed) md << std::format("- {}: {}\n", model, why);
+    }
 
     auto ranked = [&](const std::map<std::string, std::set<size_t>>& by) {
         std::vector<std::pair<std::string, size_t>> v;
@@ -288,12 +347,31 @@ void NeighborhoodView::sweep_update(double dt)
     switch (s.phase) {
     case Sweep::Phase::Settling:
         if (s.clock < kSettle) return;
+        s.lot_made.insert(m_script_objects.begin(), m_script_objects.end());
+        s.phase = Sweep::Phase::Listing;
+        sweep_list();
+        s.phase = Sweep::Phase::Starting;
+        return;
+    case Sweep::Phase::Buying:
+        sweep_buy_next();
+        s.bought_at = s.clock;
+        s.phase = s.bought ? Sweep::Phase::Bought : Sweep::Phase::Starting;
+        return;
+    case Sweep::Phase::Bought:
+        // Its own scripts get going first.
+        if (s.clock - s.bought_at < 0.5) return;
         s.phase = Sweep::Phase::Listing;
         sweep_list();
         s.phase = Sweep::Phase::Starting;
         return;
     case Sweep::Phase::Starting: {
+        if (s.next >= s.items.size() && s.over_catalog && s.catalog_next < s.catalog.size()) {
+            sweep_sell();
+            s.phase = Sweep::Phase::Buying;
+            return;
+        }
         if (s.next >= s.items.size()) {
+            log::set_listener(nullptr);
             sweep_write_summary();
             m_vm.on_gap = nullptr;
             m_sweep_done = true;
@@ -306,10 +384,31 @@ void NeighborhoodView::sweep_update(double dt)
         s.activities.clear();
         s.reasons.clear();
         s.item_gaps.clear();
+        // Food left on the stove by the last one is on fire by now, and nobody
+        // here puts it out: the whole family burned to death.
+        std::vector<int16_t> flames;
+        for (const auto& [id, o] : m_vm_objects) {
+            if (o.guid == kFireGuid) flames.push_back(id);
+        }
+        for (int16_t id : flames) m_vm.remove_object(id);
+        // (The next adult goes on if this one died all the same.)
+        for (size_t i = 0; i < m_walkers.size() && !m_walkers[static_cast<size_t>(s.sim)].household; ++i) {
+            const auto it = m_animated_sims.find(m_walkers[i].model);
+            if (m_walkers[i].household && it != m_animated_sims.end() && it->second.rig.age == 'a') s.sim = static_cast<int>(i);
+        }
+        sweep_begin_checks();
         s.started = s.clock;
         s.phase = Sweep::Phase::Running;
         select_sim(s.sim);
         Walker& w = m_walkers[static_cast<size_t>(s.sim)];
+        // Kept well over a long sweep, not passing out or refusing.
+        if (const auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id)); me != m_vm_objects.end()) {
+            for (int m : {3, 5, 6, 7, 8, 9, 13, 14, 15}) {
+                float& need = me->second.motives[static_cast<size_t>(m)];
+                if (need < 10) need = 50;
+                w.motives[static_cast<size_t>(m)] = std::max(w.motives[static_cast<size_t>(m)], need);
+            }
+        }
         const auto way_home = m_walk_map.find_path(w.level, {w.x, w.y}, s.home_level, {s.home_x, s.home_y});
         const bool stuck = std::hypot(w.x - s.home_x, w.y - s.home_y) > 0.5f &&
             (way_home.empty() || way_home.back().level != s.home_level ||
@@ -344,7 +443,7 @@ void NeighborhoodView::sweep_update(double dt)
         }
         const double running = s.clock - s.started;
         bool done = (s.began && s.idle >= kIdleDone) || (!s.began && running >= kNeverStarted);
-        if (!done && busy && !s.cancelled && running >= kCancelAfter) {
+        if (!done && busy && !s.cancelled && running >= (s.over_catalog ? kCancelCatalogAfter : kCancelAfter)) {
             s.cancelled = true;
             s.cancelled_at = s.clock;
             select_sim(s.sim);

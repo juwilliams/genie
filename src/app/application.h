@@ -57,6 +57,12 @@ struct LaunchOptions {
     // --sweep: every interaction on the lot (--hood, --lot) in turn, what
     // each needed that genie can't do yet written here; exits when done.
     std::filesystem::path sweep;
+    // --sweep-catalog: the same for everything Buy mode sells, bought and sold
+    // again in turn on the lot. --sweep-part i/n does only the i-th of n parts,
+    // --sweep-only TEXT only objects whose model has it in its name.
+    bool sweep_catalog = false;
+    int sweep_part = 1, sweep_parts = 1;
+    std::string sweep_only;
     int draw_every = 0; // --draw-every: draw the lot only every Nth frame (0: every frame; a sweep, 60)
 };
 
