@@ -335,6 +335,8 @@ public:
     // A neighbor's GUID, and the GUID of the template it was made from (its
     // definition's fields 29 and 30: an NPC's, the shop clerk template).
     std::function<std::optional<std::pair<uint32_t, uint32_t>>(int16_t neighbor)> neighbor_guids;
+    // The GUID of the whole of a multi-tile object, from one of its tiles.
+    std::function<uint32_t(const VmObject&)> master_guid;
     // Value `index` of a room (as room_of numbers them), in the game's
     // order: 0 ambient light, 1 outside, 2 level, 3 area in tiles, 4 pool,
     // 5 windows. Nothing when not known.

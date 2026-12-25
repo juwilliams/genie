@@ -37,8 +37,6 @@ uniform sampler2DArray u_masks;
 uniform int u_count;
 uniform vec2 u_mask_size;
 uniform float u_night;
-uniform vec4 u_points[32];
-uniform int u_point_count;
 out vec4 o_color;
 void main() {
     vec2 uv = v_lot.yx / 4.0;
@@ -50,10 +48,7 @@ void main() {
     }
     vec3 light = scene_light(v_normal, v_world, 0.0);
     // Lamps at night, as on objects.
-    for (int i = 0; i < u_point_count; ++i) {
-        float fall = clamp(1.0 - length(u_points[i].xyz - v_world) / u_points[i].w, 0.0, 1.0);
-        light += vec3(1.0, 0.82, 0.58) * (0.9 * u_night * fall * fall);
-    }
+    light += lamp_light(v_world);
     o_color = vec4(c * (u_saturate > 0.5 ? min(light, vec3(1.0)) : light), 1.0);
 }
 )";
@@ -152,7 +147,7 @@ LotTerrainRenderer::~LotTerrainRenderer()
 
 bool LotTerrainRenderer::init(std::string& error)
 {
-    const std::string ground_fs = with_scene_light(kGroundFS);
+    const std::string ground_fs = with_lamps(with_scene_light(kGroundFS));
     m_ground_program = compile_program(kGroundVS, ground_fs.c_str(), error);
     if (!m_ground_program) return false;
     m_water_program = compile_program(kWaterVS, kWaterFS, error);
@@ -287,7 +282,7 @@ void LotTerrainRenderer::set_water(const std::vector<float>& vertices, const std
 }
 
 void LotTerrainRenderer::draw_ground(const Mat4& view_proj, const Mat4& world, const Lighting& lighting,
-    const std::vector<PointLight>& lamps)
+    const LampGrid* lamps)
 {
     if (!m_ground.count) return;
     gl::Enable(gl::DEPTH_TEST);
@@ -302,19 +297,7 @@ void LotTerrainRenderer::draw_ground(const Mat4& view_proj, const Mat4& world, c
     eye_of(view_proj, eye);
     set_light_uniforms(m_ground_program, lighting, eye);
     gl::Uniform1f(gl::GetUniformLocation(m_ground_program, "u_night"), lighting.night);
-    const int count = lighting.night > 0.01f ? static_cast<int>(std::min<size_t>(lamps.size(), 32)) : 0;
-    if (count > 0) {
-        float points[32 * 4];
-        for (int i = 0; i < count; ++i) {
-            const PointLight& l = lamps[static_cast<size_t>(i)];
-            points[i * 4 + 0] = l.position.x;
-            points[i * 4 + 1] = l.position.y;
-            points[i * 4 + 2] = l.position.z;
-            points[i * 4 + 3] = l.radius;
-        }
-        gl::Uniform4fv(gl::GetUniformLocation(m_ground_program, "u_points"), count, points);
-    }
-    gl::Uniform1i(gl::GetUniformLocation(m_ground_program, "u_point_count"), count);
+    LampGrid::apply(m_ground_program, lamps, lighting);
     gl::Uniform1i(gl::GetUniformLocation(m_ground_program, "u_count"), m_paint_count);
     gl::Uniform2f(gl::GetUniformLocation(m_ground_program, "u_mask_size"), m_mask_size[0], m_mask_size[1]);
     gl::ActiveTexture(gl::TEXTURE0);

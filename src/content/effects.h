@@ -98,6 +98,16 @@ struct FxParticles : FxEmitter {
 
 struct FxMetaParticles : FxEmitter {
     std::string base; // the visual effect each particle is
+    // A course each keeps to instead of flying on, in the emitter's space: where
+    // it is and how fast it goes at which age, from where and as it set off
+    // (the lights running about a pinball machine's table).
+    struct Waypoint {
+        FxVec3 at{}, velocity{};
+        float time = 0; // seconds
+    };
+    std::vector<Waypoint> course;
+    // Where it is at `age` on the course, having set off from `from` at `velocity`.
+    FxVec3 on_course(const FxVec3& from, const FxVec3& velocity, float age) const;
 };
 
 struct FxDecal {
@@ -134,7 +144,7 @@ struct FxPart {
     uint32_t flags = 0;
     // Where it sits in the effect: scaled, turned, moved.
     float scale = 1;
-    std::array<float, 9> rotation{1, 0, 0, 0, 1, 0, 0, 0, 1}; // row-major 3x3
+    std::array<float, 9> rotation{1, 0, 0, 0, 1, 0, 0, 0, 1}; // row by row: where the part's own x, y and z point
     FxVec3 offset{};
     FxVec2 emit_scale{1, 1}, size_scale{1, 1}, alpha_scale{1, 1};
     uint16_t selection_group = 0, selection_chance = 0;

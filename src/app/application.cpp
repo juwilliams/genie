@@ -290,6 +290,9 @@ bool Application::init(const LaunchOptions& options)
             if (m_sound) m_sound->mixer().stop(voice, 0.3f);
         };
         sounds.playing = [this](int voice) { return m_sound && m_sound->mixer().playing(voice); };
+        sounds.move = [this](int voice, float volume, float pan) {
+            if (m_sound) m_sound->mixer().set_voice_volume(voice, volume, pan);
+        };
         m_hood_view->set_script_sounds(std::move(sounds));
     }
     if (!m_live_hud->load(error)) {

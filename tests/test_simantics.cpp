@@ -801,3 +801,33 @@ TEST_CASE("a lot's scripts stop when it's left, and go on when they're put back"
     vm.run_object_threads(4, {}); // the rest of its ten
     CHECK(objects[1].attributes[0] == 1);
 }
+
+TEST_CASE("a tile of a multi-tile object is of the whole object's kind too")
+{
+    // Test Object Type on the stack object: is it a 0x0C28109D (the stall)?
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0},
+            script("Stall?", 0x8007, 0, 0, {{0x0020, T, F, {0x9D, 0x10, 0x28, 0x0C, 0, 0, 10 /* stack object id */, 0}}})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, tile;
+    me.id = 1, tile.id = 2;
+    me.person = true;
+    tile.private_group = kGroup;
+    tile.guid = 0x1234;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &tile}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    vm.master_guid = [](const VmObject& o) { return o.definition[10] == 7 ? 0x0C28109Du : 0u; };
+    CHECK(!vm.start(0x1000, me, tile, 2).result); // a one-tile object
+    tile.definition[10] = 7;
+    CHECK(vm.start(0x1000, me, tile, 2).result);
+    tile.definition[10] = 8;
+    CHECK(!vm.start(0x1000, me, tile, 2).result); // part of another kind
+}

@@ -49,8 +49,6 @@ uniform float u_unlit;
 uniform float u_sim;
 uniform float u_night;
 uniform float u_night_only;
-uniform vec4 u_points[32];
-uniform int u_point_count;
 uniform float u_glow;
 uniform float u_alpha_ref;
 uniform float u_textured;
@@ -86,11 +84,7 @@ void main() {
     if (u_lit > 0.5) {
         vec3 n = normalize(v_normal);
         vec3 light = scene_light(n, v_world, u_sim);
-        for (int i = 0; i < u_point_count; ++i) {
-            vec3 d = u_points[i].xyz - v_world;
-            float fall = clamp(1.0 - length(d) / u_points[i].w, 0.0, 1.0);
-            light += vec3(1.0, 0.82, 0.58) * (0.9 * u_night * fall * fall);
-        }
+        light += lamp_light(v_world);
         // Self-lit models keep facets from a fixed light above, brighter than noon.
         vec3 own = vec3(0.7 + 0.7 * abs(dot(n, normalize(vec3(0.3, 0.9, 0.4)))));
         c.rgb *= lit_factor(mix(light, own, min(u_glow, 1.0)), u_diffuse);
@@ -130,7 +124,7 @@ ModelRenderer::~ModelRenderer()
 
 bool ModelRenderer::init(std::string& error)
 {
-    const std::string fs = with_scene_light(kModelFS);
+    const std::string fs = with_lamps(with_scene_light(kModelFS));
     m_program = compile_program(kModelVS, fs.c_str(), error);
     if (!m_program) return false;
     m_u_vp = gl::GetUniformLocation(m_program, "u_vp");
@@ -139,8 +133,6 @@ bool ModelRenderer::init(std::string& error)
     m_u_unlit = gl::GetUniformLocation(m_program, "u_unlit");
     m_u_night = gl::GetUniformLocation(m_program, "u_night");
     m_u_night_only = gl::GetUniformLocation(m_program, "u_night_only");
-    m_u_points = gl::GetUniformLocation(m_program, "u_points");
-    m_u_point_count = gl::GetUniformLocation(m_program, "u_point_count");
     m_u_glow = gl::GetUniformLocation(m_program, "u_glow");
     m_u_alpha_ref = gl::GetUniformLocation(m_program, "u_alpha_ref");
     m_u_textured = gl::GetUniformLocation(m_program, "u_textured");
@@ -603,7 +595,7 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
 }
 
 void ModelRenderer::draw(const Mat4& view_proj, const std::vector<ModelInstance>& instances, const Lighting& lighting,
-    const std::vector<PointLight>& lamps)
+    const LampGrid* lamps)
 {
     if (instances.empty()) return;
     m_night = lighting.night;
@@ -618,18 +610,7 @@ void ModelRenderer::draw(const Mat4& view_proj, const std::vector<ModelInstance>
     // Unlit surfaces darken with the day.
     gl::Uniform1f(m_u_unlit, brightness(lighting));
     gl::Uniform1f(m_u_night, lighting.night);
-    const int count = lighting.night > 0.01f ? static_cast<int>(std::min<size_t>(lamps.size(), kMaxLamps)) : 0;
-    if (count > 0) {
-        float points[kMaxLamps * 4];
-        for (int i = 0; i < count; ++i) {
-            points[i * 4 + 0] = lamps[static_cast<size_t>(i)].position.x;
-            points[i * 4 + 1] = lamps[static_cast<size_t>(i)].position.y;
-            points[i * 4 + 2] = lamps[static_cast<size_t>(i)].position.z;
-            points[i * 4 + 3] = lamps[static_cast<size_t>(i)].radius;
-        }
-        gl::Uniform4fv(m_u_points, count, points);
-    }
-    gl::Uniform1i(m_u_point_count, count);
+    LampGrid::apply(m_program, lamps, lighting);
     gl::ActiveTexture(gl::TEXTURE0);
 
     // Copies outside the view are skipped in both passes.

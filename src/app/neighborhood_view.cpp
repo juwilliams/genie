@@ -244,7 +244,7 @@ void NeighborhoodView::cut_counter_top(ModelMesh& mesh, const std::string& mask)
 void NeighborhoodView::note_glows(int id, const Model& model)
 {
     // One light per glow mesh, at the middle of its bounds.
-    std::vector<gfx::Vec3> points;
+    std::vector<gfx::PointLight> points;
     for (const ModelMesh& mesh : model.meshes) {
         if (!mesh.material.night_only || mesh.indices.empty()) continue;
         float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
@@ -258,8 +258,13 @@ void NeighborhoodView::note_glows(int id, const Model& model)
         const gfx::Vec3 c{(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2};
         // Several glow meshes of one lamp count once.
         bool near = false;
-        for (const gfx::Vec3& p : points) near = near || gfx::dot(p - c, p - c) < 0.25f;
-        if (!near) points.push_back(c);
+        for (const gfx::PointLight& p : points) near = near || gfx::dot(p.position - c, p.position - c) < 0.25f;
+        if (near) continue;
+        // A street lamp's tall cone of light: brightest on the ground it
+        // comes down on, wider and stronger than a lamp in a room.
+        const float tall = hi[2] - lo[2];
+        if (tall > 2.5f && std::min(hi[0] - lo[0], hi[1] - lo[1]) > 2.0f) points.push_back({{c.x, c.y, c.z - tall * 0.3f}, tall * 2.0f, 1.8f});
+        else points.push_back({c, 4.5f});
     }
     if (id >= 0 && !points.empty()) m_glow_points[id] = std::move(points);
 }
@@ -406,6 +411,7 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         for (const LotRecord& l : m_lots) lots.emplace_back(static_cast<int16_t>(l.id), static_cast<int16_t>(l.community ? 1 : 0));
         return lots;
     };
+    m_vm.master_guid = [this](const VmObject& o) { return master_guid(o.private_group, o.definition[10]); };
     m_vm.lot_transition = [this](int16_t sim, int16_t) {
         if (m_selected < 0) return false;
         m_trip_leaving = sim;
@@ -967,12 +973,6 @@ void NeighborhoodView::note_bounds(int id, const Model& model)
     if (b[0] <= b[3]) m_model_bounds[id] = b;
 }
 
-std::vector<gfx::PointLight> NeighborhoodView::lamps_near_camera() const
-{
-    // The camera's target is in the mirrored camera space; lamps are in scene space.
-    return nearest_lamps(scene_lamps(), mirror(m_camera.target));
-}
-
 std::vector<gfx::PointLight> NeighborhoodView::scene_lamps() const
 {
     std::vector<gfx::PointLight> out;
@@ -985,23 +985,12 @@ std::vector<gfx::PointLight> NeighborhoodView::scene_lamps() const
         if (!inst.visible && !cut) continue;
         auto it = m_glow_points.find(inst.model);
         if (it == m_glow_points.end()) continue;
-        for (const gfx::Vec3& p : it->second) out.push_back({inst.world.project(p), 4.5f});
+        for (const gfx::PointLight& p : it->second) out.push_back({inst.world.project(p.position), p.radius, p.strength});
     }
     for (size_t i = 0; i < m_previews.size(); ++i) {
         if (preview_shown(i)) out.insert(out.end(), m_previews[i].lamps.begin(), m_previews[i].lamps.end());
     }
     return out;
-}
-
-std::vector<gfx::PointLight> NeighborhoodView::nearest_lamps(std::vector<gfx::PointLight> lamps, const gfx::Vec3& to)
-{
-    const size_t keep = std::min(lamps.size(), gfx::ModelRenderer::kMaxLamps);
-    std::partial_sort(lamps.begin(), lamps.begin() + static_cast<std::ptrdiff_t>(keep), lamps.end(),
-        [&](const gfx::PointLight& a, const gfx::PointLight& b) {
-            return gfx::dot(a.position - to, a.position - to) < gfx::dot(b.position - to, b.position - to);
-        });
-    lamps.resize(keep);
-    return lamps;
 }
 
 const std::unordered_map<uint32_t, std::filesystem::path>& NeighborhoodView::characters_by_guid(const std::filesystem::path& folder)
@@ -1554,7 +1543,7 @@ void NeighborhoodView::set_highlights()
         auto& inst = m_instances[m_lots[i].instance];
         // In the lot view the imposter's walls and roof give way to the real objects.
         inst.ground_only = static_cast<int>(i) == m_selected;
-        inst.highlight = static_cast<int>(i) == m_selected ? 0.0f : static_cast<int>(i) == m_hovered ? 0.6f : 0.0f;
+        inst.highlight = m_selected < 0 && static_cast<int>(i) == m_hovered ? 0.6f : 0.0f;
     }
 }
 
@@ -1573,16 +1562,12 @@ void NeighborhoodView::start_trip(int16_t sim)
     if (m_selected < 0) return;
     const LotRecord& lot = m_lots[static_cast<size_t>(m_selected)];
     if (m_trip && m_trip->at == lot.id) {
-        // Going home from the community lot.
-        log::info("{} goes home from {}", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
-        const int32_t home = m_trip->home;
-        for (const MovingSim& s : m_trip->sims) {
-            m_shopping_home.push_back(s.guid);
-            m_to_arrive.push_back(s.guid);
-        }
+        // Leaving the community lot: back to the neighborhood, to go home from
+        // there or on to another one.
+        log::info("{} leaves {} by taxi", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
         leave_lot();
-        open_lot(home); // (which ends the trip)
-        set_script_globals();
+        end_trip_visit();
+        m_trip->returning = true;
         return;
     }
     Walker* w = walker_by_id(static_cast<uint16_t>(sim));
@@ -1610,6 +1595,24 @@ void NeighborhoodView::start_trip(int16_t sim)
     m_trip = std::move(trip);
     log::info("{} leaves {} by taxi: pick a community lot to go to", m_trip->names, lot.name.empty() ? std::format("lot {}", lot.id) : lot.name);
     leave_lot();
+}
+
+std::optional<int16_t> NeighborhoodView::trip_driven_off()
+{
+    if (!m_trip || m_selected < 0 || m_trip->at != m_lots[static_cast<size_t>(m_selected)].id || !m_to_arrive.empty()) return std::nullopt;
+    std::optional<int16_t> gone;
+    for (const MovingSim& s : m_trip->sims) {
+        const auto o = std::ranges::find_if(m_vm_objects, [&](const auto& e) { return e.second.person && e.second.guid == s.guid; });
+        if (o == m_vm_objects.end()) continue;
+        const Walker* w = walker_by_id(static_cast<uint16_t>(o->first));
+        if (!w) continue;
+        if (!w->away && !w->seated_in) m_trip->got_out = true;
+        // (Seated in what isn't shown: the taxi, off the lot. One still
+        // bringing them isn't shown yet either.)
+        if (!w->away || !w->seated_in) return std::nullopt;
+        gone = o->first;
+    }
+    return m_trip->got_out ? gone : std::nullopt;
 }
 
 void NeighborhoodView::end_trip_visit()
@@ -1640,8 +1643,12 @@ void NeighborhoodView::select_lot(int index)
         if (to.id == m_trip->home) {
             // (Left with Escape rather than by taxi: what they bought comes
             // home all the same.)
-            if (m_trip->at != 0 && m_shopping_home.empty()) {
+            if ((m_trip->at != 0 || m_trip->returning) && m_shopping_home.empty()) {
                 for (const MovingSim& s : m_trip->sims) m_shopping_home.push_back(s.guid);
+            }
+            // The taxi they left in brings them.
+            if (m_trip->returning) {
+                for (const MovingSim& s : m_trip->sims) m_to_arrive.push_back(s.guid);
             }
             end_trip_visit();
             m_trip_over = std::exchange(m_trip, std::nullopt);
@@ -1649,6 +1656,8 @@ void NeighborhoodView::select_lot(int index)
             end_trip_visit();
             if (move_in_family(to.id, m_trip->sims) > 0) {
                 m_trip->at = to.id;
+                m_trip->returning = false;
+                m_trip->got_out = false;
                 for (const MovingSim& s : m_trip->sims) m_to_arrive.push_back(s.guid);
             }
         }
@@ -2984,7 +2993,9 @@ std::string NeighborhoodView::status_text() const
                 m_roofs_shown ? "hide" : "show", walk);
     }
     if (m_selected < 0 && m_trip && m_trip->at == 0) {
-        const std::string pick = std::format("{} is in a taxi: open a community lot to go there, or the home lot to stay home", m_trip->names);
+        const std::string pick = std::format("{} is in a taxi: {}", m_trip->names,
+            m_trip->returning ? "open the home lot to go home, or another community lot to go there"
+                              : "open a community lot to go there, or the home lot to stay home");
         return m_hovered >= 0 ? name_of(m_hovered) + "   " + pick : pick;
     }
     if (m_hovered >= 0) return name_of(m_hovered) + "   (click to open)";
@@ -3122,6 +3133,7 @@ void NeighborhoodView::update(double dt)
     run_action_queues();
     update_arrivals();
     if (!m_shopping_home.empty() && m_arrivals.empty() && m_selected >= 0 && !m_walkers.empty()) bring_in_shopping();
+    if (!m_trip_leaving) m_trip_leaving = trip_driven_off();
     if (m_trip_leaving) {
         const int16_t sim = *m_trip_leaving;
         m_trip_leaving.reset();
@@ -3129,7 +3141,7 @@ void NeighborhoodView::update(double dt)
     }
     update_doors();
     animate_objects(sim_dt);
-    ride_along();
+    ride_along(sim_dt);
     end_overlays();
     animate_sims(sim_dt);
     if (m_selected_sim >= 0) m_plumbob_spin += static_cast<float>(dt) * 1.6f;
@@ -3192,15 +3204,14 @@ void NeighborhoodView::draw(int width, int height)
     m_lab_vp = vp;
     m_inverse_vp = vp.inverse();
     const gfx::Lighting& light = m_lighting;
-    // At night lamps light what is near them: each draw gets the lamps
-    // nearest what it draws (the renderers take only so many).
-    const std::vector<gfx::PointLight> all_lamps = scene_lamps();
-    const std::vector<gfx::PointLight> lamps = nearest_lamps(all_lamps, mirror(m_camera.target));
+    // At night lamps light what is near them.
+    m_lamp_grid.set(scene_lamps());
+    const gfx::LampGrid* const lamps = &m_lamp_grid;
     m_terrain.draw_ground(vp, light, lamps);
     if (m_selected >= 0) m_lot_terrain.draw_ground(vp, m_lot_world, light, lamps);
     // The neighbours first: glass on the lot writes no depth, so whatever is
     // drawn after it would cover it, though it stands behind.
-    draw_lot_previews(vp, all_lamps, false);
+    draw_lot_previews(vp, lamps, false);
     m_model_renderer.draw(vp, m_instances, light, lamps);
     if (m_selected < 0 && !m_lot_plumbobs.empty()) m_model_renderer.draw(vp, m_lot_plumbobs, light, lamps);
     if (m_selected < 0 && !m_lot_ghost.empty()) m_model_renderer.draw(vp, m_lot_ghost, light, lamps);
@@ -3209,8 +3220,8 @@ void NeighborhoodView::draw(int width, int height)
     draw_lot_effects(vp, false);
     draw_purchase(vp, light, lamps);
     draw_build_preview(vp, light, lamps);
-    draw_lot_previews(vp, all_lamps, true);
-    draw_lot_mirrors(vp, width, height, all_lamps);
+    draw_lot_previews(vp, lamps, true);
+    draw_lot_mirrors(vp, width, height, lamps);
     if (m_selected >= 0) m_lot_terrain.draw_water(vp, m_lot_world, mirror(m_camera.eye()), light, static_cast<float>(m_animation_time));
     m_terrain.draw_water(vp, mirror(m_camera.eye()), light);
     draw_hood_effects(vp, true);
@@ -4923,6 +4934,7 @@ void NeighborhoodView::set_up_script_hooks()
             if (it->second < pickables.size()) pickables[it->second].object_id = 0;
             m_script_pickables.erase(it);
         }
+        silence_object(id);
         m_script_held.erase(id);
         m_vm_objects.erase(id);
         // A master goes with its parts.
@@ -4931,6 +4943,7 @@ void NeighborhoodView::set_up_script_hooks()
                 ++it;
                 continue;
             }
+            silence_object(it->first);
             m_vm_objects.erase(it->first);
             std::erase(m_vm.object_ids, it->first);
             it = m_virtual_parts.erase(it);
@@ -5043,6 +5056,7 @@ void NeighborhoodView::set_up_script_hooks()
             if (!anim) continue;
             if (w.seated_in && m_script_objects.count(w.seated_in) && anim->moves_sim_root()) {
                 w.seat_pose = anim;
+                w.seat_time = 0; // its sounds are heard again (a taxi driver's horn)
                 log::debug("{}: Sim {} sits that way in {}", o.animation, sim, w.seated_in);
                 continue;
             }
@@ -5417,10 +5431,19 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     // whose model has both parts' spots.
     const auto part = drawn_part(wait.object, m_lots[static_cast<size_t>(m_selected)].id);
     if (!part) return false; // a Sim, or something not on show: carry on
-    // (Not for others, whose scripts choose between the parts and go on to
+    // Something to sit or lie on: a Sim in it gets up before it walks.
+    bool seat = false;
+    if (auto o = m_vm_objects.find(wait.object); o != m_vm_objects.end()) {
+        for (uint32_t g : {o->second.private_group, o->second.semi_group}) {
+            if (!g) continue;
+            for (const std::string& n : text_list(g, 0x81)) seat = seat || lowercase(n).find("getin") != std::string::npos;
+        }
+    }
+    // (Not to a seat's, whose scripts choose between the parts and go on to
     // something else: a Sim with a book went to and fro between a loveseat's
-    // two seats when it could sit in neither.)
-    if (!wait.exact && !pickable_of(wait.object)) return false;
+    // two seats when it could sit in neither. To a table's it's a must: a
+    // helping was put down at the far half from across the kitchen.)
+    if (!wait.exact && seat && !pickable_of(wait.object)) return false;
     Pickable here = *part->pickable;
     const gfx::Vec3 stands = here.local.project({static_cast<float>(part->dx), static_cast<float>(part->dy), 0});
     here.local.m[12] = stands.x;
@@ -5446,14 +5469,6 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     std::vector<Spot> slot_places = slot_spots(*part->pickable, slot, &is_marked);
     if (!is_marked) slot_places = slot_spots(here, slot, nullptr);
     const std::vector<Spot> marked = is_marked ? slot_places : std::vector<Spot>{};
-    // Something to sit or lie on: a Sim in it gets up before it walks.
-    bool seat = false;
-    if (auto o = m_vm_objects.find(wait.object); o != m_vm_objects.end()) {
-        for (uint32_t g : {o->second.private_group, o->second.semi_group}) {
-            if (!g) continue;
-            for (const std::string& n : text_list(g, 0x81)) seat = seat || lowercase(n).find("getin") != std::string::npos;
-        }
-    }
     // Where the Sim's root is now (a pose it's in counts).
     float sx = w.x, sy = w.y, syaw = w.yaw;
     if (a.animation) {
@@ -5946,6 +5961,17 @@ std::optional<SimTransform> NeighborhoodView::object_node(int16_t object, uint32
     return out;
 }
 
+std::optional<std::array<float, 2>> NeighborhoodView::turned_round(const Walker& w, const Animation& animation, bool as_mirrored) const
+{
+    const auto sim = m_animated_sims.find(w.model);
+    if (sim == m_animated_sims.end() || !animation.moves_sim_root()) return std::nullopt;
+    RootPlacement start = root_placement(sim->second.rig.skeleton, animation, 0);
+    RootPlacement end = root_placement(sim->second.rig.skeleton, animation, static_cast<float>(animation.duration_ticks));
+    if (!start.found || std::hypot(start.x, start.y) > 0.05f || std::fabs(start.yaw) < 3.0f) return std::nullopt;
+    if (as_mirrored) start = mirrored(start), end = mirrored(end);
+    return std::array{start.yaw, end.yaw};
+}
+
 gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, const std::string& name, const gfx::Mat4* root_before)
 {
     Activity& a = *w.activity;
@@ -6006,6 +6032,15 @@ gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, co
             w.y = anchor.m[13];
             w.yaw = std::atan2(-anchor.m[4], anchor.m[5]);
         }
+    } else if (const auto turned = with_object && !w.seated_in ? turned_round(w, next, a.mirrored) : std::nullopt) {
+        // Stored turned right round on the spot (the Sim's half of a shop's
+        // freezer, its shelves, a bin): played from the Sim's heading it
+        // had its back to the object. It's played facing as the Sim does,
+        // and leaves the Sim as its last frame does.
+        log::debug("{}: stored turned {:.0f}, turned back", name, (*turned)[0] * 57.2958f);
+        w.yaw = std::remainder(w.yaw - (*turned)[0], 6.28318531f);
+        w.pending_turn = std::remainder(-(*turned)[1], 6.28318531f);
+        return m_lot_world * gfx::Mat4::translation(w.x, w.y, w.z) * gfx::Mat4::rotation_z(w.yaw);
     } else if (w.seated_in && next.moves_sim_root()) {
         // The first animation played once the Sim is snapped into a seat
         // (a toilet's, a dining chair's get-in from where the Sim stands)
@@ -6039,6 +6074,17 @@ gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, co
         }
     }
     return from;
+}
+
+uint32_t NeighborhoodView::master_guid(uint32_t group, uint16_t part_set)
+{
+    const std::pair<uint32_t, uint16_t> key{group, part_set};
+    if (const auto it = m_master_guids.find(key); it != m_master_guids.end()) return it->second;
+    uint32_t master = 0;
+    for (const uint32_t guid : m_definitions.in_group(group)) {
+        if (const ObjectDefinition* def = m_definitions.find(guid); def && def->fields[10] == part_set && def->fields[11] == 0xFFFF) master = guid;
+    }
+    return m_master_guids[key] = master;
 }
 
 int NeighborhoodView::part_span(uint32_t group, uint16_t part_set)
@@ -6197,7 +6243,7 @@ void NeighborhoodView::leave_seat(Walker& w)
     w.got_in_from.reset();
 }
 
-void NeighborhoodView::ride_along()
+void NeighborhoodView::ride_along(double dt)
 {
     for (Walker& w : m_walkers) {
         if (!w.seated_in) w.seat_pose = nullptr;
@@ -6218,6 +6264,9 @@ void NeighborhoodView::ride_along()
         w.yaw = (*seat)[2];
         w.z = vehicle->local.m[14];
         place_walker(w);
+        const double before = w.seat_time;
+        w.seat_time += dt;
+        if (w.instance < m_instances.size()) play_events(*w.seat_pose, before, w.seat_time, m_instances[w.instance].world, w.instance);
     }
 }
 
@@ -6691,6 +6740,7 @@ void NeighborhoodView::animate_objects(double dt)
             m_model_renderer.update_vertices(a.model, m, a.posed.meshes[m].vertices);
         }
     }
+    follow_sounds();
     // Their events scripts hear they ended, and what those start plays.
     if (ended.empty() || m_vm.object_events.empty()) return;
     const auto& pickables = m_lot_pickables[static_cast<int32_t>(lot)];
@@ -6788,29 +6838,81 @@ void NeighborhoodView::script_sound(int16_t object, bool start, const std::strin
     }
     // Still playing: scripts ask again each time round their loop.
     if (it != m_script_voices.end() && m_script_sounds.playing(it->second)) return;
+    // The object's own animation may have the same loop going (a taxi's
+    // engine as it drives): the script's takes over from it.
+    if (auto own = m_loop_voices.find(key); own != m_loop_voices.end()) {
+        m_script_sounds.stop(own->second.voice);
+        m_loop_voices.erase(own);
+    }
     // Where it plays: the Sim's or object's place on the lot.
-    gfx::Mat4 where;
-    bool found = false;
-    for (const Walker& w : m_walkers) {
-        if (w.object_id == static_cast<uint16_t>(object) && w.instance < m_instances.size()) {
-            where = m_instances[w.instance].world;
-            found = true;
-        }
-    }
-    if (!found) {
-        if (const Pickable* p = pickable_of(object); p && m_lot_contents_start + p->offset < m_instances.size()) {
-            where = m_instances[m_lot_contents_start + p->offset].world;
-            found = true;
-        }
-    }
     float volume = 1, pan = 0;
-    if (found && !heard_at(where, volume, pan)) volume = 0.02f;
+    if (const auto instance = instance_of(object); instance && !heard_at(m_instances[*instance].world, volume, pan)) volume = kFaintest;
     // A loop ("_lp") plays on until a script stops it.
     const int voice = m_script_sounds.play(voiced(name, static_cast<uint16_t>(object)), volume, pan, lowercase(name).ends_with("_lp"),
         skill_level_at_object(object));
     log::debug("Sound {} plays (voice {})", name, voice);
     if (voice) m_script_voices[key] = voice;
     else m_script_voices.erase(key);
+}
+
+std::optional<size_t> NeighborhoodView::instance_of(int16_t object)
+{
+    for (const Walker& w : m_walkers) {
+        if (w.object_id == static_cast<uint16_t>(object) && w.instance < m_instances.size()) return w.instance;
+    }
+    if (const Pickable* p = pickable_of(object); p && m_lot_contents_start + p->offset < m_instances.size()) return m_lot_contents_start + p->offset;
+    return std::nullopt;
+}
+
+void NeighborhoodView::follow_sounds()
+{
+    if (!m_script_sounds.stop || !m_script_sounds.move) return;
+    // An object's loop is over with the animation that started it.
+    for (auto it = m_loop_voices.begin(); it != m_loop_voices.end();) {
+        const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(m_lots[static_cast<size_t>(m_selected)].id)) << 32 | it->second.offset;
+        const auto a = m_animated_objects.find(key);
+        const bool on = a != m_animated_objects.end() && a->second.animation && !a->second.settled &&
+            std::ranges::any_of(a->second.animation->events, [&](const AnimationEvent& e) { return it->first.ends_with(":" + lowercase(e.sound())); });
+        if (on) {
+            ++it;
+            continue;
+        }
+        m_script_sounds.stop(it->second.voice);
+        it = m_loop_voices.erase(it);
+    }
+    // Each is heard from where its object or Sim is now: a taxi pulls up
+    // and drives off, the camera turns away.
+    const auto follow = [&](const std::string& key, int voice) {
+        const auto instance = instance_of(static_cast<int16_t>(std::atoi(key.c_str())));
+        if (!instance) {
+            // Taken off the lot since (a taxi once it has driven off, whose
+            // scripts leave its engine running): silent till it's back.
+            if (m_placed_voices.contains(voice)) m_script_sounds.move(voice, 0, 0);
+            return;
+        }
+        m_placed_voices.insert(voice);
+        float volume = 0, pan = 0;
+        if (!heard_at(m_instances[*instance].world, volume, pan)) volume = kFaintest;
+        m_script_sounds.move(voice, volume, pan);
+    };
+    for (const auto& [key, voice] : m_script_voices) follow(key, voice);
+    for (const auto& [key, loop] : m_loop_voices) follow(key, loop.voice);
+}
+
+void NeighborhoodView::silence_object(int16_t object)
+{
+    if (!m_script_sounds.stop) return;
+    const std::string mine = std::format("{}:", object);
+    std::erase_if(m_script_voices, [&](const auto& v) {
+        if (!v.first.starts_with(mine)) return false;
+        m_script_sounds.stop(v.second);
+        return true;
+    });
+    std::erase_if(m_loop_voices, [&](const auto& v) {
+        if (!v.first.starts_with(mine)) return false;
+        m_script_sounds.stop(v.second.voice);
+        return true;
+    });
 }
 
 int NeighborhoodView::skill_level_at_object(int16_t sim) const
@@ -6862,8 +6964,11 @@ void NeighborhoodView::stop_script_sounds()
 {
     if (m_script_sounds.stop) {
         for (const auto& [key, voice] : m_script_voices) m_script_sounds.stop(voice);
+        for (const auto& [key, loop] : m_loop_voices) m_script_sounds.stop(loop.voice);
     }
     m_script_voices.clear();
+    m_loop_voices.clear();
+    m_placed_voices.clear();
 }
 
 void NeighborhoodView::play_effect_events(const Animation& animation, double from, double to, size_t instance)
@@ -7125,6 +7230,23 @@ void NeighborhoodView::play_events(const Animation& animation, double from, doub
         const Walker* sim = nullptr;
         for (const Walker& w : m_walkers) {
             if (w.instance == instance) sim = &w;
+        }
+        // An object's loop (a car's engine, 23 seconds of it at the start of
+        // every stretch it drives) goes on once however often it's asked
+        // for, the script's own included, and stops with the animation.
+        if (!sim && m_script_sounds.play && instance >= m_lot_contents_start && instance != SIZE_MAX && lowercase(sound).ends_with("_lp")) {
+            const size_t offset = instance - m_lot_contents_start;
+            const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+            const auto p = std::ranges::find_if(pickables, [&](const Pickable& q) { return q.offset == offset && q.object_id; });
+            if (p != pickables.end()) {
+                const std::string key = std::format("{}:{}", static_cast<int16_t>(p->object_id), lowercase(sound));
+                const auto script = m_script_voices.find(key);
+                if (script != m_script_voices.end() && m_script_sounds.playing(script->second)) continue;
+                const auto own = m_loop_voices.find(key);
+                if (own != m_loop_voices.end() && m_script_sounds.playing(own->second.voice)) continue;
+                if (const int voice = m_script_sounds.play(sound, volume, pan, true, -1)) m_loop_voices[key] = {voice, offset};
+                continue;
+            }
         }
         m_sound_player(sim ? voiced(sound, sim->object_id) : sound, volume, pan);
     }

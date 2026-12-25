@@ -233,7 +233,13 @@ bool read_meta_particles(BinaryReader& r, FxMetaParticles& m, std::string& error
     m.pull.on = ((m.flags >> 59) & 1) && !walled;
     const uint32_t tractors = r.u32();
     if (!sane(r, tractors, 28)) return false;
-    r.skip(static_cast<size_t>(tractors) * 28);
+    for (uint32_t i = 0; i < tractors; ++i) {
+        FxMetaParticles::Waypoint w;
+        w.at = vec3(r);
+        w.velocity = vec3(r);
+        w.time = r.f32();
+        if ((m.flags >> 61) & 1) m.course.push_back(w);
+    }
     r.f32();
     return r.ok();
 }
@@ -267,6 +273,27 @@ float FxCurve::at(float t) const
     const size_t i = std::min(static_cast<size_t>(x), values.size() - 2);
     const float f = x - static_cast<float>(i);
     return values[i] * (1 - f) + values[i + 1] * f;
+}
+
+FxVec3 FxMetaParticles::on_course(const FxVec3& from, const FxVec3& velocity, float age) const
+{
+    Waypoint last{from, velocity, 0};
+    for (const Waypoint& next : course) {
+        const float span = next.time - last.time;
+        if (span < 0) break;
+        if (age < next.time && span > 0) {
+            // A smooth curve through both, at the speeds they give.
+            const float t = std::max(0.0f, age - last.time) / span, t2 = t * t, t3 = t2 * t;
+            FxVec3 out;
+            for (size_t i = 0; i < 3; ++i) {
+                out[i] = (2 * t3 - 3 * t2 + 1) * last.at[i] + (t3 - 2 * t2 + t) * span * last.velocity[i] + (3 * t2 - 2 * t3) * next.at[i] +
+                    (t3 - t2) * span * next.velocity[i];
+            }
+            return out;
+        }
+        last = next;
+    }
+    return last.at;
 }
 
 const FxVisual* EffectsDirectory::find(const std::string& name) const

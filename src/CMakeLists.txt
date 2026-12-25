@@ -40,6 +40,7 @@ add_library(genie_core STATIC
     gfx/model_renderer.cpp
     gfx/particle_renderer.cpp
     gfx/lot_terrain_renderer.cpp
+    gfx/lamps.cpp
     gfx/lighting.cpp
     content/terrain.cpp
     content/property_set.cpp

@@ -1526,8 +1526,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!guids) return neighbor_guids ? Step::False : unknown("the neighborhood's Sims aren't known");
             return truth((ins.operands[7] & 0x01 ? guids->second : guids->first) == guid);
         }
+        // A multi-tile object's tile is one of the whole object's kind too: a
+        // toilet stall's scripts ask for the stall and hold its toilet tile.
         const VmObject* o = m_objects(*id);
-        return truth(o && o->guid == guid);
+        return truth(o && (o->guid == guid || (o->definition[10] != 0 && master_guid && master_guid(*o) == guid)));
     }
     case 0x08: { // Random Number: a value from 0 up to (not including) the range
         const auto range = get(static_cast<uint8_t>(ins.operand16(6)), static_cast<int16_t>(ins.operand16(4)), f, me);

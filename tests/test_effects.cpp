@@ -173,3 +173,59 @@ TEST_CASE("effects: a decal lies where its effect plays")
     CHECK(std::fabs(decals[0].rotation - 1.0f) < 1e-4f);
     CHECK(decals[0].color[3] == 1.0f); // as it shows at its fullest
 }
+
+TEST_CASE("an effect with a course follows it, and stays at its end")
+{
+    FxMetaParticles light;
+    // Out along x, then straight up, at a steady 1 a second.
+    light.course = {{{1, 0, 0}, {1, 0, 0}, 1}, {{1, 0, 1}, {0, 0, 1}, 2}};
+    const FxVec3 from{0, 0, 0}, velocity{1, 0, 0};
+    CHECK(light.on_course(from, velocity, 0) == from);
+    const FxVec3 half = light.on_course(from, velocity, 0.5f);
+    CHECK(std::abs(half[0] - 0.5f) < 1e-5f);
+    CHECK(std::abs(half[2]) < 1e-5f);
+    CHECK(light.on_course(from, velocity, 1) == light.course[0].at);
+    CHECK(light.on_course(from, velocity, 30) == light.course[1].at);
+    // A course whose times go back ends there.
+    light.course[1].time = 0.5f;
+    CHECK(light.on_course(from, velocity, 30) == light.course[0].at);
+}
+
+TEST_CASE("a turned part sends its particles the way its own axes point, and what pulls on them stays put")
+{
+    auto fx = std::make_shared<EffectsDirectory>();
+    FxParticles smoke;
+    smoke.texture = "smoke";
+    smoke.life = {10, 10};
+    smoke.rate.values = {20};
+    smoke.direction = {{0, 0, 1}, {0, 0, 1}};
+    smoke.speed = {1, 1};
+    smoke.size.values = {1};
+    smoke.alpha.values = {1};
+    smoke.force = {0, 0, 1};
+    fx->particles.push_back(smoke);
+    FxVisual v;
+    FxPart p;
+    p.kind = FxPart::Particles;
+    p.index = 0;
+    // As the game has a stove's smoke: its own z is the stove's y, the front.
+    p.rotation = {1, 0, 0, 0, 0, -1, 0, 1, 0};
+    v.parts.push_back(p);
+    fx->names["stove"] = 0;
+    fx->visuals.push_back(v);
+    EffectsPlayer player(fx, 1);
+    player.start("stove", gfx::Mat4{});
+    for (int i = 0; i < 20; ++i) player.update(0.05f);
+    float front = 0, up = 0;
+    std::vector<FxSprite> sprites;
+    std::vector<FxDecalDraw> decals;
+    std::vector<FxModelDraw> models;
+    player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+    CHECK(!sprites.empty());
+    for (const FxSprite& s : sprites) {
+        front = std::max(front, (s.corners[0].y + s.corners[2].y) / 2);
+        up = std::max(up, (s.corners[0].z + s.corners[2].z) / 2);
+    }
+    CHECK(front > 0.6f);
+    CHECK(up > 0.2f);
+}

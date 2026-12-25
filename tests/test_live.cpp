@@ -3,8 +3,10 @@
 #include "app/game_clock.h"
 #include "content/buy_catalog.h"
 #include "content/object_interactions.h"
+#include "gfx/lamps.h"
 #include "gfx/lighting.h"
 
+#include <algorithm>
 #include <cmath>
 
 using namespace genie;
@@ -218,4 +220,29 @@ TEST_CASE("the camera's position from its view-projection")
     float eye[4];
     gfx::eye_of(vp, eye);
     CHECK(std::abs(eye[0] - 3) < 1e-2f && std::abs(eye[1] - 4) < 1e-2f && std::abs(eye[2] - 5) < 1e-2f && eye[3] == 1);
+}
+
+TEST_CASE("every lamp that reaches a spot is in the spot's cell, however many there are")
+{
+    CHECK(gfx::sort_lamps({}).columns == 0);
+    // A street of 200 lamps and one far off on its own.
+    std::vector<gfx::PointLight> lamps;
+    for (int i = 0; i < 200; ++i) lamps.push_back({{static_cast<float>(i) * 7.3f - 300, 5, static_cast<float>(i % 3) * 11}, 4.5f + static_cast<float>(i % 4)});
+    lamps.push_back({{40, 2, 900}, 8});
+    const gfx::LampCells cells = gfx::sort_lamps(lamps);
+    CHECK(cells.columns <= 256);
+    CHECK(cells.rows <= 256);
+    CHECK(cells.starts.size() == static_cast<size_t>(cells.columns * cells.rows + 1));
+    CHECK(cells.starts.back() == cells.lamps.size());
+    bool all = true;
+    for (size_t i = 0; i < lamps.size(); ++i) {
+        for (const auto& [dx, dz] : {std::pair{0.0f, 0.0f}, {0.99f, 0.0f}, {-0.99f, 0.0f}, {0.0f, 0.99f}, {0.0f, -0.99f}}) {
+            const float x = lamps[i].position.x + dx * lamps[i].radius, z = lamps[i].position.z + dz * lamps[i].radius;
+            const int column = static_cast<int>((x - cells.origin[0]) / cells.size), row = static_cast<int>((z - cells.origin[1]) / cells.size);
+            const size_t at = static_cast<size_t>(row * cells.columns + column);
+            const auto first = cells.lamps.begin() + cells.starts[at], last = cells.lamps.begin() + cells.starts[at + 1];
+            all = all && std::find(first, last, static_cast<uint32_t>(i)) != last;
+        }
+    }
+    CHECK(all);
 }

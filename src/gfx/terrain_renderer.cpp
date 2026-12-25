@@ -38,8 +38,6 @@ in vec2 v_ground;
 in vec3 v_world;
 uniform vec4 u_cutout;
 uniform float u_night;
-uniform vec4 u_points[32];
-uniform int u_point_count;
 uniform float u_sea;
 uniform vec3 u_has;
 uniform float u_light_map;
@@ -71,10 +69,7 @@ void main() {
         light = scene_light(n, v_world, 0.0);
     }
     // Lamps at night, as on objects and lot ground.
-    for (int i = 0; i < u_point_count; ++i) {
-        float fall = clamp(1.0 - length(u_points[i].xyz - v_world) / u_points[i].w, 0.0, 1.0);
-        light += vec3(1.0, 0.82, 0.58) * (0.9 * u_night * fall * fall);
-    }
+    light += lamp_light(v_world);
     o_color = vec4(c * (u_saturate > 0.5 ? min(light, vec3(1.0)) : light), 1.0);
 }
 )";
@@ -120,7 +115,7 @@ TerrainRenderer::~TerrainRenderer()
 
 bool TerrainRenderer::init(std::string& error)
 {
-    const std::string fs = with_scene_light(kTerrainFS);
+    const std::string fs = with_lamps(with_scene_light(kTerrainFS));
     m_program = compile_program(kTerrainVS, fs.c_str(), error);
     if (!m_program) return false;
     m_water_program = compile_program(kWaterVS, kWaterFS, error);
@@ -239,7 +234,7 @@ void TerrainRenderer::draw(const Mat4& vp, const Vec3& eye)
     draw_water(vp, eye, Lighting{});
 }
 
-void TerrainRenderer::draw_ground(const Mat4& vp, const Lighting& lighting, const std::vector<PointLight>& lamps)
+void TerrainRenderer::draw_ground(const Mat4& vp, const Lighting& lighting, const LampGrid* lamps)
 {
     if (!loaded()) return;
     gl::Enable(gl::DEPTH_TEST);
@@ -255,19 +250,7 @@ void TerrainRenderer::draw_ground(const Mat4& vp, const Lighting& lighting, cons
     eye_of(vp, eye);
     set_light_uniforms(m_program, lighting, eye);
     gl::Uniform1f(gl::GetUniformLocation(m_program, "u_light_map"), lighting.terrain_light_map && m_has[LightMap] ? 1.0f : 0.0f);
-    const int count = lighting.night > 0.01f ? static_cast<int>(std::min<size_t>(lamps.size(), 32)) : 0;
-    if (count > 0) {
-        float points[32 * 4];
-        for (int i = 0; i < count; ++i) {
-            const PointLight& l = lamps[static_cast<size_t>(i)];
-            points[i * 4 + 0] = l.position.x;
-            points[i * 4 + 1] = l.position.y;
-            points[i * 4 + 2] = l.position.z;
-            points[i * 4 + 3] = l.radius;
-        }
-        gl::Uniform4fv(gl::GetUniformLocation(m_program, "u_points"), count, points);
-    }
-    gl::Uniform1i(gl::GetUniformLocation(m_program, "u_point_count"), count);
+    LampGrid::apply(m_program, lamps, lighting);
     gl::Uniform1f(gl::GetUniformLocation(m_program, "u_night"), lighting.night);
     gl::Uniform3f(m_u_has, m_has[Smooth] ? 1.0f : 0.0f, m_has[Rough] ? 1.0f : 0.0f, m_has[Beach] ? 1.0f : 0.0f);
     for (int i = 0; i < SlotCount; ++i) {

@@ -225,7 +225,7 @@ void NeighborhoodView::release_lot_mirror()
     m.width = m.height = 0;
 }
 
-void NeighborhoodView::draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const std::vector<gfx::PointLight>& all_lamps)
+void NeighborhoodView::draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const gfx::LampGrid* lamps)
 {
     if (!m_reflections || m_selected < 0 || m_mirror_glass.empty()) return;
     const gfx::Vec3 eye = to_scene_space(m_camera.eye()); // the camera in scene space
@@ -295,7 +295,6 @@ void NeighborhoodView::draw_lot_mirrors(const gfx::Mat4& vp, int width, int heig
         }
 
         // The reflection, with the mirror itself left out.
-        const std::vector<gfx::PointLight> lamps = nearest_lamps(all_lamps, s.center);
         gl::BindFramebuffer(gl::FRAMEBUFFER, m_lot_mirror.framebuffer);
         gl::Viewport(0, 0, width, height);
         gl::ClearColor(light.sky.x, light.sky.y, light.sky.z, 1.0f);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "content/model.h"
+#include "gfx/lamps.h"
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 
@@ -68,11 +69,9 @@ public:
         if (model >= 0 && static_cast<size_t>(model) < m_models.size()) m_models[static_cast<size_t>(model)].sim = sim;
     }
 
-    // Lamps light lit surfaces near them at night; only the first
-    // kMaxLamps are used, so pass the nearest first.
-    static constexpr size_t kMaxLamps = 32;
+    // `lamps` light lit surfaces near them at night.
     void draw(const Mat4& view_proj, const std::vector<ModelInstance>& instances, const Lighting& lighting,
-        const std::vector<PointLight>& lamps = {});
+        const LampGrid* lamps = nullptr);
 
     // What draw() did since the last call to take_stats(): instances looked
     // at, instances skipped as off screen, and draw calls made.
@@ -150,7 +149,7 @@ private:
     unsigned m_program = 0;
     int m_u_vp = -1, m_u_world = -1, m_u_alpha_ref = -1, m_u_textured = -1, m_u_diffuse = -1, m_u_alpha_mul = -1, m_u_lit = -1, m_u_highlight = -1;
     int m_u_eye = -1, m_u_one_sided = -1;
-    int m_u_sim = -1, m_u_unlit = -1, m_u_night = -1, m_u_night_only = -1, m_u_points = -1, m_u_point_count = -1, m_u_glow = -1, m_u_premul = -1;
+    int m_u_sim = -1, m_u_unlit = -1, m_u_night = -1, m_u_night_only = -1, m_u_glow = -1, m_u_premul = -1;
     float m_night = 0;
     bool m_show_shadows = true;
     std::vector<Gpu> m_models;
