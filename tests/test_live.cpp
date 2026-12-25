@@ -236,7 +236,7 @@ TEST_CASE("every lamp that reaches a spot is in the spot's cell, however many th
     CHECK(cells.starts.back() == cells.lamps.size());
     bool all = true;
     for (size_t i = 0; i < lamps.size(); ++i) {
-        for (const auto& [dx, dz] : {std::pair{0.0f, 0.0f}, {0.99f, 0.0f}, {-0.99f, 0.0f}, {0.0f, 0.99f}, {0.0f, -0.99f}}) {
+        for (const auto& [dx, dz] : {std::pair{0.0f, 0.0f}, std::pair{0.99f, 0.0f}, std::pair{-0.99f, 0.0f}, std::pair{0.0f, 0.99f}, std::pair{0.0f, -0.99f}}) {
             const float x = lamps[i].position.x + dx * lamps[i].radius, z = lamps[i].position.z + dz * lamps[i].radius;
             const int column = static_cast<int>((x - cells.origin[0]) / cells.size), row = static_cast<int>((z - cells.origin[1]) / cells.size);
             const size_t at = static_cast<size_t>(row * cells.columns + column);
