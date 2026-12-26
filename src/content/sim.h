@@ -210,6 +210,10 @@ char age_letter(uint32_t flag);
 // their appearance lists (body, head, hair...), each with its texture layered
 // the way the game composites it (skin under clothes, face layers), posed
 // from the arms-out bind pose to arms at the sides.
+// The outfits a Sim's package has clothes for, by the same flags as
+// SimBuilder::build's.
+uint32_t character_outfits(const std::filesystem::path& character_file);
+
 class SimBuilder {
 public:
     struct Stats {
@@ -237,8 +241,10 @@ public:
     // it under (1 everyday, 8 swimwear, 16 sleepwear, 32 formal, 64
     // underwear, 128 naked, 256 maternity, 512 athletic). Naked keeps the
     // everyday hair (the naked list has a bald placeholder).
+    // `uniform`: the group of an outfit object (a job's or service Sim's
+    // clothes); its parts for the Sim's age and gender go over the Sim's own.
     std::shared_ptr<const Model> build(const std::filesystem::path& character_file, std::string& error, Stats* stats = nullptr,
-        SimRig* rig = nullptr, uint32_t outfit = 1);
+        SimRig* rig = nullptr, uint32_t outfit = 1, uint32_t uniform = 0);
     // A Sim put together in Create a Sim, from the game's parts alone.
     std::shared_ptr<const Model> build(const SimLook& look, std::string& error, Stats* stats = nullptr, SimRig* rig = nullptr);
 

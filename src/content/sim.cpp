@@ -1909,12 +1909,57 @@ std::shared_ptr<const Model> assemble_sim(Build& build, const std::vector<Part>&
     return model;
 }
 
+// What an appearance's value names: a key of its own ("type:group:instance")
+// or a place in its key list.
+std::optional<ResourceKey> entry_key(const std::string* value, const std::vector<ResourceKey>& keys)
+{
+    if (!value) return std::nullopt;
+    if (value->find(':') != std::string::npos) {
+        ResourceKey k;
+        uint32_t* f[3] = {&k.type, &k.group, &k.instance};
+        size_t at = 0;
+        for (int i = 0; i < 3; ++i) {
+            const size_t colon = value->find(':', at);
+            *f[i] = static_cast<uint32_t>(std::strtoul(value->substr(at, colon - at).c_str(), nullptr, 16));
+            if (colon == std::string::npos) break;
+            at = colon + 1;
+        }
+        return k;
+    }
+    const auto idx = parse_int(value);
+    if (!idx || *idx < 0 || static_cast<size_t>(*idx) >= keys.size() || keys[static_cast<size_t>(*idx)].type == 0) return std::nullopt;
+    return keys[static_cast<size_t>(*idx)];
+}
+
+constexpr uint32_t kClothes = 0x04 | 0x08 | 0x10; // a top, a whole body, a bottom
+
 } // namespace
 
 // ---------------------------------------------------------------- builder
 
+uint32_t character_outfits(const std::filesystem::path& character_file)
+{
+    std::string error;
+    auto package = DbpfPackage::open(character_file, error);
+    if (!package) return 0;
+    uint32_t outfits = 0;
+    for (const DbpfEntry& en : package->entries()) {
+        if (en.key.type != type_ids::SimAppearance) continue;
+        const auto d = package->read(en, error);
+        const auto appearance = d ? PropertySet::parse(*d, error) : std::nullopt;
+        if (!appearance) break;
+        const int lists = parse_int(appearance->get("listcnt")).value_or(0);
+        for (int i = 0; i < lists && i < 256; ++i) {
+            const uint32_t composite = parse_u32(appearance->get(std::format("lk{}", i)));
+            if (composite & kClothes && parse_int(appearance->get(std::format("ls{}", i))).value_or(0) > 0) outfits |= composite >> 16;
+        }
+        break;
+    }
+    return outfits;
+}
+
 std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& character_file, std::string& error, Stats* stats, SimRig* rig,
-    uint32_t outfit)
+    uint32_t outfit, uint32_t uniform)
 {
     auto package = DbpfPackage::open(character_file, error);
     if (!package) return nullptr;
@@ -1934,52 +1979,64 @@ std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& char
         return nullptr;
     }
     const std::vector<ResourceKey> keys = build.key_list(appearance_key);
-    auto entry_key = [&](const std::string* value) -> std::optional<ResourceKey> {
-        if (!value) return std::nullopt;
-        if (value->find(':') != std::string::npos) {
-            ResourceKey k;
-            uint32_t* f[3] = {&k.type, &k.group, &k.instance};
-            size_t at = 0;
-            for (int i = 0; i < 3; ++i) {
-                const size_t colon = value->find(':', at);
-                *f[i] = static_cast<uint32_t>(std::strtoul(value->substr(at, colon - at).c_str(), nullptr, 16));
-                if (colon == std::string::npos) break;
-                at = colon + 1;
-            }
-            return k;
-        }
-        const auto idx = parse_int(value);
-        if (!idx || *idx < 0 || static_cast<size_t>(*idx) >= keys.size() || keys[static_cast<size_t>(*idx)].type == 0) return std::nullopt;
-        return keys[static_cast<size_t>(*idx)];
-    };
 
     // Skeleton, for posing.
     SimSkeleton skeleton;
-    if (const auto sk = entry_key(appearance->get("skeletonkeyidx"))) {
+    if (const auto sk = entry_key(appearance->get("skeletonkeyidx"), keys)) {
         if (auto c = build.collection(*sk)) skeleton = SimSkeleton::from(*c);
     }
 
+    const int age_flag = parse_int(appearance->get("age")).value_or(0);
+    const int gender_flag = parse_int(appearance->get("gender")).value_or(0); // 1 female, 2 male
+
     // The outfit's entries (the everyday one's unless asked for another).
+    const uint32_t wanted = outfit ? outfit : kEverydayOutfit;
     std::vector<Part> parts;
-    const int lists = parse_int(appearance->get("listcnt")).value_or(0);
-    for (int i = 0; i < lists && i < 256; ++i) {
-        const uint32_t composite = parse_u32(appearance->get(std::format("lk{}", i)));
-        const uint32_t wanted = outfit ? outfit : kEverydayOutfit;
-        // Naked: the hair stays the everyday one.
-        const bool hair = (composite & 0xFFFF) == 0x01;
-        if (wanted == kNakedOutfit && hair ? composite >> 16 != kEverydayOutfit : composite >> 16 != wanted) continue;
-        std::string category = "other";
-        for (const auto& [bit, name] : kCategories) {
-            if (composite & bit) {
-                category = name;
-                break;
+    const auto add_lists = [&](const PropertySet& from, const std::vector<ResourceKey>& from_keys, const auto& takes) {
+        const int lists = parse_int(from.get("listcnt")).value_or(0);
+        for (int i = 0; i < lists && i < 256; ++i) {
+            const uint32_t composite = parse_u32(from.get(std::format("lk{}", i)));
+            if (!takes(composite)) continue;
+            std::string category = "other";
+            for (const auto& [bit, name] : kCategories) {
+                if (composite & bit) {
+                    category = name;
+                    break;
+                }
+            }
+            const int count = parse_int(from.get(std::format("ls{}", i))).value_or(0);
+            for (int j = 0; j < count && j < 16; ++j) {
+                if (const auto k = entry_key(from.get(std::format("le{}_{}", i, j)), from_keys)) build.add_entry(category, *k, parts);
             }
         }
-        const int count = parse_int(appearance->get(std::format("ls{}", i))).value_or(0);
-        for (int j = 0; j < count && j < 16; ++j) {
-            if (const auto k = entry_key(appearance->get(std::format("le{}_{}", i, j)))) build.add_entry(category, *k, parts);
+    };
+    // A uniform: the set of its clothes made for the Sim's age and gender.
+    bool dressed = false;
+    if (uniform) {
+        for (const ResourceKey& k : m_resources.keys_of_type(type_ids::SimAppearance)) {
+            if (k.group != uniform || dressed) continue;
+            std::string e;
+            const auto d = m_resources.read(k, e);
+            const auto clothes = d ? PropertySet::parse(*d, e) : std::nullopt;
+            if (!clothes || !(parse_int(clothes->get("age")).value_or(0) & age_flag) || !(parse_int(clothes->get("gender")).value_or(0) & gender_flag)) continue;
+            // (Most have only an everyday outfit; maternity clothes, one of each kind.)
+            const std::vector<ResourceKey> clothes_keys = build.key_list(k);
+            for (const uint32_t kind : {wanted, kEverydayOutfit}) {
+                if (!dressed) add_lists(*clothes, clothes_keys, [&](uint32_t c) { return c >> 16 == kind && c & kClothes; });
+                dressed = !parts.empty();
+            }
+        }
+        if (!dressed) {
+            error = "no uniform for its age and gender";
+            return nullptr;
         }
     }
+    add_lists(*appearance, keys, [&](uint32_t composite) {
+        if (dressed) return composite >> 16 == kEverydayOutfit && !(composite & kClothes);
+        // Naked: the hair stays the everyday one.
+        const bool hair = (composite & 0xFFFF) == 0x01;
+        return composite >> 16 == (wanted == kNakedOutfit && hair ? kEverydayOutfit : wanted);
+    });
     if (parts.empty()) {
         error = "no outfit parts";
         return nullptr;
@@ -1990,8 +2047,6 @@ std::shared_ptr<const Model> SimBuilder::build(const std::filesystem::path& char
     if (const std::string* s = appearance->get("skincolor"); s && s->size() >= 8) {
         tone = std::clamp(static_cast<int>(std::strtoul(s->substr(0, 8).c_str(), nullptr, 16)), 1, 5);
     }
-    const int age_flag = parse_int(appearance->get("age")).value_or(0);
-    const int gender_flag = parse_int(appearance->get("gender")).value_or(0); // 1 female, 2 male
     return assemble_sim(build, parts, skeleton, tone, age_flag, character_file.stem().string(), stats, rig,
         gender_flag == 1 ? 'f' : gender_flag == 2 ? 'm' : 0);
 }

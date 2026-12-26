@@ -27,6 +27,7 @@
 #include "app/game_clock.h"
 #include "app/lot_levels.h"
 #include "app/notice.h"
+#include "app/question_dialog.h"
 #include "gfx/lighting.h"
 #include "gfx/math.h"
 #include "gfx/lot_terrain_renderer.h"
@@ -346,6 +347,10 @@ public:
     std::optional<FoodRequest> food_request() const;
     // The units to buy; negative when cancelled.
     void answer_food(int units);
+    // Something else a Sim's script asks the player (sim_notices.cpp), with
+    // the same standing still; the answer is the button's place.
+    std::optional<Question> question();
+    void answer_question(int button);
     // Puts up one of the game's own (not a script's); returns its script_id.
     int post_notice(Notice notice);
     // The lot's neighbourhood's family trees, for the family tree popup.
@@ -623,8 +628,10 @@ private:
     ModelLibrary m_models;
     SimBuilder m_sim_builder{m_resources, m_models};
     // Renderer model id for a Sim by character file (-1 when it can't be built).
-    // `outfit`: which of the Sim's outfits, by its flag (1 everyday).
-    int sim_model_id(const std::filesystem::path& character_file, uint32_t outfit = 1);
+    // `outfit`: which of the Sim's outfits, by its flag (1 everyday);
+    // `uniform`: the group of an outfit object whose clothes it wears instead.
+    int sim_model_id(const std::filesystem::path& character_file, uint32_t outfit = 1, uint32_t uniform = 0);
+    std::map<std::filesystem::path, uint32_t> m_character_outfits; // which outfits each has, by flag
     // Sims that play an animation, by renderer model id: their own copy of
     // the model's vertices, re-skinned each frame.
     struct AnimatedSim {
@@ -777,6 +784,7 @@ private:
     std::vector<uint32_t> m_to_arrive;
     std::vector<Arrival> m_arrivals;
     bool m_food_panel = false; // asks_for_food
+    double m_asked_for = 0;    // how long a question has been up
     int16_t m_starting_hidden = 0; // the Sim whose script on something not on show is starting
     void arrive_by_taxi();
     void update_arrivals();
@@ -1477,6 +1485,8 @@ private:
         std::ofstream out;
         std::vector<SweepItem> items;
         size_t next = 0;
+        size_t bought_first = 0; // the first item of the object bought
+        int listed = 0;          // how often its menu was read
         int sim = -1;
         enum class Phase { Settling, Buying, Bought, Listing, Starting, Running } phase = Phase::Settling;
         double clock = 0, started = 0, cancelled_at = 0, idle = 0;

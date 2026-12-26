@@ -131,7 +131,8 @@ void NeighborhoodView::sweep_list()
 
     // Each object's pie menu as the Sim would see it, once per kind of
     // object (by model). Over the catalog, that of the one just bought.
-    const size_t first = s.items.size();
+    const size_t first = s.over_catalog ? s.bought_first : s.items.size();
+    const size_t before = s.items.size();
     std::set<std::string> seen;
     const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
     for (size_t k = 0; k < pickables.size(); ++k) {
@@ -171,7 +172,12 @@ void NeighborhoodView::sweep_list()
         }
     }
     m_vm.action_strings.clear();
-    if (s.over_catalog) return;
+    if (s.over_catalog) {
+        // What turns it off comes last, or the rest wouldn't be offered.
+        std::stable_partition(s.items.begin() + static_cast<std::ptrdiff_t>(before), s.items.end(),
+            [](const SweepItem& i) { return lower_text(i.interaction).find("turn off") == std::string::npos; });
+        return;
+    }
     if (s.parts > 1) {
         std::vector<SweepItem> mine;
         for (size_t i = 0; i < s.items.size(); ++i) {
@@ -361,10 +367,19 @@ void NeighborhoodView::sweep_update(double dt)
         // Its own scripts get going first.
         if (s.clock - s.bought_at < 0.5) return;
         s.phase = Sweep::Phase::Listing;
+        s.bought_first = s.items.size();
+        s.listed = 1;
         sweep_list();
         s.phase = Sweep::Phase::Starting;
         return;
     case Sweep::Phase::Starting: {
+        // What it offers now that it was used: a stereo that's on, dances.
+        if (s.next >= s.items.size() && s.over_catalog && s.bought && s.listed < 3) {
+            ++s.listed;
+            s.phase = Sweep::Phase::Listing;
+            sweep_list();
+            s.phase = Sweep::Phase::Starting;
+        }
         if (s.next >= s.items.size() && s.over_catalog && s.catalog_next < s.catalog.size()) {
             sweep_sell();
             s.phase = Sweep::Phase::Buying;

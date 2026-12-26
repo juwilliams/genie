@@ -467,6 +467,29 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             return static_cast<int16_t>(*family == lot_family->second ? 1 : 0);
         }
         case 2: return entry(kAge);
+        case 9: {
+            // The family's friends, whom jobs ask for: everyone outside it
+            // that anyone in it is friends with.
+            const auto family = entry(kFamily);
+            if (!family || *family == 0) return int16_t{0};
+            const auto kin = [&](uint32_t g) {
+                const auto it = people->second.find(g);
+                return it != people->second.end() && it->second.size() > kFamily && it->second[kFamily] == *family;
+            };
+            std::set<uint16_t> members, friends;
+            for (const auto& [g, n] : m_neighbor_ids) {
+                if (g == guid || kin(g)) members.insert(n);
+            }
+            constexpr uint32_t kFriends = 0x30; // friends or best friends
+            for (const uint16_t member : members) {
+                const auto rels = m_relationships.find(member);
+                if (rels == m_relationships.end()) continue;
+                for (const auto& [to, r] : rels->second) {
+                    if ((r.flags & kFriends) && !members.contains(to)) friends.insert(to);
+                }
+            }
+            return static_cast<int16_t>(friends.size());
+        }
         default: return std::nullopt;
         }
     };
@@ -1020,15 +1043,16 @@ const std::unordered_map<uint32_t, std::filesystem::path>& NeighborhoodView::cha
     return it->second;
 }
 
-int NeighborhoodView::sim_model_id(const std::filesystem::path& character_file, uint32_t outfit)
+int NeighborhoodView::sim_model_id(const std::filesystem::path& character_file, uint32_t outfit, uint32_t uniform)
 {
-    const std::string key = "sim:" + character_file.generic_string() + (outfit == 1 ? "" : std::format("#{}", outfit));
+    const std::string key = "sim:" + character_file.generic_string() + (outfit == 1 && !uniform ? "" : std::format("#{}", outfit)) +
+        (uniform ? std::format("@{:08X}", uniform) : "");
     if (auto it = m_model_ids.find(key); it != m_model_ids.end()) return it->second;
     std::string error;
     SimBuilder::Stats stats;
     int id = -1;
     SimRig rig;
-    if (auto model = m_sim_builder.build(character_file, error, &stats, &rig, outfit)) {
+    if (auto model = m_sim_builder.build(character_file, error, &stats, &rig, outfit, uniform)) {
         id = m_model_renderer.add(*model);
         m_model_renderer.set_sim(id);
         if (id >= 0 && !rig.skeleton.bones.empty()) {
@@ -1197,7 +1221,11 @@ void NeighborhoodView::animate_sims(double dt)
             const bool finished = doing && doing->time >= base->seconds() + (doing->holding ? 0.0 : kBetween);
             for (const Walker::Overlay& o : carrier->overlays) {
                 const bool over = (finished || (part && !o.whole_body)) && o.animation->duration_ticks > 1;
-                if (o.whole_body && !over) continue; // the script's own animation is still playing
+                // (The script's own animation is still playing. One that plays
+                // none of its own, a dance, is all overlays: each shows as it
+                // stands there.)
+                const bool only_this = !doing && !walker && carrier->activity;
+                if (o.whole_body && !over && !only_this) continue;
                 const double long_ = std::max(o.animation->seconds(), 1e-3f);
                 const double at = o.loop || o.whole_body ? std::fmod(m_animation_time - o.since, long_) : std::min(m_animation_time - o.since, long_);
                 const float at_tick = static_cast<float>(at / Animation::kSecondsPerTick);
@@ -3135,7 +3163,12 @@ void NeighborhoodView::update(double dt)
     // (And it stands still while the player is asked something.)
     // (A sweep has no player: it buys one unit and goes on.)
     if (m_sweep && !m_sweep_done && food_request()) answer_food(1);
-    const bool asked = food_request().has_value();
+    // (Nor has a run of the animation lab that is only written down: the
+    // first button, once it has been up for a moment.)
+    const bool question_up = question().has_value();
+    m_asked_for = question_up ? m_asked_for + dt : 0;
+    if (question_up && ((m_sweep && !m_sweep_done) || (m_lab_log.is_open() && m_asked_for > 3))) answer_question(0);
+    const bool asked = food_request().has_value() || question().has_value();
     const double sim_dt = lab_time_step(m_selected >= 0 && !asked ? m_clock.advance(dt) : 0.0);
     const double minutes = m_selected >= 0 && !asked ? dt * GameClock::kMinutesPerSecond[m_clock.speed()] / 60.0 : 0.0;
     sweep_update(sim_dt);
@@ -5078,24 +5111,49 @@ void NeighborhoodView::set_up_script_hooks()
         overlay_script_object(object, name.substr(name.rfind(',') + 1));
     };
     m_vm.sound = [this](int16_t object, bool start, const std::string& name, int16_t by) { script_sound(object, start, name, by); };
-    m_vm.outfit = [this](int16_t sim, int16_t outfit) {
-        // The Sim shown in that outfit (as its character file lists it), from now on.
-        // The scripts' outfit numbers (the global constants 0x12A list
-        // them): 0 everyday, 1 naked (a shower, a bath), 2 swimwear, 3
-        // athletic; as the outfit flags a character file lists outfits by.
-        static constexpr uint32_t kFlags[] = {1, 128, 8, 512};
-        if (outfit < 0 || outfit >= static_cast<int16_t>(std::size(kFlags))) {
+    // The scripts' outfit numbers (the global constants 0x12A list them): 0
+    // everyday, 1 naked (a shower, a bath), 2 swimwear, 3 athletic, 4 formal,
+    // 5 sleepwear, 8 maternity, 11 underwear; as the outfit flags a character
+    // file lists outfits by.
+    static constexpr auto outfit_flag = [](int16_t outfit) -> uint32_t {
+        switch (outfit) {
+        case 0: return 1;
+        case 1: return 128;
+        case 2: return 8;
+        case 3: return 512;
+        case 4: return 32;
+        case 5: return 16;
+        case 8: return 256;
+        case 11: return 64;
+        default: return 0;
+        }
+    };
+    m_vm.outfit_count = [this](int16_t sim, int16_t outfit) -> std::optional<int> {
+        for (const Walker& w : m_walkers) {
+            if (w.object_id != static_cast<uint16_t>(sim) || w.character.empty()) continue;
+            auto known = m_character_outfits.find(w.character);
+            if (known == m_character_outfits.end()) known = m_character_outfits.emplace(w.character, character_outfits(w.character)).first;
+            return known->second & outfit_flag(outfit) ? 1 : 0;
+        }
+        return std::nullopt;
+    };
+    m_vm.outfit = [this](int16_t sim, int16_t outfit, uint32_t uniform) {
+        // The Sim shown in that outfit (as its character file lists it), or
+        // in an outfit object's clothes, from now on.
+        uint32_t flag = outfit_flag(outfit);
+        const ObjectDefinition* clothes = uniform ? m_definitions.find(uniform) : nullptr;
+        if (!flag && !clothes) {
             log::debug("Sim {}: outfit {} not known", sim, outfit);
             return;
         }
         for (Walker& w : m_walkers) {
             if (w.object_id != static_cast<uint16_t>(sim) || w.character.empty() || w.instance >= m_instances.size()) continue;
-            const int id = sim_model_id(w.character, kFlags[outfit]);
+            const int id = sim_model_id(w.character, flag ? flag : 1, clothes ? clothes->group : 0);
             if (id < 0 || !m_animated_sims.contains(id)) {
-                log::debug("Sim {}: no outfit {}", sim, outfit);
+                log::debug("Sim {}: no outfit {}{}", sim, outfit, clothes ? " of " + clothes->name : "");
                 return;
             }
-            log::debug("Sim {} changes into outfit {}", sim, outfit);
+            if (w.model != id) log::debug("Sim {} changes into outfit {}{}", sim, outfit, clothes ? " of " + clothes->name : "");
             w.model = id;
             m_instances[w.instance].model = id;
         }
@@ -5438,7 +5496,8 @@ void NeighborhoodView::follow_script(Walker& w)
                 return;
             }
             break;
-        case SimAntics::WaitKind::Food: return; // until answer_food
+        case SimAntics::WaitKind::Food:
+        case SimAntics::WaitKind::Question: return; // until the player answers
         case SimAntics::WaitKind::None: break;
         }
         m_vm.finish_wait(t, !(t.wait.kind == SimAntics::WaitKind::Route && a.no_route));
@@ -6539,8 +6598,14 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
                 // Seated after the script ended; or getting up, then on to what's next.
                 // A meal over, the Sim gets up from the table after a moment,
                 // as the game's Sims do, rather than holding the last bite's
-                // pose until told to do something else.
-                if (!a.getting_out && a.holding && a.seated && a.name == "Eat" && !w.queued && w.later.empty()) {
+                // pose until told to do something else. So it does from the
+                // chair it used something else in, a computer: it sat there
+                // with its hands off the keys for good.
+                const auto from_chair = [&] {
+                    const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+                    return w.seated_in && a.object < pickables.size() && pickables[a.object].object_id != static_cast<uint16_t>(w.seated_in);
+                };
+                if (!a.getting_out && a.holding && a.seated && (a.name == "Eat" || from_chair()) && !w.queued && w.later.empty()) {
                     constexpr double kLingerSeconds = 2.0;
                     a.after_end += dt;
                     if (a.after_end >= kLingerSeconds) get_up(w);
@@ -6580,7 +6645,9 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
                 }
                 return false;
             };
-            if (!t.done && t.animations == 0 && a.elapsed > 3.0 && !t.interrupted && !a.routing && a.object != SIZE_MAX && !partnered()) {
+            // One that dances does it all with overlays.
+            const bool laid_over = std::any_of(w.overlays.begin(), w.overlays.end(), [](const Walker::Overlay& o) { return o.whole_body; });
+            if (!t.done && t.animations == 0 && !laid_over && a.elapsed > 3.0 && !t.interrupted && !a.routing && a.object != SIZE_MAX && !partnered()) {
                 log::info("{}: its script shows nothing yet; working it out ahead instead", a.name);
                 const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
                 if (a.object < pickables.size()) {
@@ -6665,7 +6732,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
                 follow_script(w);
                 continue;
             }
-            if (t.wait.kind == SimAntics::WaitKind::Food) continue; // until answer_food
+            if (t.wait.kind == SimAntics::WaitKind::Food || t.wait.kind == SimAntics::WaitKind::Question) continue; // until the player answers
             if (a.wait_left > 0) {
                 a.wait_left -= dt;
                 if (a.wait_left > 0) continue;
@@ -7190,7 +7257,18 @@ void NeighborhoodView::play_effect_events(const Animation& animation, double fro
             // (One a script has going there already goes on.)
             const std::string bone = e.value("boneName");
             if (m_effect_bones.contains(key + "@" + lowercase(bone))) continue;
-            start_lot_effect(key, name, bone_world(instance, bone));
+            // It's over by when the animation stops it, even if the animation
+            // is cut short: a dollhouse stomped flat turns into the broken one
+            // halfway, and its debris went on flying for good.
+            SimAntics::EffectShow show;
+            for (const AnimationEvent& until : animation.events) {
+                if (until.type != 8 || until.tick <= e.tick || lowercase(until.value("effectName")) != lowercase(name)) continue;
+                if (!lowercase(until.value("op")).ends_with("stop")) continue;
+                constexpr double kSlack = 0.3; // seconds, for the event itself to do it
+                show.ticks = static_cast<int>(std::ceil(((until.tick - e.tick) * Animation::kSecondsPerTick + kSlack) * 30));
+                break;
+            }
+            start_lot_effect(key, name, bone_world(instance, bone), show);
         } else if (op.ends_with("stop")) {
             stop_named_effect(key, op != "hardstop");
         }

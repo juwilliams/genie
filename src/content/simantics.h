@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <optional>
 #include <span>
@@ -166,6 +167,19 @@ public:
     Plan plan(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, AnimationNames names,
         size_t max_steps = 16);
 
+    // What Dialog shows: text for the notification tray, or a question.
+    struct Notification {
+        enum class Kind { Show, Modify, Append, Stop } kind = Kind::Show;
+        int style = 1;            // the TNS style: 0 Sim, 1 System, 2 System Dialog, 3 Birthday, 4 Sim about an object
+        int id = 0;               // Modify, Append, Stop: the one to change (as Show returned it)
+        std::string text;
+        int16_t me = 0, stack_object = 0;
+        uint32_t private_group = 0, semi_group = 0; // where its other strings are
+        std::vector<int16_t> locals, args;
+        std::array<int16_t, 8> temps{};
+        int priority = 0, timeout = 0;
+    };
+
     // A running script's place: what it runs, where it is and its own values.
     struct Frame {
         const Behavior* code = nullptr;
@@ -177,7 +191,7 @@ public:
         bool returns_true = false; // run for the engine: true to its caller whatever it returns
     };
     // What a live thread is waiting for; the engine does it, then calls finish_wait.
-    enum class WaitKind { None, Animate, Ticks, Idle, Route, Food };
+    enum class WaitKind { None, Animate, Ticks, Idle, Route, Food, Question };
     struct Wait {
         WaitKind kind = WaitKind::None;
         PlanStep animation; // Animate: the Sim's and/or the object's animation
@@ -189,6 +203,13 @@ public:
         int ticks = 0;      // Ticks, Idle: how many game ticks
         bool for_input = false; // Idle: until there's something else to do (Idle for Input)
         std::array<int, 4> food{}; // Food (the player asked how much to buy): the units the family has, a unit's cost, the delivery's, the fridges' room
+        // Question (the player asked something): the message, its title and its
+        // buttons as the scripts have them, tokens and all; and where which
+        // one was pressed goes besides whether it was the first (-1 nowhere).
+        std::shared_ptr<const Notification> question;
+        std::string title;
+        std::vector<std::string> buttons;
+        int answer_temp = -1;
         bool rerun = false; // the instruction runs again afterwards (it waits for something to change)
         uint16_t event_tree = 0; // Animate: the script the animation's events call (0 for none)
         // Animate, for a reach that plays its own animation: what it takes
@@ -244,6 +265,8 @@ public:
     // What follows an object's Init as it's made: its main script is to
     // start, and a multi-tile object gets its parts, each set up the same.
     void start_made(int16_t id, bool set_up = false);
+    // The player's answer to a Question, by the button's place.
+    void answer_question(Thread& t, int button);
     // The objects put away in an inventory (`whose`, `owner`: a family's,
     // by its number) as tokens of `token_guid`, taken out of it: each
     // one's GUID and attributes. (A shop's groceries, brought home.)
@@ -410,8 +433,13 @@ public:
     // by name (its "Sound ID Table" entry) on an object, by the one whose script it is.
     std::function<void(int16_t object, bool start, const std::string& sound, int16_t by)> sound;
     // Change Outfit (live only): a Sim puts on one of its outfits, by the
-    // scripts' outfit number (0 everyday, 1 naked, 2 swimwear, 3 athletic, ...).
-    std::function<void(int16_t sim, int16_t outfit)> outfit;
+    // scripts' outfit number (0 everyday, 1 naked, 2 swimwear, 3 athletic,
+    // ...), or the clothes of an outfit object (`uniform`, its GUID; 0 for
+    // the Sim's own).
+    std::function<void(int16_t sim, int16_t outfit, uint32_t uniform)> outfit;
+    // Generic Sims Call 32: how many outfits a Sim has of a kind (the same
+    // numbers); nothing when it isn't known.
+    std::function<std::optional<int>(int16_t sim, int16_t outfit)> outfit_count;
     // Snaps an object into a container slot of another (a Sim's hand, a
     // fridge's shelf), after the scripts' own record of it has changed.
     std::function<void(int16_t id, int16_t container, int slot)> snap_object;
@@ -450,17 +478,6 @@ public:
     // in the notification tray, changes its text, or takes it down. The text
     // is the script's own string, its tokens ($Me, $Local:0, ...) not yet
     // filled in; the values they name come with it.
-    struct Notification {
-        enum class Kind { Show, Modify, Append, Stop } kind = Kind::Show;
-        int style = 1;            // the TNS style: 0 Sim, 1 System, 2 System Dialog, 3 Birthday, 4 Sim about an object
-        int id = 0;               // Modify, Append, Stop: the one to change (as Show returned it)
-        std::string text;
-        int16_t me = 0, stack_object = 0;
-        uint32_t private_group = 0, semi_group = 0; // where its other strings are
-        std::vector<int16_t> locals, args;
-        std::array<int16_t, 8> temps{};
-        int priority = 0, timeout = 0;
-    };
     // Returns Show's id for the notification (the script keeps it in a temp), 0 if not shown.
     std::function<int(const Notification&)> notify;
 
@@ -559,6 +576,7 @@ private:
         int16_t stack_object = 0;
     };
     std::unordered_map<int16_t, std::vector<OverlayEvents>> m_overlay_events; // by Sim
+    std::unordered_map<int16_t, int16_t> m_main_args; // what the script that made an object gave its main to start with
     // Inventories of tokens (Manage Inventory): the lot's, the neighborhood's,
     // a Sim's (what she has cooked, the fridge's food). Each token has a
     // GUID and numbered properties. Kept while the lot is open.
@@ -581,6 +599,7 @@ private:
     std::unordered_map<int16_t, TempToken> m_temp_tokens;
     Step manage_inventory(const BehaviorInstruction& ins, Frame& f, VmObject& me);
     void end_overlay(VmObject& sim, const OverlayEvents& o, bool stopped);
+    void overlay_event(VmObject& sim, const OverlayEvents& o, int16_t event, bool stopped);
     // A function's entry in an object's function table, from the number scripts use.
     static size_t function_entry(uint16_t function);
     // Planning (see plan()).
