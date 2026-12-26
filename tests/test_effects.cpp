@@ -115,6 +115,50 @@ TEST_CASE("effects: particles rise from where an effect plays")
     CHECK(player.playing() == 0);
 }
 
+TEST_CASE("effects: some are laid out as the camera sees them")
+{
+    // Its part is 2 along x: the way the thing it's on faces, or towards the camera.
+    for (const uint32_t flags : {0u, 0x203u}) {
+        auto fx = small_directory();
+        fx->particles[0].speed = {0, 0};
+        FxVisual& waves = fx->visuals[0];
+        waves.flags = flags;
+        waves.parts[0].offset = {2, 0, 0};
+        EffectsPlayer player(fx);
+        CHECK(player.start("puffs", gfx::Mat4::translation(100, 200, 5)) > 0);
+        for (int i = 0; i < 5; ++i) player.update(0.1f);
+        std::vector<FxSprite> sprites;
+        std::vector<FxDecalDraw> decals;
+        std::vector<FxModelDraw> models;
+        player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models); // looking along +y
+        CHECK(!sprites.empty());
+        for (const auto& s : sprites) {
+            const float cx = (s.corners[0].x + s.corners[2].x) / 2, cy = (s.corners[0].y + s.corners[2].y) / 2;
+            CHECK(std::fabs(cx - (flags ? 100 : 102)) < 0.01f);
+            CHECK(std::fabs(cy - (flags ? 198 : 200)) < 0.01f);
+        }
+    }
+}
+
+TEST_CASE("effects: a bubble shows the picture a script picks, for as long as it says")
+{
+    auto fx = small_directory();
+    fx->particles[0].flags |= 1u << 24;
+    fx->particles[0].tiles_u = 16;
+    EffectsPlayer player(fx);
+    const int id = player.start("puffs", gfx::Mat4{});
+    player.show(id, 6, 1.0f);
+    for (int i = 0; i < 5; ++i) player.update(0.1f);
+    std::vector<FxSprite> sprites;
+    std::vector<FxDecalDraw> decals;
+    std::vector<FxModelDraw> models;
+    player.collect({1, 0, 0}, {0, 0, 1}, sprites, decals, models);
+    CHECK(!sprites.empty());
+    CHECK(std::fabs(sprites[0].uv[0] - 6.0f / 16) < 0.001f);
+    for (int i = 0; i < 40; ++i) player.update(0.1f);
+    CHECK(player.playing() == 0);
+}
+
 TEST_CASE("effects: flies stay about their food")
 {
     EffectsPlayer player(small_directory());

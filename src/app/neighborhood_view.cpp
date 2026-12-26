@@ -745,6 +745,9 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             o.data[kDirection] = eighths;
         }
         if (turned) log::debug("Lot {}: {} objects saved facing another way than they stand", lot.id, turned);
+        for (const int16_t id : m_vm.object_ids) {
+            if (const auto o = m_vm_objects.find(id); o != m_vm_objects.end() && !o->second.person && o->second.container) face_as_drawn(id);
+        }
     }
     forget_script_objects();
     m_script_objects.clear();
@@ -765,6 +768,13 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         if (auto m = motives.find(static_cast<int16_t>(w.object_id)); m != motives.end()) {
             w.motives = m->second;
             w.motives_known = true;
+        }
+        // Saved in a seat, a Sim starts here on its feet beside it: up from
+        // the seat for the scripts too. Left in it, a Sim turned on a stereo
+        // or a TV the way it does from a sofa, standing in front of it.
+        if (o != m_vm_objects.end() && !w.seated_in && o->second.data.size() > 3 && o->second.data[2] > 0) {
+            m_vm.got_up(o->first, o->second.data[2]);
+            m_vm.contain(o->first, 0, -1);
         }
     }
     log::info("Lot {}: {} objects for scripts ({} with a definition, {} Sims)", lot.id, m_vm_objects.size(), defined, sims);
@@ -3149,6 +3159,8 @@ void NeighborhoodView::update(double dt)
     }
     update_doors();
     animate_objects(sim_dt);
+    // (Movies keep their own time, as their sound does, and stand while paused.)
+    if (sim_dt > 0) m_broadcasts.update(dt);
     ride_along(sim_dt);
     end_overlays();
     animate_sims(sim_dt);
@@ -4993,7 +5005,7 @@ void NeighborhoodView::set_up_script_hooks()
         m_adopted.erase(id); // gone for good
         // What played on it goes too: the flies and the stink of spoiled food
         // stayed in the air for good once it was cleaned up.
-        m_vm.effect(id, false, {}, {});
+        m_vm.effect(id, false, {}, {}, {});
         hide_script_object(id);
         if (auto it = m_script_pickables.find(id); it != m_script_pickables.end()) {
             auto& pickables = m_lot_pickables[m_script_lot];
@@ -5065,7 +5077,7 @@ void NeighborhoodView::set_up_script_hooks()
         // (Of several, the last: how it's carried.)
         overlay_script_object(object, name.substr(name.rfind(',') + 1));
     };
-    m_vm.sound = [this](int16_t object, bool start, const std::string& name) { script_sound(object, start, name); };
+    m_vm.sound = [this](int16_t object, bool start, const std::string& name, int16_t by) { script_sound(object, start, name, by); };
     m_vm.outfit = [this](int16_t sim, int16_t outfit) {
         // The Sim shown in that outfit (as its character file lists it), from now on.
         // The scripts' outfit numbers (the global constants 0x12A list
@@ -5088,7 +5100,7 @@ void NeighborhoodView::set_up_script_hooks()
             m_instances[w.instance].model = id;
         }
     };
-    m_vm.effect = [this](int16_t object, bool start, const std::string& name, const std::string& bone) {
+    m_vm.effect = [this](int16_t object, bool start, const std::string& name, const std::string& bone, const SimAntics::EffectShow& show) {
         // The instance it shows as: a Sim's, or an object's on the lot.
         size_t instance = SIZE_MAX;
         for (const Walker& w : m_walkers) {
@@ -5109,14 +5121,20 @@ void NeighborhoodView::set_up_script_hooks()
             });
             return;
         }
-        const std::string key = mine + lowercase(name);
-        if (start) m_effect_bones[key] = bone;
-        else m_effect_bones.erase(key);
-        // Where: the slot the object's model keeps for it, else the bone the
-        // script names (a Sim's hand).
-        const std::string slot = effect_slot(instance, name);
-        if (start) start_lot_effect(key, name, bone_world(instance, slot.empty() ? bone : slot));
-        else stop_lot_effect(key, true);
+        // One at each place it is started at: a stereo's notes come out of
+        // both its speakers.
+        const std::string of = mine + lowercase(name);
+        const std::string key = bone.empty() ? of : of + "@" + lowercase(bone);
+        if (start) {
+            m_effect_bones[key] = bone;
+            // (A bubble with another picture takes the last one's place.)
+            if (show.picture >= 0) stop_lot_effect(key, false);
+            start_lot_effect(key, name, bone_world(instance, effect_place(instance, name, bone)), show);
+            return;
+        }
+        // Stopped where it was started, or wherever it plays on it.
+        if (!bone.empty() && m_effect_bones.erase(key)) stop_lot_effect(key, true);
+        else stop_named_effect(of, true);
     };
     m_vm.overlay = [this](int16_t sim, const SimAntics::SimOverlay& o) {
         for (Walker& w : m_walkers) {
@@ -5293,6 +5311,9 @@ void NeighborhoodView::set_up_script_hooks()
             log::debug("Object {} can't be shown in {}: no such material", id, material);
             return;
         }
+        // Its screen: a TV put on a channel, or switched off.
+        if (m_broadcasts.has(material)) m_broadcasts.show(id, material);
+        else m_broadcasts.hide(id);
         if (m_script_objects.count(id)) {
             Materials& worn = m_script_material[id];
             if (part.empty()) worn.clear();
@@ -6964,8 +6985,44 @@ bool NeighborhoodView::heard_at(const gfx::Mat4& where, float& volume, float& pa
     return volume > 0.02f;
 }
 
-void NeighborhoodView::script_sound(int16_t object, bool start, const std::string& name)
+void NeighborhoodView::load_broadcasts(const std::filesystem::path& res)
 {
+    m_broadcasts.load(res);
+    m_models.set_live_materials(m_broadcasts.names());
+    Broadcasts::Out out;
+    out.picture = [this](const std::string& channel, const std::vector<uint8_t>& rgba, int w, int h) {
+        m_model_renderer.set_texture_pixels(std::string(ModelLibrary::kLivePicture) + channel, rgba, w, h);
+    };
+    // Heard from the screen, like the sounds scripts play on objects.
+    const auto key = [](int16_t screen) { return std::format("{}:broadcast", screen); };
+    out.sound = [this, key](int16_t screen, std::shared_ptr<const PcmSound> sound, double from) {
+        if (!m_script_sounds.play_sound) return 0;
+        float volume = 1, pan = 0;
+        if (const auto instance = instance_of(screen); instance && !heard_at(m_instances[*instance].world, volume, pan)) volume = kFaintest;
+        const int voice = m_script_sounds.play_sound(std::move(sound), from, volume, pan);
+        if (voice) m_script_voices[key(screen)] = voice;
+        return voice;
+    };
+    out.stop_sound = [this, key](int16_t screen, int voice) {
+        if (m_script_sounds.stop) m_script_sounds.stop(voice);
+        m_script_voices.erase(key(screen));
+    };
+    // Scripts wait for a video game's movie by this attribute of the screen:
+    // 1 while it plays, 2 once it's over.
+    out.state = [this](int16_t screen, bool ended) {
+        constexpr size_t kMovieState = 11;
+        const auto o = m_vm_objects.find(screen);
+        if (o != m_vm_objects.end() && o->second.attributes.size() > kMovieState) o->second.attributes[kMovieState] = ended ? 2 : 1;
+    };
+    m_broadcasts.set_out(std::move(out));
+}
+
+void NeighborhoodView::script_sound(int16_t object, bool start, const std::string& name, int16_t by)
+{
+    // The Sim it goes by, for its voice or skill: the one it plays on, or
+    // whose script plays it on an object (a piano).
+    const auto on = m_vm_objects.find(object);
+    const int16_t sim = by && (on == m_vm_objects.end() || !on->second.person) ? by : object;
     if (!m_script_sounds.play) return;
     const std::string key = std::format("{}:{}", object, lowercase(name));
     auto it = m_script_voices.find(key);
@@ -6993,8 +7050,8 @@ void NeighborhoodView::script_sound(int16_t object, bool start, const std::strin
     float volume = 1, pan = 0;
     if (const auto instance = instance_of(object); instance && !heard_at(m_instances[*instance].world, volume, pan)) volume = kFaintest;
     // A loop ("_lp") plays on until a script stops it.
-    const int voice = m_script_sounds.play(voiced(name, static_cast<uint16_t>(object)), volume, pan, lowercase(name).ends_with("_lp"),
-        skill_level_at_object(object));
+    const int voice = m_script_sounds.play(voiced(name, static_cast<uint16_t>(sim)), volume, pan, lowercase(name).ends_with("_lp"),
+        skill_level_at_object(sim));
     log::debug("Sound {} plays (voice {})", name, voice);
     if (voice) m_script_voices[key] = voice;
     else m_script_voices.erase(key);
@@ -7046,6 +7103,7 @@ void NeighborhoodView::follow_sounds()
 
 void NeighborhoodView::silence_object(int16_t object)
 {
+    m_broadcasts.hide(object);
     if (!m_script_sounds.stop) return;
     const std::string mine = std::format("{}:", object);
     std::erase_if(m_script_voices, [&](const auto& v) {
@@ -7107,6 +7165,7 @@ std::string NeighborhoodView::voiced(const std::string& sound, uint16_t object_i
 
 void NeighborhoodView::stop_script_sounds()
 {
+    m_broadcasts.hide_all();
     if (m_script_sounds.stop) {
         for (const auto& [key, voice] : m_script_voices) m_script_sounds.stop(voice);
         for (const auto& [key, loop] : m_loop_voices) m_script_sounds.stop(loop.voice);
@@ -7127,8 +7186,14 @@ void NeighborhoodView::play_effect_events(const Animation& animation, double fro
         const std::string name = e.value("effectName"), op = lowercase(e.value("op"));
         if (name.empty()) continue;
         const std::string key = std::format("{}:{}", instance, lowercase(name));
-        if (op.ends_with("start")) start_lot_effect(key, name, bone_world(instance, e.value("boneName")));
-        else if (op.ends_with("stop")) stop_lot_effect(key, op != "hardstop");
+        if (op.ends_with("start")) {
+            // (One a script has going there already goes on.)
+            const std::string bone = e.value("boneName");
+            if (m_effect_bones.contains(key + "@" + lowercase(bone))) continue;
+            start_lot_effect(key, name, bone_world(instance, bone));
+        } else if (op.ends_with("stop")) {
+            stop_named_effect(key, op != "hardstop");
+        }
     }
 }
 
@@ -7170,6 +7235,26 @@ std::shared_ptr<const Model> NeighborhoodView::lot_model(size_t instance)
         return m_models.load(p.resource + "_cres", error);
     }
     return nullptr;
+}
+
+void NeighborhoodView::stop_named_effect(const std::string& key, bool softly)
+{
+    stop_lot_effect(key, softly);
+    std::erase_if(m_effect_bones, [&](const auto& e) {
+        if (e.first != key && !e.first.starts_with(key + "@")) return false;
+        stop_lot_effect(e.first, softly);
+        return true;
+    });
+}
+
+std::string NeighborhoodView::effect_place(size_t instance, const std::string& effect, const std::string& bone)
+{
+    // The bone the script names, if what it's on has it (a Sim always does);
+    // else the slot the object's model keeps for the effect.
+    const auto model = lot_model(instance);
+    if (!model || (!bone.empty() && model->nodes.contains(lowercase(bone)))) return bone;
+    const std::string slot = effect_slot(instance, effect);
+    return slot.empty() ? bone : slot;
 }
 
 std::string NeighborhoodView::effect_slot(size_t instance, const std::string& effect)

@@ -731,7 +731,7 @@ void NeighborhoodView::remove_bought_vm_object(int16_t object_id)
     for (const int16_t id : gone) {
         silence_object(id);
         // (A stereo sold while it plays takes its notes with it.)
-        if (m_vm.effect) m_vm.effect(id, false, {}, {});
+        if (m_vm.effect) m_vm.effect(id, false, {}, {}, {});
         m_virtual_parts.erase(id);
         m_script_objects.erase(id);
         m_script_graphic.erase(id);

@@ -87,6 +87,10 @@ public:
         return s;
     }
 
+    // Gives a texture (one the loader was asked for by this name) new pixels:
+    // the picture on a TV. False if no model uses it yet.
+    bool set_texture_pixels(const std::string& name, const std::vector<uint8_t>& rgba, int w, int h);
+
     size_t texture_count() const { return m_textures.size(); }
     size_t missing_texture_count() const { return m_missing_textures; }
 

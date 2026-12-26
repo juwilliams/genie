@@ -265,7 +265,7 @@ HoodEffects* NeighborhoodView::lot_effects()
     return &fx;
 }
 
-void NeighborhoodView::start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world)
+void NeighborhoodView::start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world, const SimAntics::EffectShow& show)
 {
     HoodEffects* fx = lot_effects();
     if (!fx) return;
@@ -275,6 +275,7 @@ void NeighborhoodView::start_lot_effect(const std::string& key, const std::strin
     }
     const gfx::Mat4 game = gfx::Mat4::game_to_view().inverse() * view_world;
     const int id = fx->player->start(name, game);
+    if (id >= 0 && (show.picture >= 0 || show.ticks > 0)) fx->player->show(id, show.picture, static_cast<float>(show.ticks) / 30.0f);
     if (id < 0) {
         log::debug("Effect {} unknown", name);
         return;
@@ -351,8 +352,8 @@ void NeighborhoodView::update_lot_effects(double dt)
         size_t instance = 0;
         if (playing == m_lot_fx->keyed.end() || colon == std::string::npos) continue;
         if (std::from_chars(key.data(), key.data() + colon, instance).ptr != key.data() + colon) continue;
-        const std::string slot = effect_slot(instance, key.substr(colon + 1));
-        m_lot_fx->player->move(playing->second, gfx::Mat4::game_to_view().inverse() * bone_world(instance, slot.empty() ? bone : slot));
+        const std::string effect = key.substr(colon + 1, key.find('@', colon) - colon - 1);
+        m_lot_fx->player->move(playing->second, gfx::Mat4::game_to_view().inverse() * bone_world(instance, effect_place(instance, effect, bone)));
     }
     m_lot_fx->player->update(static_cast<float>(dt));
 }

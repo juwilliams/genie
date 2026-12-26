@@ -119,6 +119,7 @@ struct EffectsPlayer::Visual {
         Mat4 local;
         float size_scale = 1, alpha_scale = 1, emit_scale = 1;
         float clock = 0, carry = 0, trigger = 0, delay = 0;
+        float hold = 0; // how long each lives instead (0: as the game has it)
         std::vector<Particle> live;
     };
     struct Meta {
@@ -135,6 +136,7 @@ struct EffectsPlayer::Visual {
         float emit_scale = 1;
         float clock = 0, carry = 0, trigger = 0;
         bool started = false;
+        bool once = false; // only the first: a bubble that stays as long as it is shown
         std::vector<Meta> live;
     };
     struct Decal {
@@ -149,6 +151,10 @@ struct EffectsPlayer::Visual {
         Mat4 local;
         std::unique_ptr<Visual> visual;
     };
+    // Laid out as seen: x is towards the camera (a glow a little before its
+    // lamp, a stereo's sound waves coming at you), whichever way the thing it
+    // is on faces.
+    bool faces_camera = false;
     std::vector<Emitter> emitters;
     std::vector<MetaEmitter> metas;
     std::vector<Decal> decals;
@@ -162,6 +168,8 @@ struct EffectsPlayer::Playing {
     bool on_water = false;
     bool stopping = false;
     float stopped_for = 0;
+    int picture = -1;     // which of a strip a bubble shows
+    float time_left = 0;  // until it stops by itself (0: it doesn't)
     std::unique_ptr<Visual> root;
 };
 
@@ -251,7 +259,7 @@ void run_emitter(EffectsPlayer::Visual::Emitter& e, float dt, std::mt19937& g, b
         q.pos = spawn_spot(g, p);
         const Vec3 dir = in_box(g, p.direction, false);
         q.vel = dir * random(g, p.speed[0], p.speed[1]);
-        q.life = std::max(0.05f, random(g, p.life[0], p.life[1]));
+        q.life = e.hold > 0 ? e.hold : std::max(0.05f, random(g, p.life[0], p.life[1]));
         q.size_k = std::max(0.0f, 1 + random(g, -p.size_vary, p.size_vary));
         q.alpha_k = std::max(0.0f, 1 + random(g, -p.alpha_vary, p.alpha_vary));
         q.tint = {1 + random(g, -p.color_vary[0], p.color_vary[0]), 1 + random(g, -p.color_vary[1], p.color_vary[1]),
@@ -292,6 +300,7 @@ std::unique_ptr<EffectsPlayer::Visual> EffectsPlayer::build(const FxVisual& visu
 {
     auto v = std::make_unique<Visual>();
     if (depth > kMaxDepth) return v;
+    v->faces_camera = (visual.flags & 3) != 0;
     const EffectsDirectory& fx = *m_fx;
 
     // Parts in a selection group: one of them is picked, by its chance.
@@ -386,6 +395,34 @@ int EffectsPlayer::start(const std::string& name, const Mat4& where, bool on_wat
     return id;
 }
 
+void EffectsPlayer::show(int id, int picture, float seconds)
+{
+    for (auto& p : m_playing) {
+        if (p->id != id) continue;
+        p->picture = picture;
+        p->time_left = seconds;
+        // Its parts rise once, together, and stay up until then.
+        if (seconds <= 0) continue;
+        for (auto& e : p->root->metas) {
+            if (e.m->course.empty()) continue;
+            e.once = true;
+            for (auto& m : e.live) {
+                m.age = 0;
+                m.life = seconds;
+                for (auto& part : m.child->emitters) {
+                    part.hold = seconds;
+                    part.carry = 1; // there at once
+                    // (Those it was run ahead by were some way through their lives.)
+                    for (auto& q : part.live) {
+                        q.age = 0;
+                        q.life = seconds;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void EffectsPlayer::move(int id, const Mat4& where)
 {
     for (auto& p : m_playing) {
@@ -436,6 +473,7 @@ void EffectsPlayer::update(float dt)
 {
     dt = std::clamp(dt, 0.0f, 0.25f);
     for (auto& p : m_playing) {
+        if (p->time_left > 0 && (p->time_left -= dt) <= 0) p->stopping = true;
         m_stopping = p->stopping;
         update_visual(*p->root, p->where, dt, p->on_water);
         if (p->stopping) p->stopped_for += dt;
@@ -525,7 +563,7 @@ void EffectsPlayer::update_visual(Visual& v, const Mat4& frame, float dt, bool o
             m.child = build(*e.base, 1);
             e.live.push_back(std::move(m));
         };
-        if (m_stopping) {
+        if (m_stopping || e.once) {
             // Stopping: no more of them.
         } else if (!e.started) {
             e.started = true;
@@ -564,9 +602,11 @@ struct Collector {
     std::vector<FxSprite>& sprites;
     std::vector<FxDecalDraw>& decals;
     std::vector<FxModelDraw>& models;
+    int picture = -1; // the one a script picked for a bubble
 
-    void visual(const EffectsPlayer::Visual& v, const Mat4& frame) const
+    void visual(const EffectsPlayer::Visual& v, const Mat4& placed) const
     {
+        const Mat4 frame = v.faces_camera ? facing_camera(placed) : placed;
         for (const auto& e : v.emitters) emitter(e, frame * e.local);
         for (const auto& c : v.children) visual(*c.visual, frame * c.local);
         for (const auto& e : v.metas) {
@@ -580,6 +620,21 @@ struct Collector {
             if (!name.ends_with("_cres")) name += "_cres";
             models.push_back({std::move(name), frame * m.local * scaled(m.m->size > 0 ? m.m->size : 1)});
         }
+    }
+
+    // The place and size of `m`, turned to the camera: x towards it, y to its
+    // right and z up the screen.
+    Mat4 facing_camera(const Mat4& m) const
+    {
+        const float scale = length(direction_of(m, {0, 0, 1}));
+        const Vec3 axes[3] = {gfx::cross(right, up) * scale, right * scale, up * scale};
+        Mat4 out = m;
+        for (int k = 0; k < 3; ++k) {
+            out.m[k * 4] = axes[k].x;
+            out.m[k * 4 + 1] = axes[k].y;
+            out.m[k * 4 + 2] = axes[k].z;
+        }
+        return out;
     }
 
     void emitter(const EffectsPlayer::Visual::Emitter& e, const Mat4& m) const
@@ -608,6 +663,8 @@ struct Collector {
             // Its picture: one tile of the texture, stepping through the
             // frames as it lives.
             int frame = p.frame_start;
+            // (Bit 24: one a script picks.)
+            if (picture >= 0 && ((p.flags >> 24) & 1) && picture < tu * tv) frame = picture;
             if (p.frame_count > 1) frame += static_cast<int>(q.age * std::max(0.0f, p.frame_speed)) % p.frame_count;
             const int col = frame % tu, row = (frame / tu) % tv;
             s.uv[0] = static_cast<float>(col) / tu;
@@ -681,8 +738,7 @@ size_t count(const EffectsPlayer::Visual& v)
 void EffectsPlayer::collect(const Vec3& right, const Vec3& up, std::vector<FxSprite>& sprites,
     std::vector<FxDecalDraw>& decals, std::vector<FxModelDraw>& models) const
 {
-    const Collector c{right, up, sprites, decals, models};
-    for (const auto& p : m_playing) c.visual(*p->root, p->where);
+    for (const auto& p : m_playing) Collector{right, up, sprites, decals, models, p->picture}.visual(*p->root, p->where);
 }
 
 size_t EffectsPlayer::particle_count() const

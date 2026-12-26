@@ -73,6 +73,8 @@ add_library(genie_core STATIC
     content/lot_editing.cpp
     content/simantics.cpp
     content/audio.cpp
+    content/movie.cpp
+    app/broadcasts.cpp
     app/neighborhood_view.cpp
     app/animation_lab.cpp
     app/catalog_sweep.cpp

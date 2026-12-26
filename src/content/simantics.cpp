@@ -1698,14 +1698,18 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 const VmObject* o = m_objects(id);
                 return o && o->container == 0 && (o->data.size() <= kFlags || (o->data[kFlags] & kZeroExtent) == 0);
             };
-            // North, east, south, west: -x, +y, +x, -y here.
+            // North, east, south, west: -x, +y, +x, -y here. A Sim standing on
+            // a tile comes before what else is there: after it, the same
+            // search went round the taken chair and the Sim beside it forever.
             for (const auto& [dx, dy] : {std::pair{-1, 0}, std::pair{0, 1}, std::pair{1, 0}, std::pair{0, -1}}) {
-                for (int16_t id : object_ids) {
-                    if (id == *anchor || !on_tile(id)) continue;
-                    const auto p = where(id);
-                    if (p && p->level == here->level && static_cast<int>(std::floor(p->x)) == ax + dx &&
-                        static_cast<int>(std::floor(p->y)) == ay + dy) {
-                        beside.push_back(id);
+                for (const bool people : {true, false}) {
+                    for (int16_t id : object_ids) {
+                        if (id == *anchor || !on_tile(id) || m_objects(id)->person != people) continue;
+                        const auto p = where(id);
+                        if (p && p->level == here->level && static_cast<int>(std::floor(p->x)) == ax + dx &&
+                            static_cast<int>(std::floor(p->y)) == ay + dy) {
+                            beside.push_back(id);
+                        }
                     }
                 }
             }
@@ -2346,17 +2350,32 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         const auto id = get(ins.operands[5], static_cast<int16_t>(ins.operands[6] | ins.operands[7] << 8), f, me);
         const VmObject* o = id ? m_objects(*id) : nullptr;
         if (!o || !o->private_group) return Step::True;
+        // Flag 8: the look is another object's, the one operands 8-10 name:
+        // a TV shows the picture of the channel it's on, a computer the
+        // game being played. Read from the TV's own, its screen showed the
+        // eight pictures of an old commercial side by side.
+        const VmObject* from = o;
+        if (ins.operands[2] & 0x08) {
+            const auto other = get(ins.operands[8], static_cast<int16_t>(ins.operands[9] | ins.operands[10] << 8), f, me);
+            from = other ? m_objects(*other) : nullptr;
+            if (!from || !from->private_group) return Step::True;
+        }
+        // Flags 0x10, 0x20: which entry is in temp 0, which mesh in temp 1.
+        const uint16_t look = (ins.operands[2] & 0x10) ? static_cast<uint16_t>(me.temps[0]) : ins.operand16(0);
+        const uint16_t mesh = (ins.operands[2] & 0x20) ? static_cast<uint16_t>(me.temps[1]) : ins.operand16(3);
         // Flag 4: the name is in the table of the script's own group, such
         // as the sinks' shared one ("sink_soapyWater_filling" while washing
         // up). Read from the object's, a sink's water got its clean basin
         // texture, dark and pale patches over the dishes.
         std::string material;
-        if (ins.operands[2] & 0x04) material = m_library.text(f.group, 0x88, ins.operand16(0));
-        if (material.empty()) material = m_library.text(o->private_group, 0x88, ins.operand16(0));
+        if (ins.operands[2] & 0x04) material = m_library.text(f.group, 0x88, look);
+        if (material.empty()) material = m_library.text(from->private_group, 0x88, look);
         if (material.empty()) return Step::True;
         std::string part;
-        if (ins.operand16(3) != 0xFFFF) {
-            part = m_library.text(o->private_group, 0x87, ins.operand16(3));
+        if (mesh != 0xFFFF) {
+            // (Flag 0x80: the mesh's name is in the script's own group's table.)
+            if (ins.operands[2] & 0x80) part = m_library.text(f.group, 0x87, mesh);
+            if (part.empty()) part = m_library.text(o->private_group, 0x87, mesh);
             if (part.empty()) return Step::True;
             for (char& ch : part) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
@@ -2514,12 +2533,21 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // (4: 0x40 stops it, else it plays). A piano's music, a stove's sizzle.
         if (m_mode != Mode::Live || !sound) return Step::True;
         const uint16_t id = ins.operand16(0);
-        const uint16_t index = id >= 20000 ? static_cast<uint16_t>(id - 20000) : id;
+        uint16_t index = id >= 20000 ? static_cast<uint16_t>(id - 20000) : id;
+        // A stereo's music: no sound of its own (0 or below), but the entry
+        // a variable has (operands 6-8), the station the stereo is on.
+        if (static_cast<int16_t>(id) <= 0 && ins.operands[6]) {
+            const auto station = get(ins.operands[6], static_cast<int16_t>(ins.operands[7] | ins.operands[8] << 8), f, me);
+            if (!station || *station < 0) return Step::True;
+            index = static_cast<uint16_t>(*station);
+        }
+        // Flag 2: it plays on the stack object, else on the one whose script this is.
+        const int16_t on = (ins.operands[4] & 0x02) && f.stack_object ? f.stack_object : me.id;
         std::string name;
         for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
             if (g && !(name = m_library.text(g, 0x4132, index)).empty()) break;
         }
-        if (!name.empty()) sound(me.id, !(ins.operands[4] & 0x40), name);
+        if (!name.empty()) sound(on, !(ins.operands[4] & 0x40), name, me.id);
         return Step::True;
     }
     case 0x70: { // Effect Stop/Start
@@ -2534,18 +2562,24 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         const auto object = get(ins.operands[1], static_cast<int16_t>(ins.operand16(2)), f, me);
         if (!object || !*object) return Step::True;
         std::string bone;
-        if (const VmObject* o = m_objects(*object); o && o->private_group) {
-            bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
+        if (const VmObject* o = m_objects(*object)) {
+            if (o->private_group) bone = m_library.text(o->private_group, 0x90, ins.operands[6]);
+            // (Sims made by the player have no list of their own: the one
+            // every Sim the game brings has. A thought is over the head.)
+            constexpr const char* kSimBones[] = {"r_hand_grip", "l_hand_grip", "plumbbob_grip", "glasses_grip", "hat_grip",
+                "r_earring_grip", "l_earring_grip", "neck_grip", "r_bracelet_grip", "l_bracelet_grip", "r_ankle_grip", "l_ankle_grip",
+                "r_ring_grip", "l_ring_grip", "spine2", "pelvis", "root_grip"};
+            if (bone.empty() && o->person && ins.operands[6] < std::size(kSimBones)) bone = kSimBones[ins.operands[6]];
         }
         if (how == 4) {
             // (With no bone named, all on it: spoiled food taken off a
             // counter left its flies there for good.)
-            effect(*object, false, "", bone);
+            effect(*object, false, "", bone, {});
             return Step::True;
         }
         const uint16_t index = (ins.operands[10] & 0x08) ? static_cast<uint16_t>(me.temps[0]) : ins.operand16(4);
         if (index == 0xFFFF) {
-            if (how == 0x0E) effect(*object, false, "", "");
+            if (how == 0x0E) effect(*object, false, "", "", {});
             return Step::True;
         }
         if (how != 0 && how != 2) return Step::True;
@@ -2554,7 +2588,14 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (g && !(name = m_library.text(g, 0x8F, index)).empty()) break;
         }
         if (name.empty()) return Step::True;
-        effect(*object, how == 0, name, bone);
+        // Flags in operand 10: 0x20 has the bubble's picture (a source and
+        // its index in operands 12 to 14), 0x80 how long it shows, in temp 3.
+        EffectShow show;
+        if (ins.operands[10] & 0x20) {
+            show.picture = get(ins.operands[12], static_cast<int16_t>(ins.operand16(13)), f, me).value_or(int16_t{-1});
+        }
+        if ((ins.operands[10] & 0x80) && me.temps[3] > 0) show.ticks = me.temps[3];
+        effect(*object, how == 0, name, bone, show);
         return Step::True;
     }
     case 0x6E: // Look At

@@ -62,6 +62,9 @@ public:
     // game's). `on_water`: what it sends roaming stays on the water. Returns
     // its id, or -1 when there's no such effect.
     int start(const std::string& name, const gfx::Mat4& where, bool on_water = false);
+    // Which picture of its strip a bubble has (-1: its own), and after how
+    // many seconds it goes (0: not by itself).
+    void show(int id, int picture, float seconds);
     // Where it is now, when what it's on has moved.
     void move(int id, const gfx::Mat4& where);
     void stop(int id);

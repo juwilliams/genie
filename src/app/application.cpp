@@ -294,16 +294,23 @@ bool Application::init(const LaunchOptions& options)
         // Scripts' sounds (a piano's music) play on until they end or are stopped.
         NeighborhoodView::ScriptSounds sounds;
         sounds.play = [this](const std::string& name, float volume, float pan, bool loop, int level) {
-            return m_sound ? m_sound->play_named(name, AudioMixer::Bus::Effects, volume, pan, loop, level) : 0;
+            if (!m_sound) return 0;
+            if (const int station = m_sound->play_station(name, volume, pan)) return station;
+            return m_sound->play_named(name, AudioMixer::Bus::Effects, volume, pan, loop, level);
         };
         sounds.stop = [this](int voice) {
-            if (m_sound) m_sound->mixer().stop(voice, 0.3f);
+            if (m_sound) m_sound->stop_voice(voice, 0.3f);
         };
-        sounds.playing = [this](int voice) { return m_sound && m_sound->mixer().playing(voice); };
+        sounds.playing = [this](int voice) { return m_sound && m_sound->voice_playing(voice); };
         sounds.move = [this](int voice, float volume, float pan) {
-            if (m_sound) m_sound->mixer().set_voice_volume(voice, volume, pan);
+            if (m_sound) m_sound->move_voice(voice, volume, pan);
+        };
+        sounds.play_sound = [this](std::shared_ptr<const PcmSound> sound, double from, float volume, float pan) {
+            return m_sound && m_sound->mixer().is_open() ? m_sound->mixer().play(std::move(sound), AudioMixer::Bus::Effects, volume, false, pan, 1.0f, from) : 0;
         };
         m_hood_view->set_script_sounds(std::move(sounds));
+        // What the screens show (TV channels, video games).
+        m_hood_view->load_broadcasts(m_config.game_data_path / "TSData" / "Res");
     }
     if (!m_live_hud->load(error)) {
         log::error("Live mode panels unavailable: {}", error);

@@ -6,7 +6,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace genie {
@@ -134,6 +136,11 @@ public:
     // A material from the game's shared TXMTs by name (with or without
     // "_txmt"); nullopt if there is none.
     std::optional<ModelMaterial> shared_material(const std::string& name);
+    // Materials the game makes as it runs, by lowercase name: a TV channel's
+    // picture, lit by itself. Their texture is kLivePicture and the name,
+    // black until it's given pixels.
+    static constexpr std::string_view kLivePicture = "live:";
+    void set_live_materials(const std::vector<std::string>& names) { m_live_materials = {names.begin(), names.end()}; }
 
     bool load_texture(const std::string& txtr_name, std::vector<uint8_t>& rgba, int& w, int& h, std::string& error,
         const DbpfPackage* local = nullptr) const;
@@ -150,6 +157,7 @@ private:
     std::optional<sg::Collection> read_collection(const ResourceKey& key, std::string& error) const;
 
     const ResourceIndex& m_resources;
+    std::unordered_set<std::string> m_live_materials;
     const DbpfPackage* m_local = nullptr; // package for local-group keys during a load
     std::unordered_map<std::string, std::shared_ptr<const Model>> m_models;
     std::unordered_map<std::string, std::string> m_errors;
