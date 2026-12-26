@@ -35,12 +35,13 @@ public:
     bool is_open() const { return m_stream != nullptr; }
 
     // Starts a sound; returns its id (never 0). pan is -1 (left) .. 1 (right);
-    // pitch scales the playback rate (2 is an octave up).
+    // pitch scales the playback rate (2 is an octave up); `from` starts it that many seconds in.
     int play(std::shared_ptr<const PcmSound> sound, Bus bus, float volume = 1.0f, bool loop = false, float pan = 0.0f,
-        float pitch = 1.0f);
+        float pitch = 1.0f, double from = 0.0);
     void stop(int id, float fade_seconds = 0.0f);
     void stop_bus(Bus bus, float fade_seconds = 0.0f);
     bool playing(int id) const;
+    double position(int id) const; // seconds into its sound, 0 if it has ended
     void set_voice_volume(int id, float volume, float pan = 0.0f);
 
     // One music track at a time: a new one fades in while the old fades out.
@@ -78,7 +79,7 @@ private:
         bool stopping = false;
     };
     static void callback(void* user, SDL_AudioStream* stream, int additional, int total);
-    int start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch = 1.0f);
+    int start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch = 1.0f, double from = 0.0);
     void fade_out_locked(Voice& v, float seconds);
 
     mutable std::mutex m_mutex;

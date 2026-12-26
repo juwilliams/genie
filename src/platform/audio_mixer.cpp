@@ -58,7 +58,8 @@ void AudioMixer::callback(void* user, SDL_AudioStream* stream, int additional, i
     }
 }
 
-int AudioMixer::start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch)
+int AudioMixer::start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch,
+    double from)
 {
     if (!sound || sound->channels <= 0 || sound->rate <= 0 || sound->frames() == 0) return 0;
     if (bus != Bus::Music && bus != Bus::Ambience) {
@@ -72,6 +73,7 @@ int AudioMixer::start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, flo
     v.id = m_next_id++;
     if (m_next_id <= 0) m_next_id = 1;
     v.step = static_cast<double>(sound->rate) / kRate * std::clamp(static_cast<double>(pitch), 0.25, 4.0);
+    v.position = std::max(0.0, from) * sound->rate;
     v.sound = std::move(sound);
     v.bus = bus;
     v.volume = volume;
@@ -81,10 +83,11 @@ int AudioMixer::start_locked(std::shared_ptr<const PcmSound> sound, Bus bus, flo
     return m_voices.back().id;
 }
 
-int AudioMixer::play(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch)
+int AudioMixer::play(std::shared_ptr<const PcmSound> sound, Bus bus, float volume, bool loop, float pan, float pitch,
+    double from)
 {
     std::lock_guard lock(m_mutex);
-    return start_locked(std::move(sound), bus, volume, loop, pan, pitch);
+    return start_locked(std::move(sound), bus, volume, loop, pan, pitch, from);
 }
 
 void AudioMixer::fade_out_locked(Voice& v, float seconds)
@@ -113,6 +116,14 @@ void AudioMixer::stop_bus(Bus bus, float fade_seconds)
     if (bus == Bus::Music) m_music = 0;
 }
 
+double AudioMixer::position(int id) const
+{
+    std::lock_guard lock(m_mutex);
+    for (const Voice& v : m_voices)
+        if (v.id == id) return v.position / v.sound->rate;
+    return 0.0;
+}
+
 bool AudioMixer::playing(int id) const
 {
     std::lock_guard lock(m_mutex);
@@ -133,7 +144,7 @@ void AudioMixer::play_music(std::shared_ptr<const PcmSound> sound, bool loop, fl
 {
     std::lock_guard lock(m_mutex);
     for (auto& v : m_voices)
-        if (v.bus == Bus::Music) fade_out_locked(v, fade_seconds);
+        if (m_music && v.id == m_music) fade_out_locked(v, fade_seconds);
     m_music = start_locked(std::move(sound), Bus::Music, 1.0f, loop, 0.0f);
     if (m_music && fade_seconds > 0.0f) {
         auto& v = m_voices.back();
@@ -144,7 +155,11 @@ void AudioMixer::play_music(std::shared_ptr<const PcmSound> sound, bool loop, fl
 
 void AudioMixer::stop_music(float fade_seconds)
 {
-    stop_bus(Bus::Music, fade_seconds);
+    // Only the one track: the lot's stereos play on this bus too.
+    std::lock_guard lock(m_mutex);
+    for (auto& v : m_voices)
+        if (m_music && v.id == m_music) fade_out_locked(v, fade_seconds);
+    m_music = 0;
 }
 
 int AudioMixer::music_id() const

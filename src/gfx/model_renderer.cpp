@@ -383,6 +383,21 @@ unsigned ModelRenderer::texture(const std::string& name, const DbpfPackage* loca
     return tex;
 }
 
+bool ModelRenderer::set_texture_pixels(const std::string& name, const std::vector<uint8_t>& rgba, int w, int h)
+{
+    if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4) return false;
+    bool any = false;
+    for (const auto& [id, tex] : m_textures) {
+        // (Ids are the name, then how it's sampled.)
+        if (!tex || !id.starts_with(name) || (id.size() > name.size() && id[name.size()] != '#')) continue;
+        gl::BindTexture(gl::TEXTURE_2D, tex);
+        gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+        gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<GLint>(gl::RGBA8), w, h, 0, gl::RGBA, gl::UNSIGNED_BYTE, rgba.data());
+        any = true;
+    }
+    return any;
+}
+
 namespace {
 
 // Whether a mesh is a sheet with a front and a back, such as a poster: the

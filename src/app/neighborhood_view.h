@@ -21,6 +21,7 @@
 #include "content/terrain.h"
 #include "content/wants.h"
 #include "app/ambience.h"
+#include "app/broadcasts.h"
 #include "app/camera_rig.h"
 #include "app/cursors.h"
 #include "app/game_clock.h"
@@ -231,8 +232,12 @@ public:
         std::function<void(int voice)> stop;
         std::function<bool(int voice)> playing;
         std::function<void(int voice, float volume, float pan)> move; // it is now heard from elsewhere
+        // A sound at hand (a TV programme's), from so many seconds in.
+        std::function<int(std::shared_ptr<const PcmSound> sound, double from, float volume, float pan)> play_sound;
     };
     void set_script_sounds(ScriptSounds sounds) { m_script_sounds = std::move(sounds); }
+    // The TV channels and video games the lot's screens show; `res` is the game's TSData/Res folder.
+    void load_broadcasts(const std::filesystem::path& res);
 
     // What the ambience hears around the camera: the neighborhood or the open
     // lot, the time of day, the zoom, how much is outdoors, trees and water nearby.
@@ -1547,6 +1552,7 @@ private:
     // How loud and where (pan) a sound at a place (view space) is heard; false when out of earshot.
     bool heard_at(const gfx::Mat4& where, float& volume, float& pan) const;
     ScriptSounds m_script_sounds;
+    Broadcasts m_broadcasts;
     // Where a Sim or lot object is drawn, by its object id.
     std::optional<size_t> instance_of(int16_t object);
     // Each frame: ends objects' own loops with their animations, and has
@@ -1562,7 +1568,7 @@ private:
     std::unordered_set<int> m_placed_voices; // those heard from a place on the lot
     std::unordered_map<std::string, int> m_script_voices; // "<object id>:<sound>": its voice
     // A script's sound on an object started (again, unless it still plays) or stopped.
-    void script_sound(int16_t object, bool start, const std::string& name);
+    void script_sound(int16_t object, bool start, const std::string& name, int16_t by = 0);
     // A Sim's voice: the game's "vox_..." sounds come in one for each age,
     // gender and voice ("vox_..A_afb"; children "_ca", toddlers "_p", babies
     // "_b"); other names are left as they are.
@@ -1699,7 +1705,7 @@ private:
     // ("<instance>:<effect>"; "<instance>:*" stops all on one thing).
     std::shared_ptr<HoodEffects> m_lot_fx;
     HoodEffects* lot_effects();
-    void start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world);
+    void start_lot_effect(const std::string& key, const std::string& name, const gfx::Mat4& view_world, const SimAntics::EffectShow& show = {});
     void stop_lot_effect(const std::string& key, bool softly);
     void update_lot_effects(double dt);
     void draw_lot_effects(const gfx::Mat4& vp, bool particles);
@@ -1715,6 +1721,10 @@ private:
     // The slot a lot object's model puts an effect at (its "EffectsList":
     // a fireplace's flames in its firebox); empty if it names none.
     std::string effect_slot(size_t instance, const std::string& effect);
+    // Where an effect a script starts goes: the bone it names, or that slot.
+    std::string effect_place(size_t instance, const std::string& effect, const std::string& bone);
+    // Stops an effect ("<instance>:<effect>") at every bone it plays at.
+    void stop_named_effect(const std::string& key, bool softly);
     // The model to show for a decoration under the mouse: an effect's
     // marker (its own meshes are left out where it's placed).
     int decoration_ghost_model(const std::string& cres_name);

@@ -237,6 +237,28 @@ void NeighborhoodView::face_as_drawn(int16_t id)
         const auto q = whole == id ? m_vm_objects.find(part) : m_vm_objects.end();
         if (q != m_vm_objects.end() && q->second.data.size() > kDirection) q->second.data[kDirection] = eighths;
     }
+    // A desk's front is where the computer on it is used from. The scripts
+    // look for the computer's chair at the front of its desk: with only the
+    // computer turned round, a Sim thought of a chair it couldn't find, with
+    // one standing right there.
+    const auto desk_follows = [&](int16_t desk_id, const VmObject& on_it) {
+        constexpr uint32_t kComputers = 0x7F441294; // the scripts computers share
+        if (on_it.semi_group != kComputers || on_it.data.size() <= kDirection) return;
+        // (All tiles of a wide desk.)
+        const auto of = m_virtual_parts.find(desk_id);
+        const int16_t whole = of != m_virtual_parts.end() ? of->second : desk_id;
+        for (auto& [other, object] : m_vm_objects) {
+            const auto part = m_virtual_parts.find(other);
+            if (other != whole && (part == m_virtual_parts.end() || part->second != whole)) continue;
+            if (object.data.size() > kDirection) object.data[kDirection] = on_it.data[kDirection];
+        }
+    };
+    if (const auto holder = m_vm_objects.find(o->second.container); o->second.container && holder != m_vm_objects.end() && !holder->second.person) {
+        desk_follows(holder->first, o->second);
+    }
+    for (const int16_t child : o->second.slot_contents) {
+        if (const auto c = m_vm_objects.find(child); child && c != m_vm_objects.end()) desk_follows(id, c->second);
+    }
 }
 
 void NeighborhoodView::put_in_slot(int16_t id, int16_t holder, int slot)
@@ -246,8 +268,9 @@ void NeighborhoodView::put_in_slot(int16_t id, int16_t holder, int slot)
     const int16_t before = o->second.container;
     if (before == holder && (!holder || o->second.container_slot == slot)) return;
     m_vm.contain(id, holder, holder ? slot : -1);
-    if (before) update_holder(before);
+    if (before) update_holder(before), face_as_drawn(before);
     if (!holder) return;
+    face_as_drawn(id);
     // "User Placement" (its function table's entry 11): what goes in a
     // counter tells the counter so.
     constexpr size_t kUserPlacement = 11;

@@ -400,10 +400,15 @@ public:
     // Effect Stop/Start (live only): an object's or Sim's effect started or
     // stopped, by name (its "Effects" list's), at a bone of it (its "Object
     // bones" list's, empty for its own place). An empty name stops all on it.
-    std::function<void(int16_t object, bool start, const std::string& effect, const std::string& bone)> effect;
+    // A bubble's picture is one of a strip, and it goes by itself after a while.
+    struct EffectShow {
+        int picture = -1; // which of the strip, -1 for the effect's own
+        int ticks = 0;    // how long it shows, 0 until it's stopped
+    };
+    std::function<void(int16_t object, bool start, const std::string& effect, const std::string& bone, const EffectShow& show)> effect;
     // Play / Stop Sound Event (live only): a sound event started or stopped
-    // by name (its "Sound ID Table" entry) on the object running the script.
-    std::function<void(int16_t object, bool start, const std::string& sound)> sound;
+    // by name (its "Sound ID Table" entry) on an object, by the one whose script it is.
+    std::function<void(int16_t object, bool start, const std::string& sound, int16_t by)> sound;
     // Change Outfit (live only): a Sim puts on one of its outfits, by the
     // scripts' outfit number (0 everyday, 1 naked, 2 swimwear, 3 athletic, ...).
     std::function<void(int16_t sim, int16_t outfit)> outfit;

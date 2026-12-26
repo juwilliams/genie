@@ -604,6 +604,14 @@ ModelMaterial ModelLibrary::material(const std::string& name, uint32_t group)
 std::optional<ModelMaterial> ModelLibrary::shared_material(const std::string& name)
 {
     std::string stripped = sg::strip_name_prefix(name);
+    if (const std::string live = lower(stripped); m_live_materials.contains(live)) {
+        ModelMaterial out;
+        out.texture = std::string(kLivePicture) + live;
+        out.lighting = false;
+        out.filter = ModelMaterial::Filter::Bilinear;
+        out.clamp_uv = true;
+        return out;
+    }
     if (!ends_with(lower(stripped), "_txmt")) stripped += "_txmt";
     if (!m_resources.find(key_from_name(stripped, group_ids::Scenegraph, type_ids::ScenegraphTxmt))) return std::nullopt;
     // (For surfaces built here, walls and floors and their edges, whose
@@ -616,6 +624,12 @@ std::optional<ModelMaterial> ModelLibrary::shared_material(const std::string& na
 bool ModelLibrary::load_texture(const std::string& txtr_name, std::vector<uint8_t>& rgba, int& w, int& h, std::string& error,
     const DbpfPackage* local) const
 {
+    if (txtr_name.starts_with(kLivePicture)) {
+        w = h = 4;
+        rgba.assign(4 * 4 * 4, 0);
+        for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+        return true;
+    }
     std::optional<std::vector<uint8_t>> data;
     if (local) data = read(key_from_name(txtr_name, sg::kLocalGroup, type_ids::ScenegraphTexture), error, local);
     if (!data) data = m_resources.read(key_from_name(txtr_name, group_ids::Scenegraph, type_ids::ScenegraphTexture), error);

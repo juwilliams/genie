@@ -67,6 +67,13 @@ wrong, and none of them could be seen from one object alone:
 | **A Sim on the lot had no scripts of its own.** | One in front of a dresser couldn't be asked to walk away, so nobody could use it. | Every person object has the PersonGlobals scripts, as its character file says. |
 | **One of the family couldn't be taken off the lot**, not even dead. | The Grim Reaper found the same Sim dead again and again, and made a gravestone each time. | The Sim leaves when the Reaper's scripts take it away. |
 | **Food on a tray in the Sim's hands was looked for like something on the lot.** | Near an upper floor it seemed to be upstairs, and dinner stopped with the tray in hand. | What is in the hand, however deep, needs no walking to. |
+| **An effect was kept by its name alone.** | A stereo's notes came from one speaker only, and its waves from the other's place. | One at each bone a script starts it at, and at that bone. |
+| **Some effects are laid out as the camera sees them** (flags 3): x is towards the camera. | Sound waves hung beside the speakers. Sirens, glows, fires and thought bubbles are made the same way. | Turned to the camera when drawn. |
+| **A Sim's bones had no names for scripts.** | Thought bubbles were at the feet. | Sims without a list of their own have the game's (`hat_grip` is over the head). |
+| **A bubble's picture and time were left out** (Effect Stop/Start, flags 0x20 and 0x80). | It showed the strip's bed for whatever was thought of, and never went. | The picture is in operands 12 to 14, the time in temp 3. |
+| **Stations and channels aren't sounds and materials.** | A stereo was silent and a TV showed a sheet of its adverts. | `SoundSystem` plays a station's songs, `Broadcasts` a channel's movies. |
+| **A computer was turned round and its desk wasn't.** | The chair in front of it wasn't "at a desk", so no one could use it. | The desk faces the way its computer does. |
+| **A Sim saved in a seat was still "sitting" once the lot opened.** | She used a remote standing with the seated animation. | Out of the seat as the lot opens, if that's where she stands. |
 
 | | First run | Last run |
 |---|---|---|

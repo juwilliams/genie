@@ -312,8 +312,119 @@ void SoundSystem::start_next_track()
     m_pending = std::async(std::launch::async, decode_track, t.package, t.key);
 }
 
+int SoundSystem::play_station(const std::string& name, float volume, float pan)
+{
+    // "stereo_hiphop" is the list named Hip Hop, "stereo_rnb" is R&B.
+    const auto plain = [](std::string_view s) {
+        std::string out;
+        for (const char c : s) {
+            if (c == '&') out += 'n';
+            else if (std::isalnum(static_cast<unsigned char>(c))) out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return out;
+    };
+    const std::string wanted = plain(name);
+    if (!wanted.starts_with("stereo") || !m_mixer.is_open()) return 0;
+    for (const MusicList& l : music_lists()) {
+        if (!music_lists::is_station(l.instance) || wanted != "stereo" + plain(l.name)) continue;
+        Station& s = m_stations[l.instance];
+        if (s.songs.empty()) {
+            s.list = l.instance;
+            for (const MusicTrack& t : l.tracks) {
+                if (auto at = m_resources.find(t.key); at && at->package) s.songs.push_back({at->package->path(), t.key});
+            }
+            std::shuffle(s.songs.begin(), s.songs.end(), m_rng);
+            if (s.songs.empty()) return 0;
+        }
+        const int id = m_next_listener--;
+        Station::Listener& mine = s.listeners[id];
+        mine.volume = volume, mine.pan = pan;
+        double at = 0;
+        bool on = false;
+        for (const auto& [other, listener] : s.listeners) {
+            if (other == id || !m_mixer.playing(listener.voice)) continue;
+            at = m_mixer.position(listener.voice);
+            on = true;
+        }
+        if (on && s.sound) mine.voice = m_mixer.play(s.sound, AudioMixer::Bus::Music, volume * station_level(), false, pan, 1.0f, at);
+        else if (!s.pending.valid()) next_song(s);
+        log::debug("Station {}: playing for {} (listener {})", l.name, s.listeners.size(), id);
+        return id;
+    }
+    return 0;
+}
+
+void SoundSystem::next_song(Station& s)
+{
+    s.sound.reset();
+    for (size_t tried = 0; tried < s.songs.size(); ++tried) {
+        const Track t = s.songs[s.next++ % s.songs.size()];
+        if (m_filter && !m_filter(s.list, t.key)) continue;
+        s.song = t.key;
+        s.pending = std::async(std::launch::async, decode_track, t.package, t.key);
+        return;
+    }
+}
+
+void SoundSystem::update_stations()
+{
+    for (auto& [list, s] : m_stations) {
+        if (s.pending.valid()) {
+            if (s.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+            s.sound = s.pending.get();
+            if (!s.sound) {
+                if (!s.listeners.empty() && ++s.failed < static_cast<int>(s.songs.size())) next_song(s);
+                continue;
+            }
+            s.failed = 0;
+            for (auto& [id, l] : s.listeners) l.voice = m_mixer.play(s.sound, AudioMixer::Bus::Music, l.volume * station_level(), false, l.pan);
+            continue;
+        }
+        if (s.listeners.empty()) {
+            s.sound.reset();
+            continue;
+        }
+        const bool allowed = !m_filter || m_filter(list, s.song);
+        const bool on = std::any_of(s.listeners.begin(), s.listeners.end(), [&](const auto& l) { return m_mixer.playing(l.second.voice); });
+        if (on && allowed) {
+            for (auto& [id, l] : s.listeners) m_mixer.set_voice_volume(l.voice, l.volume * station_level(), l.pan);
+        } else if (s.sound) {
+            // Over, or turned off on the Audio page: on to the next.
+            for (auto& [id, l] : s.listeners) m_mixer.stop(l.voice, 0.5f);
+            next_song(s);
+        }
+    }
+}
+
+void SoundSystem::stop_voice(int id, float fade_seconds)
+{
+    if (id >= 0) return m_mixer.stop(id, fade_seconds);
+    for (auto& [list, s] : m_stations) {
+        const auto l = s.listeners.find(id);
+        if (l == s.listeners.end()) continue;
+        m_mixer.stop(l->second.voice, fade_seconds);
+        s.listeners.erase(l);
+        return;
+    }
+}
+
+bool SoundSystem::voice_playing(int id) const
+{
+    if (id >= 0) return m_mixer.playing(id);
+    return std::any_of(m_stations.begin(), m_stations.end(), [&](const auto& s) { return s.second.listeners.contains(id); });
+}
+
+void SoundSystem::move_voice(int id, float volume, float pan)
+{
+    if (id >= 0) return m_mixer.set_voice_volume(id, volume, pan);
+    for (auto& [list, s] : m_stations) {
+        if (const auto l = s.listeners.find(id); l != s.listeners.end()) l->second.volume = volume, l->second.pan = pan;
+    }
+}
+
 void SoundSystem::update()
 {
+    update_stations();
     // The ambience, for what the camera sees now.
     const auto now = std::chrono::steady_clock::now();
     const double dt = m_last_update == std::chrono::steady_clock::time_point{}

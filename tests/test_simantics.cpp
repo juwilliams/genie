@@ -760,10 +760,53 @@ TEST_CASE("effects are picked by temp 0 when asked, and stopped by the bone they
     fire.private_group = kGroup;
     SimAntics vm(library, [&](int16_t id) -> VmObject* { return id == 1 ? &fire : nullptr; });
     std::vector<std::string> seen;
-    vm.effect = [&](int16_t, bool on, const std::string& name, const std::string& bone) { seen.push_back((on ? "+" : "-") + name + "@" + bone); };
+    vm.effect = [&](int16_t, bool on, const std::string& name, const std::string& bone, const SimAntics::EffectShow&) { seen.push_back((on ? "+" : "-") + name + "@" + bone); };
     fire.temps[0] = 1;
     CHECK(vm.start(0x1000, fire, fire, 1).done);
     CHECK((seen == std::vector<std::string>{"+fireLarge@centre", "-@centre"}));
+}
+
+TEST_CASE("a bubble is over the head, with the picture and the time its script says")
+{
+    const std::vector<uint8_t> start{0, 9, 1, 0, 0, 0, 4, 0, 0, 0, 0xA9, 0, 9, 0, 0, 0}; // on param 1, picture in param 0
+    const auto code = script("Burn", 0x8007, 2, 0, {{0x0070, T, F, start}});
+    const auto list = [](std::initializer_list<std::string_view> entries) {
+        std::vector<uint8_t> d(64, 0);
+        add16(d, 0xFFFD);
+        add16(d, static_cast<uint16_t>(entries.size()));
+        for (std::string_view e : entries) {
+            d.push_back(1); // US English
+            d.insert(d.end(), e.begin(), e.end());
+            d.insert(d.end(), {0, 0});
+        }
+        return d;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code},
+                                            {ResourceKey{type_ids::TextList, kGroup, 0x8F, 0}, list({"fireSmall", "fireLarge", "smoke"})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject fire;
+    fire.id = 1;
+    fire.private_group = kGroup;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* { return id == 1 ? &fire : nullptr; });
+    fire.person = true;
+    SimAntics::EffectShow shown;
+    std::string at;
+    vm.effect = [&](int16_t, bool, const std::string& name, const std::string& bone, const SimAntics::EffectShow& show) {
+        at = name + "@" + bone;
+        shown = show;
+    };
+    fire.temps[0] = 1;
+    fire.temps[3] = 300;
+    const std::vector<int16_t> args{6, 1};
+    CHECK(vm.start(0x1000, fire, fire, 1, args).done);
+    CHECK(at == "fireLarge@hat_grip");
+    CHECK(shown.picture == 6);
+    CHECK(shown.ticks == 300);
 }
 
 TEST_CASE("a lot's scripts stop when it's left, and go on when they're put back")

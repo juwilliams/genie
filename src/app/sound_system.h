@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -54,6 +55,16 @@ public:
     const std::vector<uint32_t>& named_events(const std::string& name);
     SoundLibrary& library() { return m_library; }
 
+    // A stereo's station, by its sound's name ("stereo_salsa": the Salsa
+    // songs), one song after another till it's stopped. Stereos on the same
+    // station play the same song together. Returns an id below 0, or 0 if
+    // the name is no station's or none of its songs may play.
+    int play_station(const std::string& name, float volume = 1.0f, float pan = 0.0f);
+    // A voice that play_* returned, a station's among them.
+    void stop_voice(int id, float fade_seconds = 0.0f);
+    bool voice_playing(int id) const;
+    void move_voice(int id, float volume, float pan);
+
     // What the camera hears, for the ambience; Where::None silences it.
     void set_ambience(const AmbienceScene& scene) { m_scene = scene; }
     AmbiencePlayer& ambience() { return m_ambience; }
@@ -81,6 +92,24 @@ private:
         std::filesystem::path package;
         ResourceKey key;
     };
+    struct Station {
+        uint32_t list = 0;
+        std::vector<Track> songs; // in the order they play, some turned off maybe
+        size_t next = 0;
+        ResourceKey song{};                         // the one on
+        std::shared_ptr<const PcmSound> sound;      // it, decoded
+        std::future<std::shared_ptr<const PcmSound>> pending;
+        int failed = 0; // songs in a row that wouldn't decode
+        struct Listener {
+            int voice = 0;
+            float volume = 1, pan = 0;
+        };
+        std::map<int, Listener> listeners; // by the id play_station gave
+    };
+    void next_song(Station& s);
+    void update_stations();
+    // The screens' own music (Buy mode's) plays instead of the lot's stereos.
+    float station_level() const { return m_music == Music::None ? 1.0f : 0.0f; }
     std::shared_ptr<const PcmSound> load(const ResourceKey& key);
     std::vector<Track> tracks_for(Music music);
     void rebuild_playlist();
@@ -97,6 +126,9 @@ private:
     std::list<std::pair<ResourceKey, std::shared_ptr<const PcmSound>>> m_lru;
     std::unordered_map<ResourceKey, decltype(m_lru)::iterator, ResourceKeyHash> m_cache;
     size_t m_cache_bytes = 0;
+
+    std::map<uint32_t, Station> m_stations; // by list
+    int m_next_listener = -1;
 
     Music m_music = Music::None;
     std::vector<Track> m_playlist;
