@@ -74,6 +74,11 @@ wrong, and none of them could be seen from one object alone:
 | **Stations and channels aren't sounds and materials.** | A stereo was silent and a TV showed a sheet of its adverts. | `SoundSystem` plays a station's songs, `Broadcasts` a channel's movies. |
 | **A computer was turned round and its desk wasn't.** | The chair in front of it wasn't "at a desk", so no one could use it. | The desk faces the way its computer does. |
 | **A Sim saved in a seat was still "sitting" once the lot opened.** | She used a remote standing with the seated animation. | Out of the seat as the lot opens, if that's where she stands. |
+| **An overlay that gave way only said "ended" (9999).** | A dance stopped after its first move; idles and mimes too. | It says 9997 first, which is where scripts start the next. |
+| **What a script gives the object it makes was lost** (Create Object, flag 0x10). | A dance didn't know whose it was and took itself away. | Temp 0 is its main script's first parameter. |
+| **Dialogs were answered for the player.** | Find A Job gave no sign of anything. | OK, Yes/No and three-button dialogs are asked on screen, and the script waits. |
+| **Outfits weren't counted, and uniforms weren't worn.** | Change Into only turned the Sim round. | Generic Sims Call 32 counts them; Change Outfit takes an outfit object's clothes. |
+| **An effect whose animation was cut short never stopped.** | A smashed dollhouse's debris flew for good. | It ends when the animation would have stopped it. |
 
 | | First run | Last run |
 |---|---|---|

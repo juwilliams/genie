@@ -521,6 +521,11 @@ bool Application::hud_event(const SDL_Event& ev)
             else if (ev.key.key == SDLK_ESCAPE) m_live_hud->food_dialog()->cancel();
             return true;
         }
+        if (m_live_hud->question_open()) {
+            if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) m_live_hud->question_dialog().accept();
+            else if (ev.key.key == SDLK_ESCAPE) m_live_hud->question_dialog().cancel();
+            return true;
+        }
         // The control panel's shortcuts: the modes, Story Mode, Options, snapshots.
         std::optional<LiveHud::Key> key;
         switch (ev.key.key) {
@@ -941,6 +946,12 @@ void Application::render()
                 if (request && !food->is_open()) food->open(FoodOrder::opening(request->have, request->unit_cost, request->delivery, request->room));
                 else if (!request && food->is_open()) food->close();
             }
+            // Anything else a script asks.
+            QuestionDialog& ask = m_live_hud->question_dialog();
+            if (const auto answer = ask.take_answer()) m_hood_view->answer_question(*answer);
+            const auto question = m_hood_view->question();
+            if (question && !ask.is_open()) ask.open(*question);
+            else if (!question && ask.is_open()) ask.close();
             m_live_hud->draw(uw, uh);
         }
         if (panels) {

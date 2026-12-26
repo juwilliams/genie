@@ -79,6 +79,22 @@ std::string NeighborhoodView::notice_name(int16_t object, bool full)
     return {};
 }
 
+static std::string clock_hour(int hour)
+{
+    const int h = ((hour % 24) + 24) % 24;
+    return std::format("{} {}", h % 12 ? h % 12 : 12, h < 12 ? "AM" : "PM");
+}
+
+static std::string work_days(uint16_t flags)
+{
+    static constexpr const char* kDays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    std::string out;
+    for (size_t i = 0; i < std::size(kDays); ++i) {
+        if (flags >> i & 1) out += (out.empty() ? "" : ", ") + std::string(kDays[i]);
+    }
+    return out;
+}
+
 std::string NeighborhoodView::offered_name(const SimAntics::ActionString& a, int16_t me)
 {
     if (a.name.find('$') == std::string::npos) return a.name;
@@ -146,6 +162,15 @@ std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& 
         else if (is("Param")) { if (auto v = value(n.args, arg)) text = std::to_string(*v); }
         else if (is("NameLocal")) { if (auto v = value(n.locals, arg)) text = notice_name(*v); }
         else if (is("NeighborLocal")) { if (auto v = value(n.locals, arg)) text = neighbor_name(*v); }
+        else if (is("TimeLocal")) { if (auto v = value(n.locals, arg)) text = clock_hour(*v); }
+        else if (is("DayFlags")) { if (auto v = value(n.locals, arg)) text = work_days(static_cast<uint16_t>(*v)); }
+        else if (is("JobTitle")) {
+            // An entry of a career's titles (its table 0x93): which one is in
+            // a local, and the career's object in another.
+            const auto entry = value(n.locals, arg), job = value(n.locals, numbers.size() > 1 ? numbers[1] : 0);
+            const auto career = job ? m_vm_objects.find(*job) : m_vm_objects.end();
+            if (entry && career != m_vm_objects.end()) text = text_entry(career->second.private_group, 0x93, static_cast<uint16_t>(*entry));
+        }
         else if (is("CatalogLocal")) {
             if (auto v = value(n.locals, arg)) {
                 if (const ObjectDefinition* def = m_definitions.find(static_cast<uint32_t>(static_cast<uint16_t>(*v)))) text = def->name;
@@ -160,7 +185,51 @@ std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& 
         }
         i = end;
     }
-    return out;
+    // Lines end with a return and a line feed, or with a return alone (the
+    // job offer's: hours, days and pay each on its own).
+    std::string lines;
+    for (size_t k = 0; k < out.size(); ++k) {
+        if (out[k] != '\r') lines += out[k];
+        else if (k + 1 == out.size() || out[k + 1] != '\n') lines += '\n';
+    }
+    return lines;
+}
+
+std::optional<Question> NeighborhoodView::question()
+{
+    if (m_selected < 0) return std::nullopt;
+    for (const Walker& w : m_walkers) {
+        if (!w.activity || !w.activity->thread || w.activity->thread->done) continue;
+        const SimAntics::Wait& wait = w.activity->thread->wait;
+        if (wait.kind != SimAntics::WaitKind::Question || !wait.question) continue;
+        SimAntics::Notification n = *wait.question;
+        const auto filled = [&](const std::string& text) {
+            n.text = text;
+            return fill_notice_tokens(n);
+        };
+        Question q;
+        q.message = filled(wait.question->text);
+        q.title = filled(wait.title);
+        for (const std::string& b : wait.buttons) q.buttons.push_back(filled(b));
+        return q;
+    }
+    return std::nullopt;
+}
+
+void NeighborhoodView::answer_question(int button)
+{
+    for (Walker& w : m_walkers) {
+        if (!w.activity || !w.activity->thread || w.activity->thread->done) continue;
+        SimAntics::Thread& t = *w.activity->thread;
+        if (t.wait.kind != SimAntics::WaitKind::Question) continue;
+        const auto asked = question();
+        if (asked && button >= 0 && static_cast<size_t>(button) < asked->buttons.size()) {
+            log::info("{} asked \"{}\": {}", w.activity->name, asked->message, asked->buttons[static_cast<size_t>(button)]);
+        }
+        m_vm.answer_question(t, button);
+        follow_script(w);
+        return;
+    }
 }
 
 int NeighborhoodView::script_notice(const SimAntics::Notification& n)

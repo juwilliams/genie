@@ -631,6 +631,135 @@ TEST_CASE("the food dialog waits for the player, and its answer is the units in 
     CHECK(!cancelled.result);
 }
 
+namespace {
+std::vector<uint8_t> english_strings(std::initializer_list<const char*> texts)
+{
+    std::vector<uint8_t> out(64, 0);
+    add16(out, 0xFFFD);
+    add16(out, static_cast<uint16_t>(texts.size()));
+    for (const char* s : texts) {
+        out.push_back(1);
+        out.insert(out.end(), s, s + std::strlen(s) + 1);
+        out.push_back(0);
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("a Dialog's question waits for the player: Yes is true, No and Cancel are false with their number")
+{
+    std::vector<uint8_t> job(16, 0);
+    job[2] = 1; // the message, its buttons (3, 4, 0) and title (6), 1-based
+    job[3] = 2;
+    job[4] = 3;
+    job[0] = 4;
+    job[5] = 2; // Yes, No, Cancel
+    job[6] = 5;
+    const auto code = script("Offer", 0x8007, 0, 0, {{0x0024, T, F, job}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code},
+            {ResourceKey{type_ids::TextList, kGroup, 0x12D, 0}, english_strings({"Want it?", "Take Job", "Look Again", "End Search", "Job Finder"})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, computer;
+    me.id = 1;
+    computer.id = 2;
+    computer.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &computer}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    vm.asks_player = [](int16_t sim) { return sim == 1; };
+    for (int button = 0; button < 3; ++button) {
+        auto offered = vm.start(0x1000, me, computer, 2);
+        CHECK(!offered.done);
+        CHECK(offered.wait.kind == SimAntics::WaitKind::Question);
+        CHECK(offered.wait.question && offered.wait.question->text == "Want it?");
+        CHECK(offered.wait.title == "Job Finder");
+        CHECK(offered.wait.buttons == (std::vector<std::string>{"Take Job", "Look Again", "End Search"}));
+        me.temps[0] = 9;
+        vm.answer_question(offered, button);
+        CHECK(offered.done);
+        CHECK(offered.result == (button == 0));
+        if (button > 0) CHECK(me.temps[0] == button - 1);
+    }
+}
+
+TEST_CASE("an overlay that ran out tells its script it gives way, then that it ended")
+{
+    // The dance's: 9997 is where the next move is started; both here are
+    // kept, the first in temp 0 and the last in temp 1.
+    std::vector<uint8_t> dance(16, 0);
+    dance[4] = 0x01; // its events' script, 0x1001
+    dance[5] = 0x10;
+    dance[6] = 0x03; // the Sim: my object id
+    dance[7] = 11;
+    dance[9] = 0x81;
+    const auto code = script("Dance", 0x8007, 0, 0, {{0x006B, T, F, dance}});
+    const auto heard = script("Heard", 0x8007, 5, 0,
+        {{0x0002, 1, F, {0, 0, 1, 0, 0, 5, 8, 8}}, {0x0002, T, F, {1, 0, 0, 0, 0, 5, 8, 9}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code},
+                                                    {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, heard},
+                                                    {ResourceKey{type_ids::TextList, kGroup, 0x81, 0}, english_strings({"a-soloDance"})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, stereo;
+    me.id = 1;
+    me.person = true;
+    me.data.assign(20, 0);
+    me.data[11] = 1;
+    stereo.id = 2;
+    stereo.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &stereo}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    std::string laid;
+    vm.overlay = [&](int16_t, const SimAntics::SimOverlay& o) { laid = o.animation; };
+    CHECK(vm.start(0x1000, me, stereo, 2).done);
+    CHECK(laid == "a-soloDance");
+    vm.overlay_ran_out(1, "a-solodance");
+    CHECK(me.temps[0] == 9997);
+    CHECK(me.temps[1] == 9999);
+}
+
+TEST_CASE("operator 21 copies both halves of a GUID")
+{
+    // My person data 89 and 90 (the career) from the stack object's definition 14 and 15.
+    const auto code = script("Hire", 0x8007, 0, 0, {{0x0002, T, F, {89, 0, 14, 0, 0, 21, 18, 21}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, career;
+    me.id = 1;
+    me.person_data.assign(100, 0);
+    career.id = 2;
+    career.private_group = kGroup;
+    career.definition[14] = 0x1234;
+    career.definition[15] = 0x5678;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &career}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    CHECK(vm.start(0x1000, me, career, 2).done);
+    CHECK(me.person_data[89] == 0x1234);
+    CHECK(me.person_data[90] == 0x5678);
+}
+
 TEST_CASE("a second pile of ashes isn't made where one lies, unless the thing says it shares its place")
 {
     constexpr uint32_t kAshes = 0x6E3C6330;

@@ -592,13 +592,19 @@ void SimAntics::overlay_ran_out(int16_t sim, const std::string& animation)
 
 void SimAntics::end_overlay(VmObject& sim, const OverlayEvents& o, bool stopped)
 {
-    // The overlay's script hears event 9999 (the global constants' "ended",
-    // 0x124 #2), with its fifth parameter 1: stopped rather than run out
-    // (the scripts start their next overlay only when it's 0). Run at once,
-    // on a scratch thread, as the animations' own events are.
+    // The overlay's script hears event 9997, that it's giving way (where
+    // idles, dances and mimes start their next), and then 9999, "ended" (the
+    // global constants' 0x124 #0 and #2). The fifth parameter is 1 when it
+    // was stopped rather than run out: they start another only when it's 0.
+    // Run at once, on a scratch thread, as the animations' own events are.
+    for (const int16_t event : {int16_t{9997}, int16_t{9999}}) overlay_event(sim, o, event, stopped);
+}
+
+void SimAntics::overlay_event(VmObject& sim, const OverlayEvents& o, int16_t event, bool stopped)
+{
     if (!m_objects(o.stack_object)) return; // (gone since: another lot)
     std::vector<Frame> stack;
-    if (!push(stack, o.tree, o.private_group, o.semi_group, o.stack_object, {9999, 0, 0, 0, static_cast<int16_t>(stopped ? 1 : 0)})) return;
+    if (!push(stack, o.tree, o.private_group, o.semi_group, o.stack_object, {event, 0, 0, 0, static_cast<int16_t>(stopped ? 1 : 0)})) return;
     Thread scratch;
     scratch.me = sim.id;
     Thread* const outer = m_thread;
@@ -761,7 +767,9 @@ void SimAntics::run_object_threads(int ticks, const std::function<void(int16_t o
         const auto& functions = m_library.functions(o->private_group, o->definition_instance);
         if (functions.size() <= kMain || !functions[kMain].second) continue;
         m_main_starting = id;
-        Thread t = start(functions[kMain].second, *o, *o, id);
+        std::vector<int16_t> args;
+        if (const auto given = m_main_args.extract(id)) args.push_back(given.mapped());
+        Thread t = start(functions[kMain].second, *o, *o, id, args);
         m_main_starting = 0;
         if (!t.done) object_threads.emplace(id, std::move(t));
         else if (!t.error.empty() && trace) trace(std::format("main of {} stopped: {}", id, t.error));
@@ -830,6 +838,15 @@ void SimAntics::put_lot_run(LotRun run)
     m_left_inside = std::move(run.left_inside);
     m_overlay_events = std::move(run.overlay_events);
     m_temp_tokens = std::move(run.temp_tokens);
+}
+
+void SimAntics::answer_question(Thread& t, int button)
+{
+    if (t.wait.kind != WaitKind::Question) return;
+    if (VmObject* me = m_objects(t.me); me && t.wait.answer_temp >= 0 && button > 0) {
+        put(me->temps, t.wait.answer_temp, static_cast<int16_t>(button - 1));
+    }
+    finish_wait(t, button == 0);
 }
 
 void SimAntics::finish_removals()
@@ -1558,6 +1575,15 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         case 18: return store(l | r);
         case 19: return store(l ^ r);
         case 20: return store(std::abs(r));
+        case 21: {
+            // Two halves at once, a GUID as a rule: the job a Sim takes gets
+            // the career object's.
+            const auto high = get(rhs_source, rhs_index + 1, f, me);
+            if (!high) return Step::Unknown;
+            const Step s = store(r);
+            if (s != Step::True) return s;
+            return set(lhs_source, lhs_index + 1, *high, f, me) ? Step::True : unknown("can't write a GUID's high half");
+        }
         default: return unknown(std::format("expression operator {} not supported yet", op));
         }
     }
@@ -1932,6 +1958,14 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             me.temps[0] = static_cast<int16_t>(community_lot_count());
             return Step::True;
         }
+        // 32, Get Outfits Information: how many the Sim in temp 3 (0: the
+        // whole family's wardrobe) has of the kind in temp 0, into temp 1.
+        if (ins.operands[0] == 32 && outfit_count && me.temps[3] > 0) {
+            if (const auto n = outfit_count(me.temps[3], me.temps[0])) {
+                me.temps[1] = static_cast<int16_t>(*n);
+                return Step::True;
+            }
+        }
         if (ins.operands[0] == 40 && lot_transition) return lot_transition(me.id, me.temps[0]) ? Step::True : Step::False;
         if (ins.operands[0] == 35 && lot_zoning) { // Get Zoning Type: of the lot in temp 0, into temp 1
             me.temps[1] = 0;
@@ -2185,6 +2219,9 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             f.stack_object = before;
             return Step::False;
         }
+        // Flag 0x10: its main starts with my temp 0 as its parameter (a
+        // stereo's dance is told whose it is, and goes away when it's nobody's).
+        if (ins.operands[5] & 0x10) m_main_args[*id] = me.temps[0];
         start_made(*id);
         return Step::True;
     }
@@ -2519,12 +2556,17 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     case 0x79: { // Change Outfit
         // Operands: where the outfit's number is (1-3: a source and its
         // index, often the Sim's person data 8, the outfit it's to wear) and
-        // the Sim (9-11). The rest picks among a GUID's outfits (shopping,
-        // planning), which isn't done.
+        // the Sim (9-11). The clothes may be an outfit object's, a job's
+        // uniform: its GUID is in temps 0 and 1 (flag 0x40 of operand 0) or
+        // in operands 4-7 (flag 2). The rest picks among a kind's outfits
+        // (shopping, planning), which isn't done.
         if (m_mode != Mode::Live || !outfit) return Step::True;
         const auto value = get(ins.operands[1], static_cast<int16_t>(ins.operand16(2)), f, me);
         const auto sim = get(ins.operands[9], static_cast<int16_t>(ins.operand16(10)), f, me);
-        if (value && sim && *sim > 0) outfit(*sim, *value);
+        uint32_t uniform = 0;
+        if (ins.operands[0] & 0x40) uniform = static_cast<uint32_t>(static_cast<uint16_t>(me.temps[1])) << 16 | static_cast<uint16_t>(me.temps[0]);
+        else if (ins.operands[0] & 0x02) uniform = static_cast<uint32_t>(ins.operand16(6)) << 16 | ins.operand16(4);
+        if (value && sim && *sim > 0) outfit(*sim, *value, uniform);
         return Step::True;
     }
     case 0x17: { // Play / Stop Sound Event
@@ -2659,7 +2701,42 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (n.kind == Notification::Kind::Show) put(me.temps, temp, static_cast<int16_t>(id));
             return Step::True;
         }
-        if (ins.operands[5] == 2) put(me.temps, (ins.operands[7] >> 4) & 7, int16_t{0}); // a three-way choice: the first
+        if (const uint8_t kind = ins.operands[5]; kind <= 2) {
+            // A message with an OK (0), Yes and No (1) or Yes, No and Cancel
+            // (2). Operands: the message as above, what the buttons say (3,
+            // 4 and 0) and the title (6), all by number from 1. True for Yes;
+            // of three, No leaves 0 in a temp (byte 7, bits 4-6), Cancel 1.
+            const int temp = (ins.operands[7] >> 4) & 7;
+            if (kind == 2) put(me.temps, temp, int16_t{0});
+            // Where there's nobody to ask, the first is taken.
+            if (!asks_player || !asks_player(me.id)) return stand_in(ins.opcode, Step::True);
+            const uint8_t flags = ins.operands[8];
+            const uint32_t group = (flags & 0x01) ? f.semi_group : (flags & 0x40) ? group_ids::GlobalBehavior : f.private_group;
+            const auto text = [&](int number, const char* otherwise) {
+                std::string s = number > 0 ? m_library.text(group, 0x12D, static_cast<uint16_t>(number - 1)) : std::string{};
+                return s.empty() ? std::string(otherwise) : s;
+            };
+            int message = ins.version > 0 ? ins.operand16(13) : ins.operands[2];
+            if (message <= 0 && (flags & 0x02)) message = me.temps[0] + 1;
+            Notification n;
+            n.text = text(message, "");
+            if (n.text.empty()) return stand_in(ins.opcode, Step::True);
+            n.me = me.id;
+            n.stack_object = f.stack_object;
+            n.private_group = f.private_group;
+            n.semi_group = f.semi_group;
+            n.locals = f.locals;
+            n.args = f.args;
+            n.temps = me.temps;
+            Wait w;
+            w.kind = WaitKind::Question;
+            w.question = std::make_shared<const Notification>(std::move(n));
+            w.title = text(ins.operands[6], "");
+            if (kind == 0) w.buttons = {text(ins.operands[3], "OK")};
+            else w.buttons = {text(ins.operands[3], "Yes"), text(ins.operands[4], "No")};
+            if (kind == 2) w.buttons.push_back(text(ins.operands[0], "Cancel")), w.answer_temp = temp;
+            return wait(w);
+        }
         if (ins.operands[5] == 0x0E) {
             // The food selection dialog (a shop's groceries): four locals
             // from the one operand 6 names, the food the family has and
