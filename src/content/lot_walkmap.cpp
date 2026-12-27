@@ -1,8 +1,10 @@
 #include "content/lot_walkmap.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <queue>
+#include <string>
 #include <unordered_map>
 
 namespace genie {
@@ -46,6 +48,13 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
         }
     }
 
+    // (A door's frame stands a little into the tile from either side.)
+    constexpr float kFrame = 0.12f;
+    std::set<std::tuple<int, int, int>> diagonal_doors; // the tiles they stand on
+    for (const Passage& d : passages) {
+        if (d.x1 == d.x0 && d.y1 == d.y0) diagonal_doors.insert({level_at(d.x0 + 0.5f, d.y0 + 0.5f, d.z), d.x0, d.y0});
+    }
+
     // Walls and fences.
     std::unordered_map<int32_t, const WallGraph::Position*> at;
     for (const auto& p : arch.wall_graph.positions) at[p.id] = &p;
@@ -63,20 +72,26 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
         } else if (y0 == y1) {
             for (int x = std::min(x0, x1); x < std::max(x0, x1); ++x) m_walls.insert({level, 1, x, y0});
         } else {
-            // A diagonal wall splits the tiles it crosses: nobody stands there.
+            // A diagonal wall splits the tiles it crosses: nobody stands
+            // there, but for the one a door stands on, gone through by its middle.
             const int steps = std::abs(x1 - x0);
             const int sx = x1 > x0 ? 1 : -1, sy = y1 > y0 ? 1 : -1;
             for (int s = 0; s < steps; ++s) {
                 const int tx = x0 + s * sx - (sx < 0 ? 1 : 0), ty = y0 + s * sy - (sy < 0 ? 1 : 0);
-                if (tx >= 0 && tx < m_width && ty >= 0 && ty < m_height) m_walkable[index(level, tx, ty)] = 0;
+                const float ax = static_cast<float>(x0 + s * sx), ay = static_cast<float>(y0 + s * sy);
+                const float dx = static_cast<float>(sx), dy = static_cast<float>(sy);
+                if (diagonal_doors.contains({level, tx, ty})) {
+                    add_wall(level, {ax, ay}, {ax + dx * kFrame, ay + dy * kFrame});
+                    add_wall(level, {ax + dx * (1 - kFrame), ay + dy * (1 - kFrame)}, {ax + dx, ay + dy});
+                    continue;
+                }
+                if (tx >= 0 && tx < m_width && ty >= 0 && ty < m_height) m_walkable[index(level, tx, ty)] = Blocked;
+                add_wall(level, {ax, ay}, {ax + dx, ay + dy});
             }
-            add_wall(level, {static_cast<float>(x0), static_cast<float>(y0)}, {static_cast<float>(x1), static_cast<float>(y1)});
         }
     }
     for (const Passage& d : passages) {
         const int level = level_at(d.x0 + 0.5f, d.y0 + 0.5f, d.z);
-        // (Its frame stands a little into the tile from either side.)
-        constexpr float kFrame = 0.12f;
         const auto open = [&](int along, int x, int y) {
             if (!m_walls.erase({level, along, x, y})) return;
             const float fx = static_cast<float>(x), fy = static_cast<float>(y);
@@ -96,8 +111,11 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
     for (const Footprint& f : objects) {
         const int level = level_at(f.transform[12], f.transform[13], f.transform[14]);
         for (const auto& t : covered_tiles(f)) {
-            if (t[0] >= 0 && t[0] < m_width && t[1] >= 0 && t[1] < m_height) m_walkable[index(level, t[0], t[1])] = 0;
+            if (t[0] < 0 || t[0] >= m_width || t[1] < 0 || t[1] >= m_height) continue;
+            uint8_t& tile = m_walkable[index(level, t[0], t[1])];
+            tile = f.walked_over && tile != Blocked ? WalkedOver : Blocked;
         }
+        if (f.walked_over) continue;
         const float* m = f.transform;
         const auto to_lot = [&](float x, float y) { return Point{m[0] * x + m[4] * y + m[12], m[1] * x + m[5] * y + m[13]}; };
         add_obstacle(level, {{to_lot(f.min[0], f.min[1]), to_lot(f.max[0], f.min[1]), to_lot(f.max[0], f.max[1]), to_lot(f.min[0], f.max[1])}, 4});
@@ -270,6 +288,32 @@ std::vector<std::array<int, 2>> LotWalkMap::covered_tiles(const Footprint& f)
     return out;
 }
 
+bool LotWalkMap::walked_over(std::string_view model)
+{
+    constexpr std::string_view kFlower = "flower";
+    return model.size() >= kFlower.size() && std::equal(kFlower.begin(), kFlower.end(), model.begin(), [](char a, char b) {
+        return a == static_cast<char>(std::tolower(static_cast<unsigned char>(b)));
+    });
+}
+
+void LotWalkMap::add_passages(std::vector<Passage>& out, std::string_view model, float x, float y, float z, float yaw)
+{
+    std::string name(model);
+    std::ranges::transform(name, name.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    const bool diagonal = name.find("diagonal") != std::string::npos;
+    const float s = std::sin(yaw), c = std::cos(yaw);
+    const auto tile = [](float v) { return static_cast<int>(std::floor(v)); };
+    // It joins the tile it stands on to the one across its wall; a two-tile
+    // one reaches a tile along its +x. The diagonal ones are turned squarely
+    // too, the model itself standing from corner to corner: the second tile
+    // is the one along +x and +y.
+    for (int k = 0; k <= (name.find("twotile") != std::string::npos ? 1 : 0); ++k) {
+        const float hx = x + k * (diagonal ? c - s : c), hy = y + k * (diagonal ? s + c : s);
+        if (diagonal) out.push_back({z, tile(hx), tile(hy), tile(hx), tile(hy)});
+        else out.push_back({z, tile(hx), tile(hy), tile(hx + s), tile(hy - c)});
+    }
+}
+
 bool LotWalkMap::walkable(int level, int x, int y) const
 {
     if (level < 0 || level >= m_levels || x < 0 || x >= m_width || y < 0 || y >= m_height) return false;
@@ -338,6 +382,7 @@ bool LotWalkMap::clear_line(int level, Point a, Point b) const
         const int ny = static_cast<int>(std::floor(at[1]));
         if (nx == tx && ny == ty) continue;
         if (std::abs(nx - tx) > 1 || std::abs(ny - ty) > 1 || !can_step(level, tx, ty, nx - tx, ny - ty)) return false;
+        if (m_walkable[index(level, nx, ny)] == WalkedOver) return false; // no short cuts through the flowers
         tx = nx;
         ty = ny;
     }
@@ -417,7 +462,9 @@ std::vector<LotWalkMap::Waypoint> LotWalkMap::find_path(int from_level, Point fr
                 float room = kBody;
                 for (const float t : {0.25f, 0.5f, 0.75f, 1.0f}) room = std::min(room, clearance(l, {cx + fx * t, cy + fy * t}));
                 const float tight = (kBody - room) / kBody * kSqueeze;
-                relax(index(l, x + dx, y + dy), (dx != 0 && dy != 0 ? kDiagonalCost : 1.0f) + tight, -1);
+                constexpr float kFlowers = 3.0f;
+                const size_t next = index(l, x + dx, y + dy);
+                relax(next, (dx != 0 && dy != 0 ? kDiagonalCost : 1.0f) + tight + (m_walkable[next] == WalkedOver ? kFlowers : 0.0f), -1);
             }
         }
         auto [lo, hi] = links.equal_range(cur);

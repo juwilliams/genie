@@ -70,6 +70,8 @@ LaunchOptions parse_command_line(int argc, char** argv)
             const std::string part = argv[++i];
             opts.sweep_part = std::max(1, std::atoi(part.c_str()));
             if (const auto slash = part.find('/'); slash != std::string::npos) opts.sweep_parts = std::max(1, std::atoi(part.c_str() + slash + 1));
+        } else if (arg == "--sweep-from" && i + 1 < argc) {
+            opts.sweep_from = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--sweep-only" && i + 1 < argc) {
             opts.sweep_only = argv[++i];
         } else if (arg == "--sweep-as" && i + 1 < argc) {
@@ -386,6 +388,7 @@ bool Application::init(const LaunchOptions& options)
                                                : NeighborhoodView::SweepOver::Lot;
             sweep.part = options.sweep_part;
             sweep.parts = options.sweep_parts;
+            sweep.from = options.sweep_from;
             sweep.only = options.sweep_only;
             sweep.as = options.sweep_as;
             m_hood_view->start_sweep(std::move(sweep));

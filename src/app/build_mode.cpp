@@ -778,6 +778,7 @@ void NeighborhoodView::replay_object_step(const BuildStep& step, bool undo)
         LotWalkMap::Footprint f;
         f.min[0] = (*fp->second)[0], f.min[1] = (*fp->second)[1], f.max[0] = (*fp->second)[2], f.max[1] = (*fp->second)[3];
         std::copy(p.local.m, p.local.m + 16, f.transform);
+        f.walked_over = LotWalkMap::walked_over(p.resource);
         return f;
     };
     auto drop_footprint = [&]() {
@@ -1530,7 +1531,7 @@ bool NeighborhoodView::opening_ok(const BuyHeld& h, std::string& why) const
         const float oyaw = o.yaw;
         const int obx = static_cast<int>(std::lround(std::sin(oyaw))), oby = static_cast<int>(std::lround(-std::cos(oyaw)));
         const int oax = static_cast<int>(std::lround(std::cos(oyaw))), oay = static_cast<int>(std::lround(std::sin(oyaw)));
-        if (std::abs(std::abs(std::sin(oyaw)) - std::abs(std::cos(oyaw))) < 0.2f) continue; // diagonal
+        if (lower_name(o.resource).find("diagonal") != std::string::npos) continue; // in a diagonal wall
         if (std::abs(o.z - h.z) > 1.0f) continue;
         for (int k = 0; k <= (two_tile(o.resource) ? 1 : 0); ++k) {
             const int tx = static_cast<int>(std::floor(o.x)) + k * oax, ty = static_cast<int>(std::floor(o.y)) + k * oay;
@@ -1916,12 +1917,7 @@ void NeighborhoodView::sync_openings()
     auto doorways_of = [&](const OpeningSpot& o) {
         std::vector<LotWalkMap::Passage> out;
         if (lower_name(o.resource).starts_with("window")) return out;
-        const float s = std::sin(o.yaw), c = std::cos(o.yaw);
-        for (int k = 0; k <= (two_tile(o.resource) ? 1 : 0); ++k) {
-            const float hx = o.x + k * c, hy = o.y + k * s;
-            out.push_back({o.z, static_cast<int>(std::floor(hx)), static_cast<int>(std::floor(hy)), static_cast<int>(std::floor(hx + s)),
-                static_cast<int>(std::floor(hy - c))});
-        }
+        LotWalkMap::add_passages(out, o.resource, o.x, o.y, o.z, o.yaw);
         return out;
     };
     auto same = [](const LotWalkMap::Passage& a, const LotWalkMap::Passage& b) {

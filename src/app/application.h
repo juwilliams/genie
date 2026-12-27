@@ -62,6 +62,7 @@ struct LaunchOptions {
     // --sweep-only TEXT only objects whose model has it in its name.
     bool sweep_catalog = false;
     int sweep_part = 1, sweep_parts = 1;
+    int sweep_from = 1; // the catalog object to start at
     std::string sweep_only;
     // --sweep-as AGE: by the family's first toddler, child, teen, adult or
     // elder (an adult otherwise). --sweep-socials: instead, every social with

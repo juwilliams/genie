@@ -138,6 +138,7 @@ public:
         std::filesystem::path path;
         SweepOver over = SweepOver::Lot;
         int part = 1, parts = 1;
+        int from = 1; // the catalog object to start at, to go on with a sweep that was cut off
         std::string only; // part of a model's name, or a social's
         std::string as;   // the Sim's age: "toddler", "child", "teen", "adult" (also ""), "elder"
     };
@@ -984,6 +985,7 @@ private:
         bool animation_wait = false; // the thread waits for the Sim's animation to end
         double wait_left = 0;        // seconds left of a timed wait (ticks, idling, an object's animation)
         double elapsed = 0;          // seconds since it started
+        double arrived = 0;          // `elapsed` when it last stopped walking somewhere
         double since_interrupted = 0;
         bool getting_out = false;    // after a script that left the Sim seated (or lying down): getting up
         double after_end = 0;        // seconds seated since its script ended
@@ -1246,6 +1248,7 @@ private:
     void place_contents(int16_t id, const gfx::Mat4& local, int level, bool held = false, int depth = 0);
     // Parts of multi-tile objects the lot didn't save, made up for scripts: the saved part each goes with.
     std::unordered_map<int16_t, int16_t> m_virtual_parts;
+    std::map<int16_t, int16_t> m_drawn_parts; // parts set up afresh, by the drawn one each belongs to
     std::vector<int16_t> m_used_objects; // whose use count (object data 62) was last set above 0
     bool place_script_object(int16_t id, SimAntics::Put how, int16_t ref, int slot = 0);
     // Shows (or moves) a script's object at `local` on `level`.

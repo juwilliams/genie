@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -24,8 +25,10 @@ public:
     struct Footprint {
         float min[2] = {0, 0}, max[2] = {0, 0};
         float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        bool walked_over = false; // flowers: walked through, but rather round
     };
-    // A way through a wall: a door or gate between two neighbouring tiles.
+    // A way through a wall: a door or gate between two neighbouring tiles, or
+    // one across the middle of a tile, in a diagonal wall (both are that tile).
     struct Passage {
         float z = 0; // height of the door's floor
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -84,6 +87,13 @@ public:
     // reached, at the reachable point nearest it. Empty when there's nowhere to go.
     std::vector<Waypoint> find_path(int from_level, Point from, int to_level, Point to) const;
 
+    // Whether an object (by its model's name) is walked through: the outdoor
+    // flowers, which let people cross them (their object flag 0x10).
+    static bool walked_over(std::string_view model);
+    // The ways through the door or gate with the model `model`, at (x, y),
+    // turned by `yaw`.
+    static void add_passages(std::vector<Passage>& out, std::string_view model, float x, float y, float z, float yaw);
+
     // The tiles an object's footprint takes: those whose middle it covers,
     // and always the tile under its origin.
     static std::vector<std::array<int, 2>> covered_tiles(const Footprint& f);
@@ -104,6 +114,7 @@ private:
     size_t index(int level, int x, int y) const { return (static_cast<size_t>(level) * m_width + x) * m_height + y; }
 
     int m_width = 0, m_height = 0, m_levels = 0, m_ground = 0;
+    enum : uint8_t { Blocked, Free, WalkedOver };
     std::vector<uint8_t> m_walkable;
     // Unit wall pieces: (level, 0 = along y at x / 1 = along x at y, x, y).
     std::set<std::tuple<int, int, int, int>> m_walls;

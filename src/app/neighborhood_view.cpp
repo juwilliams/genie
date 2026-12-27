@@ -377,10 +377,52 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     m_vm_objects.clear();
     m_vm.take_lot_run(); // (another lot's: over, unless it was kept)
     std::string error;
-    const auto states = load_object_states(*lot.package, error);
+    auto states = load_object_states(*lot.package, error);
     if (states.empty()) {
         log::info("Lot {}: no saved object state for scripts ({})", lot.id, error);
         return;
+    }
+    // The game leaves a removed object's record in the file, under a number it
+    // may since have given another: a stair step in the Goths' house has the
+    // fridge that stood across the room before, and scripts looking for a
+    // fridge took the stairs. One that isn't where its object is, is dropped,
+    // and the object set up afresh below.
+    std::vector<uint16_t> afresh;
+    m_drawn_parts.clear();
+    if (const auto spots = m_lot_saved_spots.find(lot.id); spots != m_lot_saved_spots.end()) {
+        constexpr float kApart = 1.5f;
+        constexpr size_t kPartSet = 10, kSection = 11;
+        const auto guids = object_guids(*lot.package);
+        const auto definition = [&](uint16_t id) {
+            const auto g = guids.find(id);
+            return g == guids.end() ? nullptr : m_definitions.find(g->second);
+        };
+        const auto stale = [&](uint16_t id, const ObjectState& state) {
+            const ObjectDefinition* def = definition(id);
+            if (!def) return false;
+            const auto apart = [&](const SavedSpot& spot) { return std::hypot(spot.x - state.x, spot.y - state.y); };
+            if (const auto spot = spots->second.find(static_cast<int16_t>(id)); spot != spots->second.end()) return apart(spot->second) > kApart;
+            // A part the lot keeps no place for: as far from another part as
+            // their definitions put them.
+            if (def->fields[kPartSet] == 0 || def->fields[kSection] == 0xFFFF) return false;
+            const int span = part_span(def->group, def->fields[kPartSet]);
+            std::optional<bool> far;
+            for (int other = std::max(1, id - span); other <= id + span; ++other) {
+                const auto spot = spots->second.find(static_cast<int16_t>(other));
+                const ObjectDefinition* part = spot == spots->second.end() ? nullptr : definition(static_cast<uint16_t>(other));
+                if (!part || part->group != def->group || part->fields[kPartSet] != def->fields[kPartSet] || part->fields[kSection] == 0xFFFF) continue;
+                const int a = def->fields[kSection], b = part->fields[kSection];
+                const float between = std::hypot(static_cast<float>((a & 0xFF) - (b & 0xFF)), static_cast<float>((a >> 8) - (b >> 8)));
+                if (apart(spot->second) <= between + kApart) return false;
+                far = true;
+            }
+            return far.value_or(false);
+        };
+        for (const auto& [id, state] : states) {
+            if (stale(id, state)) afresh.push_back(id);
+        }
+        for (const uint16_t id : afresh) states.erase(id);
+        if (!afresh.empty()) log::info("Lot {}: {} saved states belong to objects since removed", lot.id, afresh.size());
     }
     // Sims' person data: from the neighbourhood's Sim descriptions, updated
     // from the lot's own copy where it keeps one.
@@ -662,6 +704,7 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     {
         const auto guids = object_guids(*lot.package);
         std::vector<std::pair<uint16_t, uint32_t>> unsaved;
+        for (const uint16_t id : afresh) unsaved.push_back({id, guids.at(id)});
         for (const Pickable& p : m_lot_pickables[lot.id]) {
             const auto g = guids.find(p.object_id);
             if (g == guids.end() || states.contains(p.object_id) || m_vm_objects.contains(static_cast<int16_t>(p.object_id))) continue;
@@ -676,12 +719,23 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             }
             if (part_saved) continue;
             unsaved.push_back(*g);
-            // Its other parts: the same group and part set, close by in id.
+            // Its other parts: the same group and part set, close by in id
+            // to it or to one of them (a wedding arch's three have 163, 167
+            // and 168), one for each place in it.
             if (def->fields[10] == 0) continue;
-            for (const auto& [id, guid] : guids) {
-                const ObjectDefinition* part = id == p.object_id || states.contains(id) ? nullptr : m_definitions.find(guid);
-                if (part && part->group == def->group && part->fields[10] == def->fields[10] && std::abs(id - p.object_id) <= part_span(def->group, def->fields[10])) {
-                    unsaved.push_back({id, guid});
+            const int span = part_span(def->group, def->fields[10]);
+            std::vector<uint16_t> together{p.object_id};
+            std::set<uint16_t> places{def->fields[11]};
+            for (size_t k = 0; k < together.size(); ++k) {
+                for (int near = 1; near <= span; ++near) {
+                    for (const int id : {together[k] - near, together[k] + near}) {
+                        const auto other = id > 0 ? guids.find(static_cast<uint16_t>(id)) : guids.end();
+                        const ObjectDefinition* part = other == guids.end() || states.contains(other->first) ? nullptr : m_definitions.find(other->second);
+                        if (!part || part->group != def->group || part->fields[10] != def->fields[10] || !places.insert(part->fields[11]).second) continue;
+                        together.push_back(other->first);
+                        m_drawn_parts[static_cast<int16_t>(other->first)] = static_cast<int16_t>(p.object_id);
+                        unsaved.push_back(*other);
+                    }
                 }
             }
         }
@@ -2646,21 +2700,17 @@ std::vector<gfx::ModelInstance> NeighborhoodView::build_lot_contents(const LotRe
                 LotWalkMap::Footprint f;
                 f.min[0] = (*fp)[0], f.min[1] = (*fp)[1], f.max[0] = (*fp)[2], f.max[1] = (*fp)[3];
                 std::copy(local.m, local.m + 16, f.transform);
+                f.walked_over = LotWalkMap::walked_over(o.resource);
                 walk_inputs.objects.push_back(f);
             }
         } else if (!starts_with_ci(o.resource, "window")) {
             // A door or gate joins the tile it stands on to the one across
             // its wall (two-tile doors reach one tile along their +x).
-            const float yaw = object_yaw(o), s = std::sin(yaw), c = std::cos(yaw);
+            const float yaw = object_yaw(o);
             const int reach = lowercase(o.resource).find("twotile") != std::string::npos ? 1 : 0;
             if (swings_open(o.resource))
                 doors.push_back({out.size() - 1, o.resource, o.position[0], o.position[1], o.position[2], yaw, reach == 1, 0});
-            for (int k = 0; k <= reach; ++k) {
-                const float here[3] = {o.position[0] + k * c, o.position[1] + k * s, o.position[2]};
-                const float across[3] = {here[0] + s, here[1] - c, here[2]};
-                const TileKey a = tile_of(here), b = tile_of(across);
-                walk_inputs.passages.push_back({o.position[2], a.x, a.y, b.x, b.y});
-            }
+            LotWalkMap::add_passages(walk_inputs.passages, o.resource, o.position[0], o.position[1], o.position[2], yaw);
         }
     }
     // Each instance's floor, and where doors, windows and what hangs on walls
@@ -4428,11 +4478,13 @@ std::optional<NeighborhoodView::DrawnPart> NeighborhoodView::drawn_part(int16_t 
     // part's own axes (the section's high byte along its x, the low byte
     // along its y).
     const auto o = m_vm_objects.find(id);
+    const auto known = m_drawn_parts.find(id);
     constexpr size_t kMasterId = 10, kSection = 11;
     if (o == m_vm_objects.end() || o->second.person || !o->second.private_group || o->second.definition[kMasterId] == 0) return std::nullopt;
     for (const auto& [other, q] : m_vm_objects) {
         if (other == id || q.private_group != o->second.private_group || q.definition[kMasterId] != o->second.definition[kMasterId] ||
-            std::abs(other - id) > part_span(o->second.private_group, o->second.definition[kMasterId])) {
+            (known != m_drawn_parts.end() ? other != known->second
+                                          : std::abs(other - id) > part_span(o->second.private_group, o->second.definition[kMasterId]))) {
             continue;
         }
         if (const Pickable* p = drawn(other)) {
@@ -5649,6 +5701,9 @@ std::vector<NeighborhoodView::SlotSpot> NeighborhoodView::slot_spots(const Picka
                 if (node == model->nodes.end()) continue;
                 const float* t = node->second.t;
                 const float* q = node->second.q;
+                // (Right on the object, with a distance to keep: the middle of
+                // the ring to stand on. The bills on a table are reached so.)
+                if (slot.min_proximity > 0.5f && std::hypot(t[0], t[1]) < 0.05f) continue;
                 const gfx::Vec3 at = p.local.project({t[0], t[1], 0});
                 const gfx::Vec3 ahead = p.local.project({t[0] + 2 * (q[0] * q[1] - q[3] * q[2]), t[1] + 1 - 2 * (q[0] * q[0] + q[2] * q[2]), 0});
                 out.push_back({at.x, at.y, std::atan2(-(ahead.x - at.x), ahead.y - at.y), static_cast<int>(&bone - slot.bones.data())});
@@ -6793,6 +6848,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
         Activity& a = *w.activity;
         if (a.thread) {
             a.elapsed += dt;
+            if (a.routing) a.arrived = a.elapsed;
             SimAntics::Thread& t = *a.thread;
             if (t.done) {
                 // Seated after the script ended; or getting up, then on to what's next.
@@ -6847,7 +6903,7 @@ void NeighborhoodView::advance_activities(double dt, double game_hours)
             };
             // One that dances does it all with overlays.
             const bool laid_over = std::any_of(w.overlays.begin(), w.overlays.end(), [](const Walker::Overlay& o) { return o.whole_body; });
-            if (!t.done && t.animations == 0 && !laid_over && a.elapsed > 3.0 && !t.interrupted && !a.routing && a.object != SIZE_MAX && !partnered()) {
+            if (!t.done && t.animations == 0 && !laid_over && a.elapsed - a.arrived > 3.0 && !t.interrupted && !a.routing && a.object != SIZE_MAX && !partnered()) {
                 log::info("{}: its script shows nothing yet; working it out ahead instead", a.name);
                 const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
                 if (a.object < pickables.size()) {
@@ -7213,9 +7269,14 @@ void NeighborhoodView::update_doors()
     if (doors == m_lot_doors.end()) return;
     for (Door& d : doors->second) {
         if (is_archway(d.resource)) continue; // nothing to open, nothing to hear
-        // The doorway's middle: two-tile doors reach a tile along their +x.
-        const float c = std::cos(d.yaw), s = std::sin(d.yaw);
-        const float mx = d.x + (d.two_tile ? 0.5f * c : 0.0f), my = d.y + (d.two_tile ? 0.5f * s : 0.0f);
+        const std::string lower = lowercase(d.resource);
+        const bool sliding = lower.find("sliding") != std::string::npos;
+        const bool diagonal = lower.find("diagonal") != std::string::npos;
+        // The doorway's middle: two-tile doors reach a tile along their +x (a
+        // diagonal one's model stands an eighth of a turn from there).
+        const float yaw = d.yaw + (diagonal ? 0.7853982f : 0.0f), half = !d.two_tile ? 0.0f : diagonal ? 0.7071068f : 0.5f;
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        const float mx = d.x + half * c, my = d.y + half * s;
         const Walker* near = nullptr;
         for (const Walker& w : m_walkers) {
             // (Walking for a script counts: a Sim off to its taxi went through
@@ -7223,9 +7284,6 @@ void NeighborhoodView::update_doors()
             if (std::abs(w.z - d.z) > 1.5f || (w.activity && !w.walking())) continue;
             if (std::hypot(w.x - mx, w.y - my) < (d.open ? 1.4f : 1.0f) && (w.walking() || d.open)) near = &w;
         }
-        const std::string lower = lowercase(d.resource);
-        const bool sliding = lower.find("sliding") != std::string::npos;
-        const bool diagonal = lower.find("diagonal") != std::string::npos;
         if (near && !d.open) {
             // Swing away from the Sim: which side of the wall it comes from.
             const float side = (near->x - mx) * s - (near->y - my) * c;
