@@ -125,6 +125,40 @@ TEST_CASE("wants_roll_by_aspiration_and_follow_paths")
     CHECK(w.meter < after);
 }
 
+TEST_CASE("wants_ask_the_games_own_check")
+{
+    WantLibrary lib = test_library();
+    for (const uint32_t id : {kMeet, kRejected}) {
+        WantDefinition d = *lib.find(id);
+        d.check = "CT - Test - Something";
+        lib.add_definition(d);
+    }
+    WantProfile romance;
+    romance.aspiration = 1;
+    int asked = 0;
+    romance.check = [&](const WantDefinition& want, uint32_t) -> std::optional<bool> {
+        ++asked;
+        if (want.guid == kMeet) return false;
+        return std::nullopt; // can't tell: no objection
+    };
+    SimWants w;
+    w.begin(lib, romance, {}, 0);
+    CHECK(asked > 0);
+    CHECK(!has(w, kMeet));
+    CHECK(has(w, kRejected));
+}
+
+TEST_CASE("wants_ages_from_the_scripts_life_stage")
+{
+    CHECK(want_age::from_stage(1) == want_age::Baby);
+    CHECK(want_age::from_stage(2) == want_age::Toddler);
+    CHECK(want_age::from_stage(3) == want_age::Child);
+    CHECK(want_age::from_stage(16) == want_age::Teen);
+    CHECK(want_age::from_stage(19) == want_age::Adult);
+    CHECK(want_age::from_stage(51) == want_age::Elder);
+    CHECK(want_age::from_stage(0) == 0);
+}
+
 TEST_CASE("wants_locks_survive_rerolls")
 {
     const WantLibrary lib = test_library();
@@ -175,6 +209,11 @@ TEST_CASE("wants_about_sims_fit_the_relationship")
     friends.name = "Be Friends";
     friends.check = "CT - Test - Be Friends";
 
+    WantDefinition baby = kiss;
+    baby.folder = "Family";
+    baby.name = "Have Child (fear)";
+    baby.check = "CT - Test - Have Child";
+
     WantProfile adult;
     adult.age = want_age::Adult;
     WantProfile::Known sister{1, 40, 0x8000, 3, want_age::Adult, true};
@@ -184,6 +223,8 @@ TEST_CASE("wants_about_sims_fit_the_relationship")
     WantProfile::Known friend_{5, 60, 0x8010, 0, want_age::Adult, true};
     CHECK(!SimWants::fits(kiss, adult, sister));
     CHECK(SimWants::fits(kiss, adult, neighbour));
+    CHECK(!SimWants::fits(baby, adult, sister));
+    CHECK(SimWants::fits(baby, adult, neighbour));
     CHECK(!SimWants::fits(kiss, adult, teen));
     CHECK(!SimWants::fits(kiss, adult, stranger));
     CHECK(SimWants::fits(meet, adult, stranger));

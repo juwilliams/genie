@@ -41,6 +41,9 @@ namespace want_age {
 inline constexpr uint32_t Baby = 1, Toddler = 2, Child = 4, Teen = 8, Adult = 16, Elder = 32;
 // From the engine's life stage letters (b, p, c, t, a, e); 0 for another.
 uint32_t from_letter(char age);
+// The same from the scripts' life stage (person data 58): 1 baby, 2 toddler,
+// 3 child, 16 teen, 19 adult, 51 elder.
+uint32_t from_stage(int stage);
 } // namespace want_age
 
 namespace want_aspiration {
@@ -219,6 +222,9 @@ struct WantProfile {
     std::vector<Known> known;
     // Skills by person data index, 0..10.
     std::map<int, float> skills;
+    // The game's own check of a want (its checkTree), about another Sim or 0:
+    // nothing when it can't be told, and fits() has the word.
+    std::function<std::optional<bool>(const WantDefinition& want, uint32_t sim)> check;
 };
 
 // One Sim's wants and fears: the panel's slots, what its trees have opened
@@ -309,6 +315,7 @@ private:
     bool slot_matches(const WantLibrary& lib, const Slot& slot, const WantEvent& event) const;
     void fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, bool fear, double now);
     bool shown(uint32_t want, uint32_t object, uint32_t sim) const;
+    static bool allowed(const WantDefinition& want, const WantProfile& who, uint32_t sim);
     std::unordered_map<int, Open> m_open;
     uint32_t m_serial = 0;
     std::mt19937 m_rng{std::random_device{}()};

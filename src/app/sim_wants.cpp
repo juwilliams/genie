@@ -65,9 +65,13 @@ WantProfile NeighborhoodView::want_profile(const VmObject& sim, char age, float 
             if (auto a = m_animated_sims.find(w.model); a != m_animated_sims.end()) ages[o->second.guid] = want_age::from_letter(a->second.rig.age);
         }
     }
+    // Those elsewhere, from the neighborhood's record of them.
     auto age_of = [&](uint32_t guid) {
-        auto it = ages.find(guid);
-        return it == ages.end() ? 0u : it->second;
+        if (auto it = ages.find(guid); it != ages.end()) return it->second;
+        constexpr int kAge = 58;
+        const auto id = m_neighbor_ids.find(guid);
+        const auto stage = id != m_neighbor_ids.end() && m_vm.neighbor_data ? m_vm.neighbor_data(static_cast<int16_t>(id->second), kAge, true) : std::nullopt;
+        return stage ? want_age::from_stage(*stage) : 0u;
     };
     std::unordered_set<uint32_t> known;
     if (auto me = m_neighbor_ids.find(sim.guid); me != m_neighbor_ids.end()) {
@@ -90,6 +94,41 @@ WantProfile NeighborhoodView::want_profile(const VmObject& sim, char age, float 
         who.known.push_back({guid, 0, 0, 0, age_of(guid), false});
     }
     return who;
+}
+
+void NeighborhoodView::check_wants(WantProfile& who, const VmObject& sim)
+{
+    constexpr uint32_t kWantChecks = 0x7F739728; // where the wants' scripts are
+    if (m_want_checks.empty()) {
+        std::string error;
+        for (const ResourceKey& key : m_resources.keys_of_type(type_ids::Behavior)) {
+            if (key.group != kWantChecks) continue;
+            const auto data = m_resources.read(key, error);
+            if (const auto code = data ? Behavior::parse(*data, error) : std::nullopt) m_want_checks[code->name] = static_cast<uint16_t>(key.instance);
+        }
+        if (m_want_checks.empty()) log::warn("Wants: the game's checks weren't found");
+    }
+    set_script_globals(); // (the first are rolled as the lot opens, before any script has run)
+    const auto me = m_neighbor_ids.find(sim.guid);
+    if (me == m_neighbor_ids.end()) return;
+    who.check = [this, &sim, id = static_cast<int16_t>(me->second)](const WantDefinition& want, uint32_t about) -> std::optional<bool> {
+        const auto script = m_want_checks.find(want.check);
+        if (script == m_want_checks.end()) return std::nullopt;
+        // Its parameters: the Sim by its neighbor id, and as the fourth the
+        // Sim it's about, 0 for no one.
+        std::array<int16_t, 8> args{id};
+        if (about) {
+            const auto other = m_neighbor_ids.find(about);
+            if (other == m_neighbor_ids.end()) return std::nullopt;
+            args[3] = static_cast<int16_t>(other->second);
+        }
+        const auto r = m_vm.check(kWantChecks, script->second, sim, args);
+        if (r == SimAntics::Result::Unknown) {
+            log::debug("Wants: {} can't be checked: {}", want.check, m_vm.check_reason());
+            return std::nullopt;
+        }
+        return r == SimAntics::Result::True;
+    };
 }
 
 void NeighborhoodView::update_wants(double game_hours)
@@ -140,7 +179,8 @@ void NeighborhoodView::update_wants(double game_hours)
         VmObject& sim = o->second;
         char age = 'a';
         if (auto a = m_animated_sims.find(w.model); a != m_animated_sims.end()) age = a->second.rig.age;
-        const WantProfile who = want_profile(sim, age, w.motives_known ? w.motives[3] : 0.0f);
+        WantProfile who = want_profile(sim, age, w.motives_known ? w.motives[3] : 0.0f);
+        check_wants(who, sim);
         const auto levels = m_want_library.levels(who.age);
         auto [it, fresh] = m_sim_wants.try_emplace(sim.guid);
         SimWants& wants = it->second;
@@ -269,7 +309,8 @@ void NeighborhoodView::want_event(uint32_t sim, const WantEvent& event)
     if (!walker || !object || object->person_data.size() <= kRewardsEarned) return;
     char age = 'a';
     if (auto a = m_animated_sims.find(walker->model); a != m_animated_sims.end()) age = a->second.rig.age;
-    const WantProfile who = want_profile(*object, age, walker->motives_known ? walker->motives[3] : 0.0f);
+    WantProfile who = want_profile(*object, age, walker->motives_known ? walker->motives[3] : 0.0f);
+    check_wants(who, *object);
     SimWants& wants = it->second;
     const auto outcomes = wants.handle(m_want_library, who, event, m_want_hours);
     auto& pd = object->person_data;

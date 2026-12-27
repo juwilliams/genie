@@ -308,6 +308,7 @@ void NeighborhoodView::draw_lot_mirrors(const gfx::Mat4& vp, int width, int heig
         m_model_renderer.draw(m, m_instances, light, lamps);
         self.visible = was_visible;
         gl::FrontFace(gl::CCW);
+        draw_mosaics(m, width, height);
         gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
         gl::Viewport(0, 0, width, height);
 

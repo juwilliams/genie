@@ -16,6 +16,7 @@ add_library(genie_core STATIC
     app/notification_tray.cpp
     app/socials.cpp
     content/wants.cpp
+    content/privacy.cpp
     app/neighborhood_hud.cpp
     app/menu_screens.cpp
     app/sound_system.cpp
@@ -86,6 +87,7 @@ add_library(genie_core STATIC
     app/lot_levels.cpp
     app/lot_previews.cpp
     app/lot_mirrors.cpp
+    app/privacy_mosaic.cpp
     app/lot_plumbobs.cpp
     app/lot_placement.cpp
     app/hood_decorations.cpp

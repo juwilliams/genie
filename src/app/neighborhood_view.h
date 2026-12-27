@@ -1618,6 +1618,16 @@ private:
     bool m_reflections = true;
     bool prepare_lot_mirror(int width, int height);
     void release_lot_mirror();
+    // The mosaic over what a Sim's scripts say to hide (privacy_mosaic.cpp),
+    // over the scene as drawn so far.
+    struct MosaicPass {
+        unsigned program = 0, vao = 0, scene = 0;
+        int width = 0, height = 0;
+        bool failed = false;
+    } m_mosaic;
+    bool prepare_mosaic(int width, int height);
+    void release_mosaic();
+    void draw_mosaics(const gfx::Mat4& vp, int width, int height);
     // Draws the open lot's mirrors (those in view, nearest first) with what
     // they reflect, over their glass. After the scene, before water.
     void draw_lot_mirrors(const gfx::Mat4& vp, int width, int height, const gfx::LampGrid* lamps);
@@ -1832,6 +1842,10 @@ private:
     std::optional<int64_t> m_want_funds; // the funds as last seen
     double m_want_hours = 0;           // game hours since genie started (never goes back)
     void update_wants(double game_hours);
+    // The game's checks of what a Sim may want or fear (group kWantChecks),
+    // for its profile.
+    void check_wants(WantProfile& who, const VmObject& sim);
+    std::unordered_map<std::string, uint16_t> m_want_checks; // the scripts, by name
     WantProfile want_profile(const VmObject& sim, char age, float mood) const;
     // Something happened to the Sim `sim` (a GUID); fulfilled wants pay out.
     void want_event(uint32_t sim, const WantEvent& event);
