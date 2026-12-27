@@ -573,6 +573,9 @@ private:
     // Runs what `taken`, just taken into my hand, says of how to hold it
     // ("CT - Set Carry") on top of the stack; false if it has nothing.
     bool push_carry(std::vector<Frame>& stack, int16_t taken);
+    // Whether the game has what an age's list names: some name a child's
+    // ("o2c-cake-carry") that was never made, and the adults' is played.
+    bool there(const std::string& name) const;
     std::vector<uint32_t> list_groups(uint8_t where, const Frame& f) const;
     const VmObject* other_sim(const VmObject& sim, Frame& f, VmObject& me);
     // The animation a text list names for a Sim, and the group it's in.

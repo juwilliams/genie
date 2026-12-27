@@ -1200,13 +1200,13 @@ TEST_CASE("an animation comes from the Sim's own age's list, in the object's, th
         return it == objects.end() ? nullptr : it->second;
     });
     const std::map<std::pair<uint32_t, uint16_t>, std::string> lists{{{kGroup, 0x81}, "a2o-tub-own"}, {{kGroup, 0x8A}, "t2o-tub-own"},
-        {{kGroup, 0x82}, "*"}, {{kShared, 0x81}, "a2o-tub-shared"}, {{kGlobals, 0x81}, "a-global"}, {{kGlobals, 0x82}, "c-global"},
+        {{kGroup, 0x82}, "*"}, {{kShared, 0x82}, "c2o-never-made"}, {{kShared, 0x81}, "a2o-tub-shared"}, {{kGlobals, 0x81}, "a-global"}, {{kGlobals, 0x82}, "c-global"},
         {{kGroup, 0x83}, "soc-hug-hugger"}};
     auto names = [&](uint32_t group, uint16_t table, uint16_t i) {
         auto it = lists.find({group, table});
         return i == 0 && it != lists.end() ? it->second : std::string{};
     };
-    const std::set<std::string> exist{"a2c-soc-hug-hugger", "c2c-soc-hug-hugger"};
+    const std::set<std::string> exist{"a2c-soc-hug-hugger", "c2c-soc-hug-hugger", "t2o-tub-own", "c-global"};
     vm.animation_exists = [&](const std::string& n) { return exist.contains(n); };
     auto played = [&](int16_t age) {
         me.person_data[58] = age;

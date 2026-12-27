@@ -2921,6 +2921,12 @@ std::string animation_entry(std::string_view entry)
     return out;
 }
 
+bool SimAntics::there(const std::string& name) const
+{
+    // (Several at once, "a,b", are each looked for as they're played.)
+    return !animation_exists || name.find(',') != std::string::npos || animation_exists(name);
+}
+
 std::vector<uint32_t> SimAntics::list_groups(uint8_t where, const Frame& f) const
 {
     // Where a script says its text list is: 0 the object's own (a raised hot
@@ -2985,7 +2991,7 @@ std::pair<std::string, uint32_t> SimAntics::sim_animation_entry(uint16_t table, 
         // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
         const auto entry = [&](uint16_t t) { return animation_entry(m_names ? m_names(g, t, index) : m_library.text(g, t, index)); };
         if (own != base) {
-            if (std::string n = entry(own); names_animation(n)) return {std::move(n), g};
+            if (std::string n = entry(own); names_animation(n) && there(n)) return {std::move(n), g};
         }
         std::string n = entry(base);
         if (n.empty() || n == ".") continue;
@@ -3066,7 +3072,7 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
                 for (uint16_t i = 0, misses = 0; i < 512 && misses < 16; ++i) {
                     std::string o = names(found_in, object_table, i);
                     misses = o.empty() ? misses + 1 : 0;
-                    if (!same(o, want)) continue;
+                    if (!same(o, want) || (object_table != kObjectAnimations && !there(o))) continue;
                     step.object_animation = std::move(o);
                     step.object = f.stack_object;
                     return true;
@@ -3113,7 +3119,7 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // (Only for what an object does with a Sim; what it does by itself is
         // the same with every age.)
         if (own != kObjectAnimations && (!names_animation(step.object_animation) || step.object_animation[1] == '2')) {
-            if (std::string theirs = names(g, own, static_cast<uint16_t>(index)); names_animation(theirs)) step.object_animation = std::move(theirs);
+            if (std::string theirs = names(g, own, static_cast<uint16_t>(index)); names_animation(theirs) && there(theirs)) step.object_animation = std::move(theirs);
         }
         if (!step.object_animation.empty() && step.object_animation != ".") break;
     }
