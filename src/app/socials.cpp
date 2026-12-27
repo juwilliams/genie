@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <random>
+#include <utility>
 
 namespace genie {
 namespace {
@@ -186,7 +188,67 @@ const Social* social_named(const std::string& name)
 
 bool grown_up(char age) { return age == 't' || age == 'a' || age == 'e'; }
 
+// Whether two of these ages can be asked to at all.
+bool social_between(const Social& s, char mine, char theirs)
+{
+    const auto young = [](char age) { return age == 'b' || age == 'p'; };
+    if (young(mine) || young(theirs)) return false;
+    if ((s.grown_ups || s.kind == Social::Romantic) && (!grown_up(mine) || !grown_up(theirs))) return false;
+    // Romance: teens with teens, adults and elders with each other.
+    return s.kind != Social::Romantic || (mine == 't') == (theirs == 't');
+}
+
 gfx::Mat4 root_matrix(const RootPlacement& r) { return gfx::Mat4::translation(r.x, r.y, 0) * gfx::Mat4::rotation_z(r.yaw); }
+
+// What a social is, for two adults, up to the answer: some begin before the
+// other makes up their mind ("...-start", one leaning in).
+std::vector<AnimationPair> social_parts(const Social& s, bool accepted, char mine, char theirs, const std::function<bool(const std::string&)>& exists)
+{
+    AnimationPair answer{accepted || !*s.asker_reject ? s.asker_accept : s.asker_reject, accepted || !*s.other_reject ? s.other_accept : s.other_reject};
+    // Children and teens among themselves stick out their tongues instead.
+    if (std::string_view(s.name) == "Irritate.../Annoy" && mine == theirs && (mine == 'c' || mine == 't')) {
+        answer = {"a2a-soc-annoy-nyahNyah-annoyer", "a2a-soc-annoy-nyahNyah-annoyee"};
+    }
+    std::vector<AnimationPair> parts;
+    const auto start_of = [](std::string n) {
+        for (const std::string_view end : {"-accept", "-reject"}) {
+            if (n.ends_with(end)) return n.substr(0, n.size() - end.size()) + "-start";
+        }
+        return std::string{};
+    };
+    // (Making out has one too, but as its first part: turned down, it's
+    // from where the two stand.)
+    const bool begins = std::string_view(s.asker_accept).ends_with("-accept");
+    const AnimationPair start{start_of(answer.first), start_of(answer.second)};
+    if (begins && !start.first.empty() && !start.second.empty() && exists(start.first) && exists(start.second)) parts.push_back(start);
+    parts.push_back(std::move(answer));
+    return parts;
+}
+
+// The asker's and the other's halves of an animation as Sims of these ages
+// do it. The table names what two adults do; the game has others for many
+// pairs ("a2c-soc-hugFriendly-hugger-accept" with "c2a-...-huggee-accept"),
+// where one kneels or bends down to the other, and two made for different
+// pairs don't meet. Teens and elders without their own do as adults do.
+AnimationPair for_ages(const AnimationPair& adults, char mine, char theirs, const std::function<bool(const std::string&)>& exists)
+{
+    const auto grown = [](char age) { return age == 't' || age == 'e' ? 'a' : age; };
+    const auto& [asker, other] = adults;
+    if (asker.starts_with("a2a-") && other.starts_with("a2a-")) {
+        const auto pair = [](char a, char b, const std::string& n) { return std::string{a, '2', b} + n.substr(3); };
+        for (const auto& [a, b] : {std::pair{mine, theirs}, std::pair{grown(mine), grown(theirs)}}) {
+            AnimationPair own{pair(a, b, asker), pair(b, a, other)};
+            if (exists(own.first) && exists(own.second)) return own;
+        }
+    }
+    // Each on its own: a child's among children, where it has one.
+    const auto alone = [&](const std::string& n, char age) {
+        if (age != 'c') return n;
+        const std::string own = n.starts_with("a2a-") ? "c2c-" + n.substr(4) : n.starts_with("a-") ? "c-" + n.substr(2) : std::string{};
+        return !own.empty() && exists(own) ? own : n;
+    };
+    return {alone(asker, mine), alone(other, theirs)};
+}
 
 std::mt19937& social_rng()
 {
@@ -195,6 +257,33 @@ std::mt19937& social_rng()
 }
 
 } // namespace
+
+std::optional<bool> NeighborhoodView::social_check(const std::string& name, const Walker& w, const Walker& other)
+{
+    // The check of the person's own pie menu ("Social - Hug - Friendly -
+    // TEST"): how they feel about each other, their ages, family.
+    constexpr uint32_t kPersonGroup = 0x7F01EC29;
+    constexpr uint16_t kPersonTable = 0x81;
+    auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
+    auto them = m_vm_objects.find(static_cast<int16_t>(other.object_id));
+    if (me == m_vm_objects.end() || them == m_vm_objects.end()) return std::nullopt;
+    const auto entries = m_interactions.entries(kPersonGroup, 0, kPersonTable, walker_age(w));
+    if (entries.empty()) return std::nullopt;
+    for (const MenuEntry& e : entries) {
+        if (e.name != name) continue;
+        if (!e.guard) return true;
+        VmObject asking = me->second, owner = them->second; // checks don't keep what they change
+        owner.private_group = kPersonGroup;
+        const auto r = m_vm.run(e.guard, asking, owner, them->first);
+        m_vm.action_strings.clear();
+        if (r == SimAntics::Result::Unknown) {
+            log::debug("{}: its check can't be worked out ({})", name, m_vm.unknown_reason());
+            return std::nullopt;
+        }
+        return r == SimAntics::Result::True;
+    }
+    return false; // not for a Sim of this age
+}
 
 NeighborhoodView::Walker* NeighborhoodView::walker_by_id(uint16_t id)
 {
@@ -265,15 +354,19 @@ bool NeighborhoodView::open_social_menu(int other, float nx, float ny)
     const Relationship* rel = relationship(my_guid, their_guid, false);
     const int daily = rel ? rel->daily : 0;
     const bool family = rel && rel->family != 0 && rel->family != 9;
-    // Romance: teens with teens, adults and elders with each other; never family.
-    const bool romance = grown_up(my_age) && grown_up(their_age) && ((my_age == 't') == (their_age == 't')) && !family;
+    set_script_globals();
     PieMenu pie{nx, ny, {}, {}, {}, {}, 0};
     pie.sim = them.object_id;
     for (const Social& s : kSocials) {
-        if (s.kind == Social::Romantic && !romance) continue;
-        if (s.kind == Social::Family && !family) continue;
-        if (s.grown_ups && (!grown_up(my_age) || !grown_up(their_age))) continue;
-        if (daily < s.shown_at) continue;
+        if (!social_between(s, my_age, their_age)) continue;
+        // As the game's own check has it, else by how well they get on.
+        if (const auto check = social_check(s.name, me, them)) {
+            if (!*check) continue;
+        } else {
+            if (s.kind == Social::Romantic && family) continue;
+            if (s.kind == Social::Family && !family) continue;
+            if (daily < s.shown_at) continue;
+        }
         pie.items.push_back(s.name);
         pie.rejected.push_back(false);
         pie.actions.push_back(0);
@@ -283,6 +376,38 @@ bool NeighborhoodView::open_social_menu(int other, float nx, float ny)
     if (pie.items.empty()) return false;
     m_pie = std::move(pie);
     return true;
+}
+
+void NeighborhoodView::sweep_list_socials()
+{
+    // Every social with each of the others at home, however they feel about
+    // each other: said yes to, and no where it can be.
+    Sweep& s = *m_sweep;
+    const Walker& me = m_walkers[static_cast<size_t>(s.sim)];
+    std::vector<SweepItem> all;
+    for (const Walker& w : m_walkers) {
+        if (!w.household || &w == &me) continue;
+        for (const Social& social : kSocials) {
+            const std::string name = social.name;
+            if (!social_between(social, walker_age(me), walker_age(w))) continue;
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower.find(s.only) == std::string::npos) continue;
+            for (const bool accepted : {true, false}) {
+                if (!accepted && !*social.asker_reject) continue;
+                SweepItem item;
+                item.object = std::format("{} with {}", walker_age(me), walker_age(w));
+                item.interaction = name;
+                item.with = w.object_id;
+                item.accepted = accepted;
+                all.push_back(std::move(item));
+            }
+        }
+    }
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (static_cast<int>(i % static_cast<size_t>(s.parts)) == s.part - 1) s.items.push_back(std::move(all[i]));
+    }
+    log::info("Sweep: {} socials", s.items.size());
 }
 
 void NeighborhoodView::approach_sim(Walker& w, uint16_t other_id, const std::string& name)
@@ -296,9 +421,11 @@ void NeighborhoodView::approach_sim(Walker& w, uint16_t other_id, const std::str
     auto rig = m_animated_sims.find(w.model);
     auto other_rig = m_animated_sims.find(other->model);
     if (rig != m_animated_sims.end() && other_rig != m_animated_sims.end()) {
-        auto mine = animation(std::string(s.asker_accept) + "_anim");
-        auto theirs = animation(std::string(s.other_accept) + "_anim");
-        if (mine && theirs && std::string_view(s.asker_accept).starts_with("a2a")) {
+        const auto exists = [&](const std::string& n) { return has_animation(n + "_anim"); };
+        const AnimationPair first = for_ages(social_parts(s, true, walker_age(w), walker_age(*other), exists).front(), walker_age(w), walker_age(*other), exists);
+        auto mine = animation(first.first + "_anim");
+        auto theirs = animation(first.second + "_anim");
+        if (mine && theirs && first.first.size() > 3 && first.first[1] == '2') {
             const RootPlacement a = root_placement(rig->second.rig.skeleton, *mine, 0);
             const RootPlacement b = root_placement(other_rig->second.rig.skeleton, *theirs, 0);
             const float d = std::hypot(a.x - b.x, a.y - b.y);
@@ -364,6 +491,7 @@ void NeighborhoodView::start_social(Walker& w)
         const float mood = other->motives_known ? other->motives[kMoodMotive] : 0;
         const float chance = std::clamp(0.55f + (their_daily - s->accept_at) / 50.0f + mood / 300.0f, 0.05f, 0.97f);
         accepted = std::uniform_real_distribution<float>(0, 1)(social_rng()) < chance;
+        if (m_social_answer) accepted = *std::exchange(m_social_answer, std::nullopt);
         log::info("{} with Sim {}: {} (chance {:.0f}%)", name, other_id, accepted ? "accepted" : "rejected", chance * 100);
     } else {
         log::info("{} with Sim {}", name, other_id);
@@ -380,20 +508,15 @@ void NeighborhoodView::start_social(Walker& w)
         place_walker(*other);
     }
 
-    // Each one's animation, the children's own where they have one.
-    const char my_age = walker_age(w), their_age = walker_age(*other);
-    auto pick = [&](const char* accept, const char* reject, char age) -> std::string {
-        std::string n = accepted || !*reject ? accept : reject;
-        if (age == 'c') {
-            std::string own;
-            if (n.starts_with("a2a-")) own = "c2c-" + n.substr(4);
-            else if (n.starts_with("a-")) own = "c-" + n.substr(2);
-            if (!own.empty() && animation(own + "_anim")) return own;
-        }
-        return n;
-    };
-    const std::string my_anim = pick(s->asker_accept, s->asker_reject, my_age);
-    const std::string their_anim = pick(s->other_accept, s->other_reject, their_age);
+    // What they play: how it begins, whether it's liked or not, and how the
+    // longer ones go on.
+    const auto exists = [&](const std::string& n) { return has_animation(n + "_anim"); };
+    std::vector<AnimationPair> parts = social_parts(*s, accepted, walker_age(w), walker_age(*other), exists);
+    if (accepted) {
+        for (AnimationPair& more : goes_on(name, social_rng())) parts.push_back(std::move(more));
+    }
+    for (AnimationPair& part : parts) part = for_ages(part, walker_age(w), walker_age(*other), exists);
+    const std::string my_anim = parts.front().first, their_anim = parts.front().second;
 
     auto activity_for = [&](const std::string& anim, uint16_t with) {
         Activity a;
@@ -408,11 +531,9 @@ void NeighborhoodView::start_social(Walker& w)
     Activity mine_a = activity_for(my_anim, other_id);
     std::optional<Activity> theirs_a;
     if (other_free) theirs_a = activity_for(their_anim, w.object_id);
-    if (accepted) {
-        for (const auto& [asker, asked] : goes_on(name, social_rng())) {
-            mine_a.plan.steps.push_back({pick(asker.c_str(), "", my_age), "", 0});
-            if (theirs_a) theirs_a->plan.steps.push_back({pick(asked.c_str(), "", their_age), "", 0});
-        }
+    for (size_t i = 1; i < parts.size(); ++i) {
+        mine_a.plan.steps.push_back({parts[i].first, "", 0});
+        if (theirs_a) theirs_a->plan.steps.push_back({parts[i].second, "", 0});
     }
     // A pair made together plays from one place: where the asker stands.
     auto rig = m_animated_sims.find(w.model);
@@ -436,6 +557,7 @@ void NeighborhoodView::start_social(Walker& w)
             }
         }
     }
+    sweep_activity_ended(w, mine_a, my_anim + ", " + their_anim, static_cast<int>(parts.size()), 0, {});
     w.activity = std::move(mine_a);
     if (theirs_a) other->activity = std::move(*theirs_a);
 

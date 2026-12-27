@@ -271,6 +271,11 @@ void NeighborhoodView::note_glows(int id, const Model& model)
         if (tall > 2.5f && std::min(hi[0] - lo[0], hi[1] - lo[1]) > 2.0f) points.push_back({{c.x, c.y, c.z - tall * 0.3f}, tall * 2.0f, 1.8f});
         else points.push_back({c, 4.5f});
     }
+    // Every third lamp has no glow drawn about it (the loft and studio floor
+    // lamps, paper shades, garden lights): lit from where its bulb is.
+    if (points.empty()) {
+        for (const auto& at : model.lights) points.push_back({{at[0], at[1], at[2]}, 4.5f});
+    }
     if (id >= 0 && !points.empty()) m_glow_points[id] = std::move(points);
 }
 
@@ -422,9 +427,9 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         m_trip_leaving = sim;
         return true;
     };
-    m_vm.neighbor_relationship = [this](int16_t from, int16_t to, int var) -> int16_t {
+    m_vm.neighbor_relationship = [this](int16_t from, int16_t to, int var) -> std::optional<int16_t> {
         const auto rels = m_relationships.find(static_cast<uint16_t>(from));
-        if (rels == m_relationships.end()) return 0;
+        if (rels == m_relationships.end()) return std::nullopt;
         for (const auto& [other, r] : rels->second) {
             if (other != static_cast<uint16_t>(to)) continue;
             switch (var) {
@@ -435,7 +440,24 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             default: return 0;
             }
         }
-        return 0;
+        return std::nullopt;
+    };
+    m_vm.set_neighbor_relationship = [this](int16_t from, int16_t to, int var, int16_t value) {
+        auto& all = m_relationships[static_cast<uint16_t>(from)];
+        auto found = std::find_if(all.begin(), all.end(), [&](const auto& r) { return r.first == static_cast<uint16_t>(to); });
+        if (found == all.end()) found = all.insert(all.end(), {static_cast<uint16_t>(to), Relationship{}});
+        Relationship& r = found->second;
+        const Relationship before = r;
+        switch (var) {
+        case 0: r.daily = value; break;
+        case 1: r.flags = (r.flags & ~0xFFFFu) | static_cast<uint16_t>(value); break;
+        case 2: r.lifetime = value; break;
+        case 3: r.family = value; break;
+        default: return;
+        }
+        if (r.daily != before.daily || r.flags != before.flags || r.lifetime != before.lifetime || r.family != before.family) {
+            log::debug("Relationship of neighbor {} to {}: {}/{}, state {:X}", from, to, r.daily, r.lifetime, r.flags);
+        }
     };
     m_vm.neighbor_data = [this, people](int16_t neighbor, int index, bool person_data) -> std::optional<int16_t> {
         uint32_t guid = 0;
@@ -1023,6 +1045,34 @@ void NeighborhoodView::note_bounds(int id, const Model& model)
     if (b[0] <= b[3]) m_model_bounds[id] = b;
 }
 
+void NeighborhoodView::update_script_lights(double dt)
+{
+    // Lamps told to go on or off do, whatever the hour; one left to itself
+    // ("Auto-Lights") comes on at night as the others do. (Both are kept in
+    // what the lamps share: 1 whether it was told, 2 whether it's on.)
+    constexpr uint32_t kLampGroup = 0x7F60C397;
+    constexpr size_t kTold = 1, kOn = 2;
+    constexpr int16_t kStateOn = 2; // "Lamp On/Off States"
+    if (m_selected < 0) return;
+    for (const auto& [id, o] : m_vm_objects) {
+        if (o.semi_group != kLampGroup || o.semi_attributes.size() <= kOn) continue;
+        const float level = o.semi_attributes[kOn] == kStateOn ? 1.0f : 0.0f;
+        if (o.semi_attributes[kTold] != 0) m_script_lights.try_emplace(id, ScriptLight{level, level, 0});
+    }
+    for (auto it = m_script_lights.begin(); it != m_script_lights.end();) {
+        const auto o = m_vm_objects.find(it->first);
+        const Pickable* p = pickable_of(it->first);
+        ScriptLight& light = it->second;
+        const float step = light.per_second * static_cast<float>(dt);
+        light.level += std::clamp(light.goal - light.level, -step, step);
+        const bool lamp = o != m_vm_objects.end() && o->second.semi_group == kLampGroup;
+        const bool by_itself = lamp && (o->second.semi_attributes.size() <= kTold || o->second.semi_attributes[kTold] == 0);
+        if (p && m_lot_contents_start + p->offset < m_instances.size()) m_instances[m_lot_contents_start + p->offset].lamp = by_itself ? -1.0f : light.level;
+        if (o == m_vm_objects.end() || by_itself) it = m_script_lights.erase(it);
+        else ++it;
+    }
+}
+
 std::vector<gfx::PointLight> NeighborhoodView::scene_lamps() const
 {
     std::vector<gfx::PointLight> out;
@@ -1035,7 +1085,9 @@ std::vector<gfx::PointLight> NeighborhoodView::scene_lamps() const
         if (!inst.visible && !cut) continue;
         auto it = m_glow_points.find(inst.model);
         if (it == m_glow_points.end()) continue;
-        for (const gfx::PointLight& p : it->second) out.push_back({inst.world.project(p.position), p.radius, p.strength});
+        if (inst.lamp >= 0 && inst.lamp < 0.01f) continue; // switched off
+        const float bright = inst.lamp < 0 ? 1.0f : inst.lamp;
+        for (const gfx::PointLight& p : it->second) out.push_back({inst.world.project(p.position), p.radius, p.strength * bright});
     }
     for (size_t i = 0; i < m_previews.size(); ++i) {
         if (preview_shown(i)) out.insert(out.end(), m_previews[i].lamps.begin(), m_previews[i].lamps.end());
@@ -1092,6 +1144,11 @@ int NeighborhoodView::sim_model_id(const std::filesystem::path& character_file, 
     }
     m_model_ids[key] = id;
     return id;
+}
+
+bool NeighborhoodView::has_animation(const std::string& name) const
+{
+    return !name.empty() && m_resources.find(key_from_name(name, group_ids::Scenegraph, type_ids::Animation)).has_value();
 }
 
 std::shared_ptr<const Animation> NeighborhoodView::animation(const std::string& name)
@@ -3202,6 +3259,7 @@ void NeighborhoodView::update(double dt)
     }
     update_doors();
     animate_objects(sim_dt);
+    update_script_lights(dt);
     // (Movies keep their own time, as their sound does, and stand while paused.)
     if (sim_dt > 0) m_broadcasts.update(dt);
     ride_along(sim_dt);
@@ -3898,11 +3956,52 @@ int NeighborhoodView::pick_object(const gfx::Vec3& a, const gfx::Vec3& b) const
     return best;
 }
 
+bool NeighborhoodView::run_at_once(Walker& w, size_t object, const std::string& action, uint16_t tree, const std::vector<int16_t>& args)
+{
+    const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+    if (!tree || object >= pickables.size()) return false;
+    const Pickable& p = pickables[object];
+    auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
+    auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
+    if (me == m_vm_objects.end() || owner == m_vm_objects.end() || !owner->second.guid) return false;
+    std::optional<MenuEntry> entry;
+    for (const MenuEntry& e : menu_of(p, 0)) {
+        if (e.immediate && e.action == tree && (!entry || e.name == action)) entry = e;
+    }
+    if (!entry) return false;
+    set_script_globals();
+    lab_interaction_started(w, p, action);
+    // Which interaction it is, on what (see start_activity), as long as it
+    // runs: the Sim may be in the middle of another.
+    constexpr size_t kCurrentInteraction = 21, kCurrentObject = 80;
+    auto& data = me->second.person_data;
+    const auto before = data;
+    if (data.size() > kCurrentObject) {
+        data[kCurrentInteraction] = static_cast<int16_t>(entry->name_index);
+        data[kCurrentObject] = owner->first;
+    }
+    const VmObject owner_copy = owner->second; // the map may grow while it runs
+    m_vm.run_immediately(tree, me->first, owner_copy, args, [&](const SimAntics::PlanStep& st) {
+        if (st.object_animation.empty()) return;
+        update_script_graphics();
+        if (const Pickable* on = pickable_of(st.object)) play_object_animation(on->offset, on->resource, st.object_animation, false, st.mirrored, st.backwards);
+    });
+    me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
+    if (me != m_vm_objects.end() && before.size() > kCurrentObject && me->second.person_data.size() > kCurrentObject) {
+        me->second.person_data[kCurrentInteraction] = before[kCurrentInteraction];
+        me->second.person_data[kCurrentObject] = before[kCurrentObject];
+    }
+    log::info("{} on {}: run at once", action, p.resource);
+    update_script_graphics();
+    return true;
+}
+
 void NeighborhoodView::go_to_object(size_t object, const std::string& action, uint16_t tree, int walker, std::vector<int16_t> args)
 {
     if (walker < 0) walker = m_selected_sim;
     if (walker < 0 || static_cast<size_t>(walker) >= m_walkers.size() || m_selected < 0) return;
     Walker& w = m_walkers[static_cast<size_t>(walker)];
+    if (run_at_once(w, object, action, tree, args)) return;
     if (w.activity) {
         Walker::Queued next;
         next.object = object;
@@ -4367,6 +4466,7 @@ std::string NeighborhoodView::script_object_model(const VmObject& o)
     auto list = StringTable::parse(*data, error);
     if (!list) return {};
     const auto hidden_model = [](const std::string& name) {
+        if (name == "-") return true;  // a list's placeholder entry
         const std::string lower = lowercase(name);
         for (const char* mark : {"null", "placeholder", "marker", "reservetile", "groupconversation", "footprint", "debug", "dummy"}) {
             if (lower.find(mark) != std::string::npos) return true;
@@ -4486,6 +4586,7 @@ void NeighborhoodView::forget_script_objects()
     m_adopted.clear();
     m_script_pickables.clear();
     m_script_held.clear();
+    m_script_lights.clear();
     m_script_held_bone.clear();
     m_script_held_posed.clear();
     m_script_held_pose.clear();
@@ -5117,6 +5218,12 @@ void NeighborhoodView::set_up_script_hooks()
         default: return std::nullopt;
         }
     };
+    m_vm.change_light = [this](int16_t object, int level, int ticks) {
+        constexpr float kTicksPerSecond = 30.0f;
+        ScriptLight& light = m_script_lights.try_emplace(object, ScriptLight{level > 0 ? 0.0f : 1.0f, 0, 0}).first->second;
+        light.goal = static_cast<float>(level) / 100.0f;
+        light.per_second = ticks > 0 ? kTicksPerSecond / static_cast<float>(ticks) : 1e9f;
+    };
     m_vm.object_overlay = [this](int16_t object, const std::string& name) {
         // (Of several, the last: how it's carried.)
         overlay_script_object(object, name.substr(name.rfind(',') + 1));
@@ -5225,6 +5332,7 @@ void NeighborhoodView::set_up_script_hooks()
             }
         }
     };
+    m_vm.animation_exists = [this](const std::string& name) { return has_animation(name + "_anim"); };
     m_vm.stop_overlay = [this](int16_t sim, const std::string& name) {
         for (Walker& w : m_walkers) {
             if (w.object_id != static_cast<uint16_t>(sim)) continue;
@@ -5235,7 +5343,7 @@ void NeighborhoodView::set_up_script_hooks()
     };
     // An interaction a script queues for a Sim (eating what it just got):
     // done once what it's doing ends, unless the player queued something.
-    m_vm.push_interaction = [this](int16_t sim, int16_t object, int row, bool continuation) {
+    m_vm.push_interaction = [this](int16_t sim, int16_t object, int row, bool continuation, const std::vector<int16_t>& args) {
         Walker* who = nullptr;
         for (Walker& w : m_walkers) {
             if (static_cast<int16_t>(w.object_id) == sim) who = &w;
@@ -5261,7 +5369,7 @@ void NeighborhoodView::set_up_script_hooks()
         const int16_t hidden = pick >= pickables.size() ? object : int16_t{0};
         // Onto the end of the Sim's queue (one script may queue several: a
         // book each to put away), once.
-        auto same = [&](const Walker::Queued& q) { return !q.walk && q.hidden == hidden && (hidden || q.object == pick) && q.tree == entry->action; };
+        auto same = [&](const Walker::Queued& q) { return !q.walk && q.hidden == hidden && (hidden || q.object == pick) && q.tree == entry->action && q.args == args; };
         if ((who->queued && same(*who->queued)) || std::any_of(who->later.begin(), who->later.end(), same)) return true;
         log::info("A script queued {} on {} for the Sim{}", entry->name, object, who->queued ? " (after what it has queued)" : "");
         Walker::Queued q;
@@ -5269,6 +5377,7 @@ void NeighborhoodView::set_up_script_hooks()
         q.hidden = hidden;
         q.action = entry->name;
         q.tree = entry->action;
+        q.args = args;
         q.autonomous = true; // not the player's: shown in the queue as the Sim's own
         // Pushed by an interaction on something not on show, for the same
         // Sim: that one waits for it, first.
@@ -5799,6 +5908,12 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         }
         auto path = m_walk_map.find_path(w.level, {sx, sy}, level, {tx, ty});
         if (path.empty()) continue;
+        // (It leads as near as it can: not there, that's no way there. A Sim
+        // that stopped in front of a sofa whose free side was walled in got
+        // into it from that side, a tile away.)
+        const auto& end = path.back();
+        const bool same_tile = std::floor(end.x) == std::floor(tx) && std::floor(end.y) == std::floor(ty);
+        if (end.level != level || (!same_tile && std::hypot(end.x - tx, end.y - ty) > 0.3f)) continue;
         if (step_in) path.push_back({gx, gy, path.back().z, path.back().level, false});
         float length = 0, px = sx, py = sy;
         for (const auto& wp : path) {
@@ -5867,19 +5982,26 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
     return true;
 }
 
+namespace {
+// An object's half of what a Sim of some age does with it ("o2a-", "o2c-").
+bool is_object_half(const std::string& name) { return starts_with_ci(name, "o2") && name.size() > 4 && name[3] == '-'; }
+} // namespace
+
 std::pair<std::string, bool> NeighborhoodView::played_by(const Walker& w, const std::string& name, bool mirrored)
 {
     // Scripts name the adult animations; children and toddlers have their own.
+    // (Teens and elders do as adults where their own lists don't say.)
     char age = 'a';
     if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end()) age = sim->second.rig.age;
-    const char letter = age == 'c' ? 'c' : age == 'p' ? 't' : 'a';
+    const char letter = age == 'b' ? 'a' : age;
     // (The Sim's, "a2o-" or "a-", or an object's half, "o2a-".)
     const size_t at = starts_with_ci(name, "o2") ? 2 : 0;
     if (letter == 'a' || name.size() < at + 2 || (name[at] != 'a' && name[at] != letter)) return {name, mirrored};
     if (at == 0 && name[1] != '-' && name[1] != '2') return {name, mirrored};
     std::string own = name;
     own[at] = letter;
-    if (animation(own + "_anim")) return {own, mirrored};
+    if ((age == 't' || age == 'e') && name[at] == 'a') return {name, mirrored};
+    if (has_animation(own + "_anim")) return {own, mirrored};
     // A child gets into a chair from its left ("getIn-W") where an adult is
     // drawn doing so from the right ("getIn-E"), and the child's lists name
     // the right all the same: its own the other way round. (An adult's left
@@ -5889,12 +6011,12 @@ std::pair<std::string, bool> NeighborhoodView::played_by(const Walker& w, const 
         const size_t side = other.find(from);
         if (side == std::string::npos || (side + 2 < other.size() && other[side + 2] != '-')) continue;
         other.replace(side, 2, to);
-        if (animation(other + "_anim")) return {other, !mirrored};
+        if (has_animation(other + "_anim")) return {other, !mirrored};
     }
     // Its own list may name one it doesn't have.
     if (name[at] == letter) {
         own[at] = 'a';
-        if (animation(own + "_anim")) return {own, mirrored};
+        if (has_animation(own + "_anim")) return {own, mirrored};
     }
     return {name, mirrored};
 }
@@ -5925,7 +6047,7 @@ bool NeighborhoodView::play_script_animation(Walker& w, const SimAntics::PlanSte
         // Nor do flowers, wilting for seven seconds after too much water: the
         // Sim stood there with the can gone.
         const bool flowers = starts_with_ci(st.object_animation, "o-flowers");
-        if (object_seconds <= 0 || flowers || st.on_its_own || starts_with_ci(st.object_animation, "o2a-") || starts_with_ci(st.object_animation, "o2c-")) return false;
+        if (object_seconds <= 0 || flowers || st.on_its_own || is_object_half(st.object_animation)) return false;
         a.wait_left = object_seconds;
         return true;
     }
@@ -7588,8 +7710,10 @@ void NeighborhoodView::place_rig_contents(const Walker& w, int16_t rig)
     // The rig's half of what the Sim plays.
     const std::string& sim = w.activity->animation_name;
     std::shared_ptr<const Animation> anim;
-    for (const char* prefix : {"a-", "a2o-"}) {
-        if (!anim && starts_with_ci(sim, prefix)) anim = animation("o2a-" + sim.substr(std::string(prefix).size()) + "_anim");
+    if (const size_t dash = sim.find('-'); (dash == 1 || (dash == 3 && sim[1] == '2')) && dash + 1 < sim.size()) {
+        const char age = static_cast<char>(std::tolower(static_cast<unsigned char>(sim[0])));
+        anim = animation(std::string("o2") + age + sim.substr(dash) + "_anim");
+        if (!anim) anim = animation("o2a" + sim.substr(dash) + "_anim");
     }
     if (!anim) return; // (it holds where it was)
     const auto pose = pose_skeleton(*skeleton, *anim, static_cast<float>(w.activity->time / Animation::kSecondsPerTick), Animation::Skeletons::Object);

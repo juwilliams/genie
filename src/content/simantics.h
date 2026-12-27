@@ -136,6 +136,9 @@ public:
     struct ActionString {
         std::string name;
         std::array<int16_t, 4> args{};
+        // What its tokens are filled in from ("Greet $NameLocal:2").
+        std::vector<int16_t> locals;
+        uint32_t private_group = 0;
     };
     std::vector<ActionString> action_strings;
 
@@ -287,6 +290,11 @@ public:
     // thread. Animations it asks for are handed to `animate` and taken as
     // played; other waits as over.
     void run_entry(int16_t id, size_t entry, const std::function<void(const PlanStep&)>& animate);
+    // Runs an interaction's action on Sim `sim` at once, whatever the Sim is
+    // doing, to its end, as the game does those marked to run immediately:
+    // they queue the real one, or need no Sim there (a light switched on).
+    void run_immediately(uint16_t tree, int16_t sim, const VmObject& owner, std::vector<int16_t> args,
+        const std::function<void(const PlanStep&)>& animate);
     // The same for the script named `name` in the object's group or its kind's; false if neither has one.
     bool run_named(int16_t id, const std::string& name);
     // A Sim has got up from a seat its script left it in: the end of the seat's
@@ -360,7 +368,9 @@ public:
     // What the neighborhood keeps of one Sim's relationship with another, by
     // neighbor ids: number `var` of it (0 daily, 1 its state bits, 2
     // lifetime, 3 how they're family); 0 when there's none.
-    std::function<int16_t(int16_t from, int16_t to, int var)> neighbor_relationship;
+    std::function<std::optional<int16_t>(int16_t from, int16_t to, int var)> neighbor_relationship;
+    // Sets one, making the relationship if there is none.
+    std::function<void(int16_t from, int16_t to, int var, int16_t value)> set_neighbor_relationship;
     // How many community lots the neighborhood has (the phone offers a taxi
     // to them only if there are any).
     std::function<int()> community_lot_count;
@@ -421,6 +431,13 @@ public:
     std::function<void(int16_t sim, const SimOverlay& overlay)> overlay;
     // One of them (by its animation's name) or, with "", all of them stopped.
     std::function<void(int16_t sim, const std::string& animation)> stop_overlay;
+    // Change Light: an object's light to `level`, 0 to 100, over so many ticks.
+    std::function<void(int16_t object, int level, int ticks)> change_light;
+    // Whether the game has an animation by this name (without "_anim").
+    std::function<bool(const std::string& name)> animation_exists;
+    // What a social's list means by "soc-hug-hugger" between Sims of two ages
+    // ('a', 'c', ...): "a2c-soc-hug-hugger", or the nearest there is.
+    static std::string social_animation(const std::string& name, char mine, char theirs, const std::function<bool(const std::string&)>& exists);
     // One that played once ran out: its events script hears so.
     void overlay_ran_out(int16_t sim, const std::string& animation);
     // An object's overlay (Animate Overlay on an object): its id and the animation's name.
@@ -472,7 +489,7 @@ public:
     // table) of `object` for the Sim `sim` to do next; false if it can't.
     // (continuation: pushed by the Sim's own interaction at its priority,
     // which waits for it.)
-    std::function<bool(int16_t sim, int16_t object, int interaction, bool continuation)> push_interaction;
+    std::function<bool(int16_t sim, int16_t object, int interaction, bool continuation, const std::vector<int16_t>& args)> push_interaction;
 
     // Want Satisfy, live only: something a Sim wants or fears happened to the
     // Sim `owner` (an object id), about `subject` (an object id, or 0), with a
@@ -559,6 +576,14 @@ private:
     // Runs what `taken`, just taken into my hand, says of how to hold it
     // ("CT - Set Carry") on top of the stack; false if it has nothing.
     bool push_carry(std::vector<Frame>& stack, int16_t taken);
+    // Whether the game has what an age's list names: some name a child's
+    // ("o2c-cake-carry") that was never made, and the adults' is played.
+    bool there(const std::string& name) const;
+    std::vector<uint32_t> list_groups(uint8_t where, const Frame& f) const;
+    const VmObject* other_sim(const VmObject& sim, Frame& f, VmObject& me);
+    // The animation a text list names for a Sim, and the group it's in.
+    std::pair<std::string, uint32_t> sim_animation_entry(uint16_t table, uint16_t index, uint8_t where, const Frame& f,
+        const VmObject& sim, const VmObject* with);
     std::optional<PlanStep> animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed);
     std::optional<float> distance(int16_t a, int16_t b, int& levels);
 

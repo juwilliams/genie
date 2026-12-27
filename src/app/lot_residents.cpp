@@ -369,7 +369,7 @@ void NeighborhoodView::bring_in_shopping()
             if (!basket) continue;
             if (auto b = m_vm_objects.find(*basket); b != m_vm_objects.end()) b->second.attributes = attributes;
             log::info("Sim {} brings home groceries ({} food units)", sim, attributes.empty() ? 0 : attributes[0]);
-            if (m_vm.push_interaction) m_vm.push_interaction(sim, *basket, static_cast<int>(kPutAway), false);
+            if (m_vm.push_interaction) m_vm.push_interaction(sim, *basket, static_cast<int>(kPutAway), false, {});
         }
     }
 }

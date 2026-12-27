@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <map>
+#include <set>
 #include <vector>
 
 using namespace genie;
@@ -1168,4 +1169,174 @@ TEST_CASE("a routing slot every object shares is read from the globals")
     CHECK(t.wait.kind == SimAntics::WaitKind::Route);
     CHECK(t.wait.shared);
     CHECK(t.wait.spot && t.wait.spot->min_proximity == 2.0f);
+}
+
+TEST_CASE("an animation comes from the Sim's own age's list, in the object's, the shared or the global lists as the script says")
+{
+    constexpr uint32_t kShared = 0x7F00AA55, kGlobals = group_ids::GlobalBehavior;
+    // Entry 0 of the adults' list from the object's own list, from the shared
+    // one (operand 7 is 1), then of 0x80, always global; then a social's.
+    const auto code = script("Play", 0x8007, 0, 0,
+        {{0x006A, 1, 1, {0, 0, 0, 0x20, 0, 0, 0x81, 0}}, {0x006A, 2, 2, {0, 0, 0, 0x20, 0, 0, 0x81, 1}},
+            {0x006A, 3, 3, {0, 0, 0, 0x20, 0, 0, 0x80, 0}}, {0x006A, T, T, {0, 0, 0, 0x20, 0, 0, 0x83, 0}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, other;
+    me.id = 1;
+    other.id = 2;
+    other.private_group = kGroup;
+    other.semi_group = kShared;
+    me.person = other.person = true;
+    me.person_data.assign(80, 0);
+    other.person_data.assign(80, 0);
+    other.person_data[58] = 3; // a child
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &other}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    const std::map<std::pair<uint32_t, uint16_t>, std::string> lists{{{kGroup, 0x81}, "a2o-tub-own"}, {{kGroup, 0x8A}, "t2o-tub-own"},
+        {{kGroup, 0x82}, "*"}, {{kShared, 0x82}, "c2o-never-made"}, {{kShared, 0x81}, "a2o-tub-shared"}, {{kGlobals, 0x81}, "a-global"}, {{kGlobals, 0x82}, "c-global"},
+        {{kGroup, 0x83}, "soc-hug-hugger"}};
+    auto names = [&](uint32_t group, uint16_t table, uint16_t i) {
+        auto it = lists.find({group, table});
+        return i == 0 && it != lists.end() ? it->second : std::string{};
+    };
+    const std::set<std::string> exist{"a2c-soc-hug-hugger", "c2c-soc-hug-hugger", "t2o-tub-own", "c-global"};
+    vm.animation_exists = [&](const std::string& n) { return exist.contains(n); };
+    auto played = [&](int16_t age) {
+        me.person_data[58] = age;
+        std::vector<std::string> out;
+        for (const auto& step : vm.plan(0x1000, me, other, 2, names).steps) out.push_back(step.sim_animation);
+        return out;
+    };
+    using Names = std::vector<std::string>;
+    CHECK(played(19) == (Names{"a2o-tub-own", "a2o-tub-shared", "a-global", "a2c-soc-hug-hugger"}));
+    // A teen has its own of one, and does as an adult otherwise.
+    CHECK(played(16) == (Names{"t2o-tub-own", "a2o-tub-shared", "a-global", "a2c-soc-hug-hugger"}));
+    // (A mark in the child's list is no animation: the adults'.)
+    CHECK(played(3) == (Names{"a2o-tub-own", "a2o-tub-shared", "c-global", "c2c-soc-hug-hugger"}));
+}
+
+TEST_CASE("scripts see what two Sims are to each other in the neighborhood")
+{
+    // The lasting feeling (2) between the stack object and me into temp 0,
+    // if they know each other; then the daily one (0) is set to 120.
+    const std::vector<uint8_t> read{2, 1, 10, 0, 0, 3, 11, 0, 8, 0, 0, 0, 0, 0, 0, 0};
+    const std::vector<uint8_t> write{0, 4, 10, 0, 0, 3, 11, 0, 7, 120, 0, 0, 0, 0, 0, 0};
+    const auto code = script("Friends?", 0x8007, 0, 0, {{0x001A, 1, F, read}, {0x001A, T, F, write}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, friend_;
+    me.id = 1;
+    me.data.assign(16, 0);
+    me.data[11] = 1;
+    friend_.id = 2;
+    friend_.private_group = kGroup;
+    me.person = friend_.person = true;
+    me.person_data.assign(80, 0);
+    friend_.person_data.assign(80, 0);
+    me.person_data[31] = 7;
+    friend_.person_data[31] = 9;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &friend_}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    std::optional<int16_t> lasting;
+    std::vector<int> set;
+    vm.neighbor_relationship = [&](int16_t from, int16_t to, int) -> std::optional<int16_t> {
+        CHECK(from == 9 && to == 7);
+        return lasting;
+    };
+    vm.set_neighbor_relationship = [&](int16_t from, int16_t to, int var, int16_t value) { set = {from, to, var, value}; };
+    CHECK(!vm.start(0x1000, me, friend_, 2).result); // strangers
+    CHECK(set.empty());
+    lasting = 62;
+    CHECK(vm.start(0x1000, me, friend_, 2).result);
+    CHECK(me.temps[0] == 62);
+    CHECK((set == std::vector<int>{9, 7, 0, 100}));
+}
+
+TEST_CASE("Change Light takes its level and time from the script or from temps")
+{
+    const auto code = script("Off, On", 0x8007, 0, 0,
+        {{0x006F, 1, F, {0, 0, 10, 0, 0, 30, 0, 0}}, {0x006F, T, F, {0, 3, 10, 0, 0, 30, 0, 0}}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject lamp;
+    lamp.id = 4;
+    lamp.private_group = kGroup;
+    SimAntics vm(library, [&](int16_t id) -> VmObject* { return id == 4 ? &lamp : nullptr; });
+    std::vector<int> seen;
+    vm.change_light = [&](int16_t object, int level, int ticks) { seen.insert(seen.end(), {object, level, ticks}); };
+    lamp.temps[0] = 80;
+    lamp.temps[1] = 5;
+    CHECK(vm.start(0x1000, lamp, lamp, 4).done);
+    CHECK((seen == std::vector<int>{4, 0, 30, 4, 80, 5}));
+}
+
+TEST_CASE("an interaction that runs at once is offered, and marked")
+{
+    std::vector<InteractionEntry> entries(2);
+    entries[0].action = 0x1000;
+    entries[0].flags = 0x0C00 | InteractionEntry::kRunImmediately;
+    entries[1].action = 0x1001;
+    entries[1].flags = 0x0C00;
+    entries[1].name_index = 1;
+    StringTable names;
+    for (const char* n : {"Turn On", "Dust"}) names.entries.push_back({1, n, {}});
+    const auto menu = menu_entries(entries, names, 'a');
+    CHECK(menu.size() == 2);
+    CHECK(menu[0].immediate && !menu[1].immediate);
+}
+
+TEST_CASE("an interaction a script starts is given what its own was, or temps 4 to 7")
+{
+    // Interaction 2 of the object in local 0, onto the stack object.
+    const auto passing = [](uint8_t how) { return std::vector<uint8_t>{2, 0, 3, 2, 0, 10, 0, 0, 10, 0, 0, 10, 0, 0, how, 0}; };
+    const auto code = script("Have A...", 0x8007, 2, 1, {{0x000D, 1, F, passing(1)}, {0x000D, 2, F, passing(4)}, {0x000D, T, F, passing(0)}});
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, code}}), error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, fridge;
+    me.id = 1;
+    me.person = true;
+    me.temps[4] = 40;
+    me.temps[5] = 50;
+    fridge.id = 2;
+    fridge.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &fridge}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    std::vector<std::vector<int16_t>> given;
+    vm.push_interaction = [&](int16_t, int16_t, int row, bool, const std::vector<int16_t>& args) {
+        CHECK(row == 2);
+        given.push_back(args);
+        return true;
+    };
+    CHECK(vm.start(0x1000, me, fridge, 2, std::vector<int16_t>{7, 11}).result);
+    CHECK(given.size() == 3);
+    if (given.size() == 3) {
+        CHECK(given[0].size() >= 2 && given[0][0] == 7 && given[0][1] == 11);
+        CHECK((given[1] == std::vector<int16_t>{40, 50, 0, 0}));
+        CHECK(given[2].empty());
+    }
 }

@@ -30,6 +30,8 @@ struct InteractionEntry {
     uint32_t name_index = 0;
 
     // Bits of `flags`.
+    // Its script runs as it's picked, whatever the Sim is doing, and queues
+    // what there is to do ("Grab a Slice", "Turn On.../This Light").
     static constexpr uint16_t kRunImmediately = 0x0004;
     static constexpr uint16_t kNotShown = 0x0020; // offered by other objects' scripts (being shooed away, ...)
     static constexpr uint16_t kDebug = 0x0080;
@@ -61,6 +63,7 @@ struct MenuEntry {
     std::string name;
     uint16_t action = 0, guard = 0; // guard 0: always offered
     uint32_t name_index = 0;        // its number, as scripts know it ("ci: Current Interaction Index")
+    bool immediate = false;         // InteractionEntry::kRunImmediately
 };
 std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, char age);
 

@@ -65,14 +65,21 @@ constexpr double kResetAfter = 60.0;   // after the cancel: take it off the Sim
 
 } // namespace
 
-void NeighborhoodView::start_sweep(std::filesystem::path path, bool catalog, int part, int parts, std::string only)
+void NeighborhoodView::start_sweep(SweepOptions options)
 {
+    const bool catalog = options.over == SweepOver::Catalog;
+    const int part = options.part, parts = options.parts;
+    m_lab_shown = false; // in the way of its pictures (F9 brings it back)
     m_sweep = std::make_unique<Sweep>();
-    m_sweep->path = std::move(path);
+    m_sweep->path = std::move(options.path);
     m_sweep->over_catalog = catalog;
+    m_sweep->over_socials = options.over == SweepOver::Socials;
     m_sweep->part = part;
     m_sweep->parts = parts;
-    m_sweep->only = lower_text(std::move(only));
+    m_sweep->only = lower_text(std::move(options.only));
+    for (const auto& [name, letter] : {std::pair{"toddler", 'p'}, {"child", 'c'}, {"teen", 't'}, {"adult", 'a'}, {"elder", 'e'}}) {
+        if (options.as == name) m_sweep->age = letter;
+    }
     if (catalog) {
         std::set<std::string> seen;
         std::vector<BuyItem> all;
@@ -108,16 +115,20 @@ void NeighborhoodView::start_sweep(std::filesystem::path path, bool catalog, int
 // The object of a flame (as the Grim Reaper's "Fire - Put Out" looks for).
 static constexpr uint32_t kFireGuid = 0x24C95F99;
 
+bool NeighborhoodView::sweep_picks(const Walker& w) const { return w.household && walker_age(w) == m_sweep->age; }
+
 void NeighborhoodView::sweep_list()
 {
     Sweep& s = *m_sweep;
     if (s.sim < 0) {
-        // The Sim: the family's first adult.
+        // The Sim: the family's first adult, or who was asked for.
         for (size_t i = 0; i < m_walkers.size() && s.sim < 0; ++i) {
-            const auto it = m_animated_sims.find(m_walkers[i].model);
-            if (m_walkers[i].household && it != m_animated_sims.end() && it->second.rig.age == 'a') s.sim = static_cast<int>(i);
+            if (sweep_picks(m_walkers[i])) s.sim = static_cast<int>(i);
         }
-        if (s.sim < 0) s.sim = 0;
+        if (s.sim < 0) {
+            log::warn("Sweep: nobody of that age lives here; the first Sim does it");
+            s.sim = 0;
+        }
         const Walker& home = m_walkers[static_cast<size_t>(s.sim)];
         s.home_x = home.x;
         s.home_y = home.y;
@@ -126,6 +137,10 @@ void NeighborhoodView::sweep_list()
     }
     select_sim(s.sim);
     const Walker& w = m_walkers[static_cast<size_t>(s.sim)];
+    if (s.over_socials) {
+        sweep_list_socials();
+        return;
+    }
     const auto me = m_vm_objects.find(static_cast<int16_t>(w.object_id));
     set_script_globals();
 
@@ -141,7 +156,7 @@ void NeighborhoodView::sweep_list()
         if (!p.object_id || !seen.insert(lower_text(p.resource)).second) continue;
         const auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
         if (owner == m_vm_objects.end() || owner->second.person) continue;
-        for (const MenuEntry& e : menu_of(p, 'a')) {
+        for (const MenuEntry& e : menu_of(p, s.age)) {
             m_vm.action_strings.clear();
             bool offered = true;
             if (e.guard && me != m_vm_objects.end() && owner->second.guid) {
@@ -163,6 +178,7 @@ void NeighborhoodView::sweep_list()
                     if (s.items[i].pick == k && s.items[i].interaction == name) return;
                 }
                 s.items.push_back({k, p.resource, name, e.action, std::move(args)});
+                s.items.back().immediate = e.immediate;
             };
             if (!m_vm.action_strings.empty()) {
                 for (const SimAntics::ActionString& a : m_vm.action_strings) add(offered_name(a, static_cast<int16_t>(w.object_id)), std::vector<int16_t>(a.args.begin(), a.args.end()));
@@ -236,7 +252,7 @@ void NeighborhoodView::sweep_finish_item()
     } else if (s.cancelled) {
         outcome = "ran too long (cancelled)";
     } else if (s.activities.empty()) {
-        outcome = "no script ran";
+        outcome = item.immediate ? "done at once" : "no script ran";
     } else {
         outcome = "ended";
         for (const std::string& a : s.activities) {
@@ -408,8 +424,7 @@ void NeighborhoodView::sweep_update(double dt)
         for (int16_t id : flames) m_vm.remove_object(id);
         // (The next adult goes on if this one died all the same.)
         for (size_t i = 0; i < m_walkers.size() && !m_walkers[static_cast<size_t>(s.sim)].household; ++i) {
-            const auto it = m_animated_sims.find(m_walkers[i].model);
-            if (m_walkers[i].household && it != m_animated_sims.end() && it->second.rig.age == 'a') s.sim = static_cast<int>(i);
+            if (sweep_picks(m_walkers[i])) s.sim = static_cast<int>(i);
         }
         sweep_begin_checks();
         s.started = s.clock;
@@ -444,12 +459,31 @@ void NeighborhoodView::sweep_update(double dt)
             place_walker(w);
         }
         log::info("Sweep {}/{}: {} on {}", s.next + 1, s.items.size(), item.interaction, item.object);
+        // (In sight, for pictures.)
+        const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+        if (item.with || item.pick >= pickables.size()) {
+            look_closely_at(w.level, {w.x, w.y, w.z + 0.8f});
+        } else {
+            const gfx::Mat4& at = pickables[item.pick].local;
+            look_closely_at(m_walk_map.level_at(at.m[12], at.m[13], at.m[14]), {at.m[12], at.m[13], at.m[14] + 0.5f});
+        }
+        if (item.with) {
+            m_social_answer = item.accepted;
+            approach_sim(w, item.with, item.interaction);
+            return;
+        }
+        s.began = item.immediate;
         go_to_object(item.pick, item.interaction, item.tree, s.sim, item.args);
         return;
     }
     case Sweep::Phase::Running: {
         Walker& w = m_walkers[static_cast<size_t>(s.sim)];
-        const bool busy = w.activity || w.walking() || w.pending_tree || w.queued || !w.later.empty();
+        bool busy = w.activity || w.walking() || w.pending_tree || w.queued || !w.later.empty() || w.social_with;
+        if (const SweepItem& item = s.items[s.next]; item.with) {
+            // (Both to their end.)
+            const Walker* other = walker_by_id(item.with);
+            busy = busy || (other && other->activity && other->activity->with_sim == w.object_id);
+        }
         if (busy) {
             s.began = true;
             s.idle = 0;

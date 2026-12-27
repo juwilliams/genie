@@ -13,6 +13,8 @@
 namespace genie {
 
 namespace type_ids {
+inline constexpr uint32_t ScenegraphPointLight = 0xC9C81BA9;
+inline constexpr uint32_t ScenegraphSpotLight = 0xC9C81BAD;
 inline constexpr uint32_t ScenegraphCres = 0xE519C933; // resource node tree (model root)
 inline constexpr uint32_t ScenegraphShpe = 0xFC6EB1F7; // shape: meshes per LOD + material binds
 inline constexpr uint32_t ScenegraphGmnd = 0x7BA3838C; // geometry node: points at a GMDC
@@ -94,7 +96,7 @@ struct Block {
     std::vector<Ref> children;
     std::vector<Ref> extensions; // node's extension blocks (bone data, data lists)
 
-    Ref location;            // cResourceNode: external resource it stands for
+    Ref location;            // cResourceNode: external resource it stands for; cLightRefNode: its light
     std::vector<Ref> shapes; // cShapeRefNode
 
     // cShape

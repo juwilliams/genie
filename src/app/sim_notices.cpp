@@ -3,6 +3,7 @@
 // welcome you to the neighborhood", a Sim's "Okay, I'll be right over"),
 // their tokens filled in, handed to the HUD's notification tray.
 
+#include "app/menu_screens.h"
 #include "app/neighborhood_view.h"
 
 #include "content/buy_catalog.h"
@@ -102,6 +103,8 @@ std::string NeighborhoodView::offered_name(const SimAntics::ActionString& a, int
     n.text = a.name;
     n.me = me;
     n.stack_object = a.args[0];
+    n.locals = a.locals;
+    n.private_group = a.private_group;
     std::copy(a.args.begin() + 1, a.args.end(), n.temps.begin());
     return fill_notice_tokens(n);
 }
@@ -112,7 +115,7 @@ std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& 
     // stack object), $Local:N / $Temp:N / $Param:N (a number), $NameLocal:N
     // (the name of the object whose id is in local N), $NeighborLocal:N (a
     // Sim by neighbor id), $Neighbor (the stack object, a Sim), $FullName,
-    // and $$ for a dollar sign before a number. Case doesn't matter.
+    // $PrivateString:N:M (text), $Money:N:M, and $$ for a dollar sign before a number. Case doesn't matter.
     auto value = [](const auto& values, int i) -> std::optional<int16_t> {
         if (i < 0 || static_cast<size_t>(i) >= values.size()) return std::nullopt;
         return values[static_cast<size_t>(i)];
@@ -156,11 +159,17 @@ std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& 
         auto is = [&](std::string_view name) { return word.size() == name.size() && starts_with_nocase(word, name); };
         if (is("Me")) text = notice_name(n.me);
         else if (is("FullName")) text = notice_name(n.me, true);
+        else if (is("Family")) {
+            // A visitor's last name ("Greet The Goth Family").
+            const std::string first = notice_name(n.stack_object), whole = notice_name(n.stack_object, true);
+            if (whole.size() > first.size() + 1) text = whole.substr(first.size() + 1);
+        }
         else if (is("Object") || is("Neighbor")) text = notice_name(n.stack_object);
         else if (is("Local")) { if (auto v = value(n.locals, arg)) text = std::to_string(*v); }
         else if (is("Temp")) { if (auto v = value(n.temps, arg)) text = std::to_string(*v); }
         else if (is("Param")) { if (auto v = value(n.args, arg)) text = std::to_string(*v); }
         else if (is("NameLocal")) { if (auto v = value(n.locals, arg)) text = notice_name(*v); }
+        else if (is("FullNameLocal")) { if (auto v = value(n.locals, arg)) text = notice_name(*v, true); }
         else if (is("NeighborLocal")) { if (auto v = value(n.locals, arg)) text = neighbor_name(*v); }
         else if (is("TimeLocal")) { if (auto v = value(n.locals, arg)) text = clock_hour(*v); }
         else if (is("DayFlags")) { if (auto v = value(n.locals, arg)) text = work_days(static_cast<uint16_t>(*v)); }
@@ -170,6 +179,22 @@ std::string NeighborhoodView::fill_notice_tokens(const SimAntics::Notification& 
             const auto entry = value(n.locals, arg), job = value(n.locals, numbers.size() > 1 ? numbers[1] : 0);
             const auto career = job ? m_vm_objects.find(*job) : m_vm_objects.end();
             if (entry && career != m_vm_objects.end()) text = text_entry(career->second.private_group, 0x93, static_cast<uint16_t>(*entry));
+        }
+        else if (is("PrivateString") || is("AspirationString")) {
+            // An entry of a list of text: which list is in one local, and
+            // which entry, from 1, in another ("Party Score: Good Time"). An
+            // aspiration's levels ("Fat Cat") are in the live mode's text.
+            const auto table = value(n.locals, arg), entry = value(n.locals, numbers.size() > 1 ? numbers[1] : -1);
+            if (table && entry && *entry > 0) {
+                const auto number = static_cast<uint16_t>(*entry - 1);
+                text = is("PrivateString") ? text_entry(n.private_group, static_cast<uint16_t>(*table), number)
+                                           : GameText(m_resources, kLanguage).get("Live.package", static_cast<uint16_t>(*table), number);
+            }
+        }
+        else if (is("Money") || is("Cash")) {
+            // An amount too large for one local: its low half and its high.
+            const auto low = value(n.locals, arg), high = value(n.locals, numbers.size() > 1 ? numbers[1] : -1);
+            if (low && high) text = std::to_string(static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint16_t>(*high)) << 16 | static_cast<uint16_t>(*low)));
         }
         else if (is("CatalogLocal")) {
             if (auto v = value(n.locals, arg)) {

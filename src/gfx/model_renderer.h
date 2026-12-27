@@ -23,6 +23,7 @@ struct ModelInstance {
                          // above 1 it also shines, emissive, that many times brighter
     bool visible = true;
     bool ground_only = false; // draw only ground-layer parts (a lot imposter's ground in the lot view)
+    float lamp = -1;          // how bright its light is, 0 (off) to 1, day or night; below 0 it comes on at night
     bool shadows = true;      // its drop shadows: off for a plate in a hand or on a table, where they'd be drawn over it
 };
 
@@ -109,7 +110,7 @@ private:
         int depth_bias = 0;
         bool cull = false;
         bool blend_with_opaque = false; // blended, but drawn with the opaque parts
-        bool night_only = false; // a lamp's glow: drawn at night only
+        bool night_only = false; // a lamp's glow: drawn at night only, or as the instance's `lamp` says
         // A sheet modelled as two layers in one place facing opposite ways (a
         // poster's front and back): each face shows only from the side its
         // normal faces, as the game's one-sided drawing shows it.
@@ -153,7 +154,7 @@ private:
     unsigned m_program = 0;
     int m_u_vp = -1, m_u_world = -1, m_u_alpha_ref = -1, m_u_textured = -1, m_u_diffuse = -1, m_u_alpha_mul = -1, m_u_lit = -1, m_u_highlight = -1;
     int m_u_eye = -1, m_u_one_sided = -1;
-    int m_u_sim = -1, m_u_unlit = -1, m_u_night = -1, m_u_night_only = -1, m_u_glow = -1, m_u_premul = -1;
+    int m_u_sim = -1, m_u_unlit = -1, m_u_night_only = -1, m_u_glow = -1, m_u_premul = -1;
     float m_night = 0;
     bool m_show_shadows = true;
     std::vector<Gpu> m_models;

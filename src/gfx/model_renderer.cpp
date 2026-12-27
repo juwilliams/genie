@@ -47,7 +47,6 @@ in vec3 v_world;
 uniform sampler2D u_tex;
 uniform float u_unlit;
 uniform float u_sim;
-uniform float u_night;
 uniform float u_night_only;
 uniform float u_glow;
 uniform float u_alpha_ref;
@@ -80,7 +79,7 @@ void main() {
     vec4 c = u_textured > 1.5 ? vec4(0.75, 0.75, 0.75, v_uv.x) : u_textured > 0.5 ? texture(u_tex, v_uv) : vec4(0.75, 0.75, 0.75, 1.0);
     if (c.a < u_alpha_ref) discard;
     c.a *= u_alpha_mul;
-    if (u_night_only > 0.5) c.a *= u_night;
+    if (u_night_only > 0.0) c.a *= u_night_only;
     if (u_lit > 0.5) {
         vec3 n = normalize(v_normal);
         vec3 light = scene_light(n, v_world, u_sim);
@@ -104,7 +103,7 @@ void main() {
         }
     } else {
         c.rgb *= u_diffuse;
-        if (u_night_only < 0.5) c.rgb *= u_unlit;
+        if (u_night_only <= 0.0) c.rgb *= u_unlit;
     }
     // Pre-multiplied colours are tinted by their own coverage.
     // A negative highlight tints red (Buy mode's object that can't go there).
@@ -131,7 +130,6 @@ bool ModelRenderer::init(std::string& error)
     m_u_world = gl::GetUniformLocation(m_program, "u_world");
     m_u_sim = gl::GetUniformLocation(m_program, "u_sim");
     m_u_unlit = gl::GetUniformLocation(m_program, "u_unlit");
-    m_u_night = gl::GetUniformLocation(m_program, "u_night");
     m_u_night_only = gl::GetUniformLocation(m_program, "u_night_only");
     m_u_glow = gl::GetUniformLocation(m_program, "u_glow");
     m_u_alpha_ref = gl::GetUniformLocation(m_program, "u_alpha_ref");
@@ -537,7 +535,8 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
             const bool is_blended = p.blend != ModelMaterial::Blend::None && !p.blend_with_opaque;
             if (is_blended != blended) continue;
             if (inst.ground_only && !p.depth_bias) continue;
-            if (p.night_only && m_night < 0.01f) continue;
+            const float glowing = !p.night_only ? 0.0f : inst.lamp < 0 ? m_night : inst.lamp;
+            if (p.night_only && glowing < 0.01f) continue;
             if (p.shadow && (!m_show_shadows || !inst.shadows)) continue;
             if (!world_set) {
                 gl::UniformMatrix4fv(m_u_world, 1, gl::FALSE_, inst.world.m);
@@ -571,7 +570,7 @@ void ModelRenderer::draw_parts(const std::vector<ModelInstance>& instances, bool
             }
             set1(st.alpha_mul, p.alpha_multiplier, m_u_alpha_mul);
             set1(st.lit, p.lit, m_u_lit);
-            set1(st.night_only, p.night_only ? 1.0f : 0.0f, m_u_night_only);
+            set1(st.night_only, glowing, m_u_night_only);
             set1(st.premul, p.premul, m_u_premul);
             set1(st.one_sided, p.one_sided ? 1.0f : 0.0f, m_u_one_sided);
             if (st.texture != p.texture) {
@@ -624,7 +623,6 @@ void ModelRenderer::draw(const Mat4& view_proj, const std::vector<ModelInstance>
     set_light_uniforms(m_program, lighting, eye);
     // Unlit surfaces darken with the day.
     gl::Uniform1f(m_u_unlit, brightness(lighting));
-    gl::Uniform1f(m_u_night, lighting.night);
     LampGrid::apply(m_program, lamps, lighting);
     gl::ActiveTexture(gl::TEXTURE0);
 

@@ -113,7 +113,7 @@ std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries
 {
     std::vector<MenuEntry> out;
     for (const InteractionEntry& e : entries) {
-        if (e.flags & (InteractionEntry::kRunImmediately | InteractionEntry::kNotShown | InteractionEntry::kDebug | InteractionEntry::kHidden)) continue;
+        if (e.flags & (InteractionEntry::kNotShown | InteractionEntry::kDebug | InteractionEntry::kHidden)) continue;
         if (!e.offered_to(age)) continue;
         auto name = names.get(e.name_index);
         if (!name) continue;
@@ -122,7 +122,7 @@ std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries
         if (n.empty() || n[0] == '*') continue;
         // Entries sharing a name are alternatives (each offered when its own
         // check passes); all are kept, and the menu shows the name once.
-        out.push_back({std::move(n), e.action, e.guard, e.name_index});
+        out.push_back({std::move(n), e.action, e.guard, e.name_index, (e.flags & InteractionEntry::kRunImmediately) != 0});
     }
     return out;
 }
@@ -265,6 +265,7 @@ std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared
     out.name = t->names.get(e.name_index).value_or("");
     out.action = e.action;
     out.guard = e.guard;
+    out.immediate = (e.flags & InteractionEntry::kRunImmediately) != 0;
     return out;
 }
 
