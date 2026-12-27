@@ -168,6 +168,7 @@ void NeighborhoodView::sweep_list()
                     !(asking.data.size() > kHideInteraction && asking.data[kHideInteraction] != 0);
                 if (r == SimAntics::Result::Unknown) ++s.undecided;
             }
+            if (e.named_by_check && m_vm.action_strings.empty()) continue;
             if (!offered) {
                 ++s.not_offered;
                 continue;

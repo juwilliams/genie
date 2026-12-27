@@ -43,6 +43,7 @@ int NeighborhoodView::add_sim_model(const std::string& key, const Model& model, 
                 sim.walk_speed = walk->walk_speed();
                 sim.walk = std::move(walk);
             }
+            if (auto swim = animation(sim.rig.swim_animation()); swim && swim->duration_ticks > 0) sim.swim = std::move(swim);
         }
     }
     m_model_ids[key] = id;

@@ -389,6 +389,22 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     // and the object set up afresh below.
     std::vector<uint16_t> afresh;
     m_drawn_parts.clear();
+    // The kinds there is just one of on the lot (see part_span).
+    m_lone_sets.clear();
+    {
+        constexpr size_t kPartSet = 10, kSection = 11;
+        std::map<std::pair<uint32_t, uint16_t>, std::set<uint32_t>> parts;
+        std::set<std::pair<uint32_t, uint16_t>> several;
+        for (const auto& [id, guid] : object_guids(*lot.package)) {
+            const ObjectDefinition* def = m_definitions.find(guid);
+            if (!def || def->fields[kPartSet] == 0 || def->fields[kSection] == 0xFFFF) continue;
+            const std::pair<uint32_t, uint16_t> set{def->group, def->fields[kPartSet]};
+            if (!parts[set].insert(guid).second) several.insert(set);
+        }
+        for (const auto& [set, all] : parts) {
+            if (all.size() > 1 && !several.contains(set)) m_lone_sets.insert(set);
+        }
+    }
     if (const auto spots = m_lot_saved_spots.find(lot.id); spots != m_lot_saved_spots.end()) {
         constexpr float kApart = 1.5f;
         constexpr size_t kPartSet = 10, kSection = 11;
@@ -1194,6 +1210,7 @@ int NeighborhoodView::sim_model_id(const std::filesystem::path& character_file, 
                     sim.walk_speed = walk->walk_speed();
                     sim.walk = std::move(walk);
                 }
+                if (auto swim = animation(sim.rig.swim_animation()); swim && swim->duration_ticks > 0) sim.swim = std::move(swim);
             }
         }
         if (stats.missing_parts > 0 || stats.missing_textures > 0 || !stats.skeleton) {
@@ -1327,7 +1344,7 @@ void NeighborhoodView::animate_sims(double dt)
         }
         if (riding && doing && doing->time < doing->animation->seconds()) riding = nullptr;
         if (riding) doing = nullptr, walker = nullptr, carrier = nullptr;
-        const std::shared_ptr<const Animation>& base = riding ? riding->seat_pose : doing ? doing->animation : walker ? sim.walk : sim.animation;
+        const std::shared_ptr<const Animation>& base = riding ? riding->seat_pose : doing ? doing->animation : walker ? gait(sim, swimming(*walker)) : sim.animation;
         const Animation* shown = base.get();
         const bool base_mirrored = doing && doing->mirrored;
         std::optional<Animation> laid;     // `base` with the overlays on
@@ -3776,6 +3793,7 @@ bool NeighborhoodView::click_in_lot(float nx, float ny)
                         ++why[m_vm.unknown_reason()];
                     }
                 }
+                if (e.named_by_check && m_vm.action_strings.empty()) continue;
                 (no ? rejected : offered) += 1;
                 // A check that offered entries by name (the fridge's foods):
                 // each is an item of its own, with what it's about.
@@ -3848,6 +3866,42 @@ bool NeighborhoodView::click_in_lot(float nx, float ny)
     return true;
 }
 
+bool NeighborhoodView::swimming(const Walker& w) const
+{
+    return m_walk_map.water(w.level, static_cast<int>(std::floor(w.x)), static_cast<int>(std::floor(w.y)));
+}
+
+float NeighborhoodView::standing_height(int level, float x, float y) const
+{
+    // (The spots the ladder and the diving board mark in the water are that
+    // far down.)
+    constexpr float kInWater = 0.25f;
+    const bool water = m_walk_map.water(level, static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)));
+    return m_walk_map.floor_height(level, x, y) - (water ? kInWater : 0.0f);
+}
+
+bool NeighborhoodView::go_by_ladder(Walker& w, Walker::Queued then)
+{
+    if (m_selected < 0) return false;
+    const auto& pickables = m_lot_pickables[m_lots[static_cast<size_t>(m_selected)].id];
+    size_t nearest = SIZE_MAX;
+    float best = 1e9f;
+    for (size_t k = 0; k < pickables.size(); ++k) {
+        const Pickable& p = pickables[k];
+        if (!is_pool_ladder(p.resource)) continue;
+        if (const float d = std::hypot(p.local.m[12] - w.x, p.local.m[13] - w.y); d < best) best = d, nearest = k;
+    }
+    if (nearest == SIZE_MAX) return false;
+    // Its Get In and Get Out are one script, told which.
+    constexpr uint16_t kGetInOut = 0x1002;
+    const bool in = !swimming(w);
+    then.by_ladder = true;
+    w.later.push_front(std::move(then));
+    log::info("By the pool ladder first: {}", in ? "in" : "out");
+    go_to_object(nearest, in ? "Get In" : "Get Out", kGetInOut, static_cast<int>(&w - m_walkers.data()), {static_cast<int16_t>(in ? 1 : 0)});
+    return true;
+}
+
 void NeighborhoodView::walk_to(Walker& w, int level, float x, float y)
 {
     w.pending_tree = 0;
@@ -3885,13 +3939,15 @@ void NeighborhoodView::move_walkers(double dt)
             w.next = 0;
             continue;
         }
+        const bool in_water = swimming(w);
         {
-            const double length = std::max(sim->second.walk->seconds(), 1e-3f);
+            const Animation& stride = *gait(sim->second, in_water);
+            const double length = std::max(stride.seconds(), 1e-3f);
             const double before = std::fmod(w.walk_time, length);
             w.walk_time += step;
-            play_events(*sim->second.walk, before, std::fmod(w.walk_time, length), m_instances[w.instance].world);
+            play_events(stride, before, std::fmod(w.walk_time, length), m_instances[w.instance].world);
         }
-        float budget = sim->second.walk_speed * step;
+        float budget = (in_water ? kSwimSpeed : sim->second.walk_speed) * step;
         while (w.walking()) {
             const LotWalkMap::Waypoint& target = w.path[w.next];
             const float dx = target.x - w.x, dy = target.y - w.y;
@@ -3920,7 +3976,7 @@ void NeighborhoodView::move_walkers(double dt)
                 w.z = w.from.z + (target.z - w.from.z) * std::clamp(done, 0.0f, 1.0f);
             } else {
                 w.level = target.level;
-                w.z = m_walk_map.floor_height(w.level, w.x, w.y);
+                w.z = standing_height(w.level, w.x, w.y);
             }
             if (move < dist) break;
         }
@@ -4090,7 +4146,8 @@ void NeighborhoodView::go_to_object(size_t object, const std::string& action, ui
     // A flame's scripts walk the Sim themselves: to where it can be put out
     // from, or not at all (panicking, the Sim walked into the fire).
     const bool flame = p.resource == kFlameModel;
-    if (vehicle || flame || in_hand) {
+    // From the water its script swims it to the ladder.
+    if (vehicle || flame || in_hand || swimming(w)) {
         w.path.clear();
         w.next = 0;
         w.face = false;
@@ -5258,7 +5315,21 @@ void NeighborhoodView::set_up_script_hooks()
         return place_script_object(id, how, ref);
     };
     m_vm.room_of = [this](int16_t id) -> std::optional<int16_t> {
-        const auto at = m_vm.where ? m_vm.where(id) : std::nullopt;
+        auto at = m_vm.where ? m_vm.where(id) : std::nullopt;
+        // A pool ladder's part in the water is down on the pool's floor, a
+        // level below its others and past the edge: where its model puts a
+        // Sim in the water. (Taken for a tile of the land, a Sim beside the
+        // ladder was as good as in the pool already, and never got in.)
+        constexpr uint32_t kPoolLadder = 0x7F585FFD;
+        constexpr size_t kOnLand = 56;
+        if (const auto o = m_vm_objects.find(id); at && m_selected >= 0 && o != m_vm_objects.end() && o->second.private_group == kPoolLadder &&
+            o->second.definition[kOnLand] == 0) {
+            if (const auto part = drawn_part(id, m_lots[static_cast<size_t>(m_selected)].id)) {
+                const gfx::Vec3 water = part->pickable->local.project({0, 1.25f, 0});
+                at->x = water.x;
+                at->y = water.y;
+            }
+        }
         return at ? room_at_place(*at) : std::nullopt;
     };
     m_vm.room_value = [this](int16_t room, int index) -> std::optional<int16_t> {
@@ -5266,14 +5337,15 @@ void NeighborhoodView::set_up_script_hooks()
         // plus 512 per level.
         const int level = room > 0 ? room / 512 : 0, local = room > 0 ? room % 512 : 0;
         switch (index) {
-        case 1: return static_cast<int16_t>(room == 0 ? 1 : 0); // outside
+        case 1: return static_cast<int16_t>(room == 0 || room == kPoolRoom ? 1 : 0); // outside
         case 2: return static_cast<int16_t>(level + 1);        // level, the ground floor 1
         case 3: {                                               // area in tiles
+            if (room == kPoolRoom) return static_cast<int16_t>(m_walk_map.water_tiles());
             const RoomTiles* r = room_tiles(level);
             if (!r) return std::nullopt;
             return static_cast<int16_t>(std::min<ptrdiff_t>(std::count(r->rooms.begin(), r->rooms.end(), local), 32767));
         }
-        case 4: return int16_t{0}; // pool: pools aren't kept yet
+        case 4: return static_cast<int16_t>(room == kPoolRoom ? 1 : 0); // a pool
         default: return std::nullopt;
         }
     };
@@ -5438,6 +5510,8 @@ void NeighborhoodView::set_up_script_hooks()
         q.tree = entry->action;
         q.args = args;
         q.autonomous = true; // not the player's: shown in the queue as the Sim's own
+        constexpr uint32_t kPoolController = 0x0D103F16;
+        if (hidden && o->second.guid == kPoolController) who->swim = q;
         // Pushed by an interaction on something not on show, for the same
         // Sim: that one waits for it, first.
         // (It may do so as it starts, before it's the Sim's activity.)
@@ -5474,6 +5548,11 @@ void NeighborhoodView::set_up_script_hooks()
     m_vm.snap_sim = [this](int16_t sim, int16_t object, SimAntics::SnapTo how, const std::optional<BehaviorLibrary::RoutingSlot>& slot) {
         Walker* w = walker_by_id(static_cast<uint16_t>(sim));
         const Pickable* p = pickable_of(object);
+        // (A pool ladder's part in the water has no model of its own.)
+        if (const auto part = p || m_selected < 0 ? std::nullopt : drawn_part(object, m_lots[static_cast<size_t>(m_selected)].id);
+            part && is_pool_ladder(part->pickable->resource)) {
+            p = part->pickable;
+        }
         if (!w || !p) return true; // not on show: stays as it is
         settle_heading(*w);
         using To = SimAntics::SnapTo;
@@ -5490,6 +5569,10 @@ void NeighborhoodView::set_up_script_hooks()
         for (const SlotSpot& s : spots) {
             if (!best || std::hypot(s.x - w->x, s.y - w->y) < std::hypot(best->x - w->x, best->y - w->y)) best = &s;
         }
+        // At a pool ladder, the part's own side, which it names first: a Sim
+        // climbing in or out is moved across to it, and the climb starts from
+        // the other. (Left where it was, a Sim climbed out into the pool.)
+        if (!spots.empty() && is_pool_ladder(p->resource)) best = &spots.front();
         const bool turn = slot && slot->snap_to_direction() && best && best->yaw;
         if (how == To::Contained || (slot && slot->snap_target >= 0)) {
             if (turn) w->yaw = *best->yaw;
@@ -5923,6 +6006,7 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
             return &o != &w && o.level == level && o.object_id != static_cast<uint16_t>(wait.object) && std::hypot(o.x - s.x, o.y - s.y) < 0.4f;
         });
     };
+    const bool swims = m_walk_map.water(w.level, static_cast<int>(std::floor(sx)), static_cast<int>(std::floor(sy)));
     std::vector<LotWalkMap::Waypoint> best;
     std::optional<float> best_yaw;
     int best_index = -1;
@@ -5948,7 +6032,8 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
         // the spot in front of the sink).
         float tx = gx, ty = gy;
         bool step_in = false;
-        if (!m_walk_map.walkable(level, static_cast<int>(gx), static_cast<int>(gy))) {
+        if (swims && !m_walk_map.water(level, static_cast<int>(gx), static_cast<int>(gy))) continue; // out of the pool only by a ladder's script
+        if (!swims && !m_walk_map.walkable(level, static_cast<int>(gx), static_cast<int>(gy))) {
             const bool own_tile = static_cast<int>(gx) == static_cast<int>(std::floor(ox)) && static_cast<int>(gy) == static_cast<int>(std::floor(oy)) &&
                                   footprint_of(p->resource + "_cres").has_value();
             const int cx = static_cast<int>(gx), cy = static_cast<int>(gy);
@@ -6492,7 +6577,9 @@ gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, co
         w.yaw = std::remainder(w.yaw - (*turned)[0], 6.28318531f);
         w.pending_turn = std::remainder(-(*turned)[1], 6.28318531f);
         return m_lot_world * gfx::Mat4::translation(w.x, w.y, w.z) * gfx::Mat4::rotation_z(w.yaw);
-    } else if (w.seated_in && next.moves_sim_root()) {
+    } else if ((w.seated_in || name.find("poolladder-climbin") != std::string::npos) && next.moves_sim_root()) {
+        // (Or into the pool: the climb starts behind the spot in the water,
+        // on land, and turns the Sim round.)
         // The first animation played once the Sim is snapped into a seat
         // (a toilet's, a dining chair's get-in from where the Sim stands)
         // is played from the seat turned by its heading offset, so that it
@@ -6541,6 +6628,7 @@ uint32_t NeighborhoodView::master_guid(uint32_t group, uint16_t part_set) const
 int NeighborhoodView::part_span(uint32_t group, uint16_t part_set)
 {
     const std::pair<uint32_t, uint16_t> key{group, part_set};
+    if (m_lone_sets.contains(key)) return 0x7FFF;
     if (const auto it = m_part_spans.find(key); it != m_part_spans.end()) return it->second;
     int parts = 0;
     for (const uint32_t guid : m_definitions.in_group(group)) {
@@ -6578,6 +6666,9 @@ std::optional<int16_t> NeighborhoodView::room_at_place(const SimAntics::Place& a
     const int tx = static_cast<int>(std::floor(at.x)), ty = static_cast<int>(std::floor(at.y));
     if (tx < 0 || ty < 0 || tx >= r.width || ty >= r.height) return std::nullopt;
     const int room = r.rooms[static_cast<size_t>(tx) * static_cast<size_t>(r.height) + static_cast<size_t>(ty)];
+    // A pool is a room of its own to the scripts, which is how they tell a
+    // Sim in it from one beside it.
+    if (m_walk_map.water(at.level, tx, ty)) return kPoolRoom;
     // Outdoors is one room on every level; the rooms of each level apart.
     return static_cast<int16_t>(room > 0 ? room + at.level * 512 : 0);
 }
@@ -7543,6 +7634,10 @@ void NeighborhoodView::play_effect_events(const Animation& animation, double fro
                 break;
             }
             start_lot_effect(key, name, bone_world(instance, bone), show);
+            // One the animation leaves going, for another to stop, goes where
+            // the Sim does: the ripples round a swimmer stayed by the ladder.
+            const bool on_sim = std::ranges::any_of(m_walkers, [&](const Walker& w) { return w.instance == instance; });
+            if (on_sim && show.ticks <= 0) m_effect_bones[key] = bone;
         } else if (op.ends_with("stop")) {
             stop_named_effect(key, op != "hardstop");
         }

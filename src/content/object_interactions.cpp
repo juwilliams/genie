@@ -119,10 +119,12 @@ std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries
         if (!name) continue;
         std::string n = *name;
         while (!n.empty() && std::isspace(static_cast<unsigned char>(n.back()))) n.pop_back();
-        if (n.empty() || n[0] == '*') continue;
+        if (n.empty()) continue;
+        const bool placeholder = n[0] == '*';
+        if (placeholder && !e.guard) continue;
         // Entries sharing a name are alternatives (each offered when its own
         // check passes); all are kept, and the menu shows the name once.
-        out.push_back({std::move(n), e.action, e.guard, e.name_index, (e.flags & InteractionEntry::kRunImmediately) != 0});
+        out.push_back({std::move(n), e.action, e.guard, e.name_index, (e.flags & InteractionEntry::kRunImmediately) != 0, placeholder});
     }
     return out;
 }
@@ -132,7 +134,7 @@ std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries
     std::vector<std::string> out;
     std::set<std::string> seen;
     for (MenuEntry& e : menu_entries(entries, names, age)) {
-        if (seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
+        if (!e.named_by_check && seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
     }
     return out;
 }
@@ -274,7 +276,7 @@ std::vector<std::string> ObjectInteractions::menu(const std::string& model, char
     std::vector<std::string> out;
     std::set<std::string> seen;
     for (MenuEntry& e : entries(model, age)) {
-        if (seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
+        if (!e.named_by_check && seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
     }
     return out;
 }
