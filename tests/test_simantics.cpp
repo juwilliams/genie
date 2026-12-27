@@ -371,6 +371,54 @@ TEST_CASE("a live interaction waits for its animations and idling, and winds dow
     CHECK(t.error.empty());
 }
 
+TEST_CASE("a menu text comes from the list the check names, and a check leaves the running script's findings alone")
+{
+    // Make Action String: entry 1 (operand 4) of list 0x12E; 0x04 in operand
+    // 2 is the global scripts'.
+    auto offer = [](uint8_t flags) { return std::vector<uint8_t>{0, 0, flags, 0, 1}; };
+    auto texts = [](const std::string& text) {
+        std::vector<uint8_t> d(64, 0);
+        add16(d, 0xFFFD);
+        add16(d, 1);
+        d.push_back(1);
+        d.insert(d.end(), text.begin(), text.end());
+        d.insert(d.end(), {0, 0});
+        return d;
+    };
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0}, script("Global", 0x8007, 0, 0, {{0x0032, T, F, offer(0x04)}})},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1001, 0}, script("Own", 0x8007, 0, 0, {{0x0032, T, F, offer(0)}})},
+                                            {ResourceKey{type_ids::Behavior, kGroup, 0x1002, 0}, script("Is it 5", 0x8007, 1, 0, {{0x0002, T, F, expression(0, 5, kEquals, kParam, kLiteral)}})},
+                                            {ResourceKey{type_ids::TextList, kGroup, 0x12E, 0}, texts("Snuggle")},
+                                            {ResourceKey{type_ids::TextList, group_ids::GlobalBehavior, 0x12E, 0}, texts("Sit")}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    VmObject me, sofa;
+    me.id = 1, sofa.id = 2;
+    me.person = true;
+    sofa.private_group = kGroup;
+    std::map<int16_t, VmObject*> objects{{1, &me}, {2, &sofa}};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* {
+        auto it = objects.find(id);
+        return it == objects.end() ? nullptr : it->second;
+    });
+    CHECK(vm.run(0x1001, me, sofa, 2) == SimAntics::Result::True);
+    CHECK(vm.action_strings.size() == 1 && vm.action_strings[0].name == "Snuggle");
+    vm.action_strings.clear();
+    CHECK(vm.run(0x1000, me, sofa, 2) == SimAntics::Result::True);
+    CHECK(vm.action_strings.size() == 1 && vm.action_strings[0].name == "Sit");
+
+    me.temps[0] = 7;
+    const std::array<int16_t, 1> five{5}, six{6};
+    CHECK(vm.check(kGroup, 0x1002, me, five) == SimAntics::Result::True);
+    CHECK(vm.check(kGroup, 0x1002, me, six) == SimAntics::Result::False);
+    CHECK(me.temps[0] == 7);
+    CHECK(vm.action_strings.size() == 1);
+}
+
 TEST_CASE("a held thing is put in the slot in temp 0, or in the one the instruction names")
 {
     // Reach/Put, mode 1 (operand 10), into the stack object: with flag 0x01

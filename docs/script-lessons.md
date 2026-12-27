@@ -79,6 +79,11 @@ wrong, and none of them could be seen from one object alone:
 | **Dialogs were answered for the player.** | Find A Job gave no sign of anything. | OK, Yes/No and three-button dialogs are asked on screen, and the script waits. |
 | **Outfits weren't counted, and uniforms weren't worn.** | Change Into only turned the Sim round. | Generic Sims Call 32 counts them; Change Outfit takes an outfit object's clothes. |
 | **An effect whose animation was cut short never stopped.** | A smashed dollhouse's debris flew for good. | It ends when the animation would have stopped it. |
+| **An animation's turn wasn't taken when nothing followed it.** | Two Sims that had tickled each other stood a quarter turn apart, and the next talk began that way. | The last animation's turn is taken as an activity ends, and a social starts from facing each other. |
+| **A menu text can say whose list it is in** (Add/Change the Action String, flags 0x04 and 0x08 of operand 2). | A sofa offered "Snuggle" to a Sim on its own: its own list's fifth text, not the global "Sit". | The list the script asks for comes first. |
+| **Children were given the adults' overlays.** | A child danced with its arms hanging still. | The list for the Sim's age has the word, where it has the entry. |
+| **The game checks a want before it shows it** (its `checkTree`). | Sims feared being turned down for a first kiss by people of no known age, or longed for ones they hardly knew. | The check scripts run, and Sims who mean more to the Sim are picked more often. |
+| **Scripts say what to hide of a Sim** (person data 30). | Nobody hid anything in the shower or on the toilet. | A mosaic over those parts, for as long as the flags are set. |
 
 | | First run | Last run |
 |---|---|---|

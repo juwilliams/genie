@@ -320,11 +320,13 @@ void NeighborhoodView::start_social(Walker& w)
         log::info("{} with Sim {}", name, other_id);
     }
 
-    // Face each other.
+    // Face each other (whatever turn their last animations ended with).
+    w.pending_turn = 0;
     w.yaw = std::atan2(-(other->x - w.x), other->y - w.y);
     place_walker(w);
     const bool other_free = !other->activity && !other->walking() && !other->face && other->pending_tree == 0 && other->social_with == 0;
     if (other_free) {
+        other->pending_turn = 0;
         other->yaw = std::atan2(-(w.x - other->x), w.y - other->y);
         place_walker(*other);
     }

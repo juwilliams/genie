@@ -442,7 +442,8 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         for (const auto& [g, n] : m_neighbor_ids) {
             if (n == static_cast<uint16_t>(neighbor)) guid = g;
         }
-        if (!guid) return std::nullopt;
+        constexpr int kLot = 6;
+        if (!guid) return !person_data && index == kLot ? std::optional<int16_t>(0) : std::nullopt; // no one lives nowhere
         // On this lot: its own running copy; else the neighborhood's record.
         const VmObject* here = nullptr;
         for (const auto& [id, o] : m_vm_objects) {
@@ -467,6 +468,15 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             return static_cast<int16_t>(*family == lot_family->second ? 1 : 0);
         }
         case 2: return entry(kAge);
+        case kLot: {
+            // The lot its family lives on: this one (global 10) or not. (A
+            // parent the neighborhood keeps only a name of lives nowhere.)
+            const auto family = entry(kFamily);
+            const auto lot_family = m_vm.globals.find(9), lot = m_vm.globals.find(10);
+            if (lot_family == m_vm.globals.end() || lot == m_vm.globals.end()) return std::nullopt;
+            if (!family) return int16_t{0};
+            return *family == lot_family->second ? lot->second : int16_t{0};
+        }
         case 9: {
             // The family's friends, whom jobs ask for: everyone outside it
             // that anyone in it is friends with.
@@ -3280,6 +3290,7 @@ void NeighborhoodView::draw(int width, int height)
     m_terrain.draw_water(vp, mirror(m_camera.eye()), light);
     draw_hood_effects(vp, true);
     draw_lot_effects(vp, true);
+    draw_mosaics(vp, width, height);
     // Build mode's marks that show through what stands over them.
     gl::Clear(gl::DEPTH_BUFFER_BIT);
     draw_build_overlay(vp, light, lamps);
@@ -6163,11 +6174,15 @@ std::optional<SimTransform> NeighborhoodView::object_node(int16_t object, uint32
 
 std::optional<std::array<float, 2>> NeighborhoodView::turned_round(const Walker& w, const Animation& animation, bool as_mirrored) const
 {
+    // A social's are stored a quarter or half turn round too (tickling);
+    // those that only start with a step to the side are meant so.
+    constexpr float kRight = 1.2f, kBack = 3.0f;
+    const float least = w.activity && w.activity->with_sim ? kRight : kBack;
     const auto sim = m_animated_sims.find(w.model);
     if (sim == m_animated_sims.end() || !animation.moves_sim_root()) return std::nullopt;
     RootPlacement start = root_placement(sim->second.rig.skeleton, animation, 0);
     RootPlacement end = root_placement(sim->second.rig.skeleton, animation, static_cast<float>(animation.duration_ticks));
-    if (!start.found || std::hypot(start.x, start.y) > 0.05f || std::fabs(start.yaw) < 3.0f) return std::nullopt;
+    if (!start.found || std::hypot(start.x, start.y) > 0.05f || std::fabs(start.yaw) < least) return std::nullopt;
     if (as_mirrored) start = mirrored(start), end = mirrored(end);
     return std::array{start.yaw, end.yaw};
 }
@@ -6232,10 +6247,11 @@ gfx::Mat4 NeighborhoodView::place_animation(Walker& w, const Animation& next, co
             w.y = anchor.m[13];
             w.yaw = std::atan2(-anchor.m[4], anchor.m[5]);
         }
-    } else if (const auto turned = with_object && !w.seated_in ? turned_round(w, next, a.mirrored) : std::nullopt) {
+    } else if (const auto turned = (with_object || a.with_sim) && !w.seated_in ? turned_round(w, next, a.mirrored) : std::nullopt) {
         // Stored turned right round on the spot (the Sim's half of a shop's
         // freezer, its shelves, a bin): played from the Sim's heading it
-        // had its back to the object. It's played facing as the Sim does,
+        // had its back to the object; Sims tickled each other side by side,
+        // facing the same way. It's played facing as the Sim does,
         // and leaves the Sim as its last frame does.
         log::debug("{}: stored turned {:.0f}, turned back", name, (*turned)[0] * 57.2958f);
         w.yaw = std::remainder(w.yaw - (*turned)[0], 6.28318531f);
@@ -6543,6 +6559,10 @@ void NeighborhoodView::end_activity(Walker& w)
             w.y = y;
             w.yaw = std::atan2(-at.m[4], at.m[5]);
         }
+    } else {
+        // (Its last step over already: the turn that one ends with. Two that
+        // had tickled each other stood a quarter turn away from each other.)
+        settle_heading(w);
     }
     place_walker(w);
     // Then what was asked while it wound down.

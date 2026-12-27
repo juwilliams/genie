@@ -23,6 +23,14 @@ uint32_t group_for(uint16_t id, uint32_t private_group, uint32_t semi_group)
     return id < 0x1000 ? group_ids::GlobalBehavior : id < 0x2000 ? private_group : semi_group;
 }
 
+// The text list with the animations of a Sim of its age (person data 58): 1
+// baby, 2 toddler, 3 child; else (16 teen, 19 adult, 51 elder) the adults'.
+uint16_t sim_text_table(const VmObject& sim)
+{
+    const int16_t age = sim.person_data.size() > 58 ? sim.person_data[58] : 19;
+    return age == 2 ? 0x89 : age == 3 ? 0x82 : age == 1 ? 0x91 : 0x81;
+}
+
 // Where an expression reads or writes. The numbering is the game's.
 namespace source {
 constexpr uint8_t MyAttribute = 0, StackAttribute = 1, MySemiAttribute = 2, MyData = 3, StackData = 4,
@@ -361,6 +369,29 @@ SimAntics::Result SimAntics::run(uint16_t tree, VmObject& me, const VmObject& ow
     }
     const Step s = execute(stack, me, std::nullopt);
     return s == Step::True ? Result::True : s == Step::False ? Result::False : Result::Unknown;
+}
+
+SimAntics::Result SimAntics::check(uint32_t group, uint16_t tree, VmObject me, std::span<const int16_t> args)
+{
+    Thread* const outer = m_thread;
+    const Mode outer_mode = m_mode;
+    const size_t outer_steps = m_steps;
+    const std::string outer_reason = m_reason;
+    const auto outer_advert = m_advert;
+    const auto outer_strings = action_strings;
+    VmObject owner;
+    owner.private_group = owner.semi_group = group;
+    m_thread = nullptr;
+    m_mode = Mode::Check;
+    const Result r = run(tree, me, owner, 0, args);
+    m_check_reason = m_reason;
+    m_thread = outer;
+    m_mode = outer_mode;
+    m_steps = outer_steps;
+    m_reason = outer_reason;
+    m_advert = outer_advert;
+    action_strings = outer_strings;
+    return r;
 }
 
 SimAntics::Plan SimAntics::plan(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, AnimationNames names,
@@ -2439,9 +2470,13 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             // The text belongs with the script that offers it (a phone's
             // shared menu script holds "Call.../Transportation", where the
             // stack object is a count, not the thing called about); then
-            // the stack object's, the object's own and its kind's.
+            // the stack object's, the object's own and its kind's. Unless
+            // it says whose: with 0x04 in operand 2 the global scripts' (a
+            // sofa's "Sit", where its own list has "Snuggle" in that
+            // place), with 0x08 its kind's.
             std::string name;
-            for (uint32_t group : {f.group, about ? about->private_group : 0u, f.private_group, f.semi_group}) {
+            const uint32_t asked = (ins.operands[2] & 0x04) ? group_ids::GlobalBehavior : (ins.operands[2] & 0x08) ? f.semi_group : 0u;
+            for (uint32_t group : {asked, f.group, about ? about->private_group : 0u, f.private_group, f.semi_group}) {
                 if (group && (name = m_library.text(group, table, static_cast<uint16_t>(ins.operands[4] - 1))).size()) break;
             }
             if (!name.empty()) {
@@ -2486,13 +2521,12 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         if (whose && whose->person && (table == 0x81 || table == 0x82)) {
             for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
                 if (!g || (name = m_library.text(g, table, entry)).empty()) continue;
-                // A child's own of the same, where its list has it: a shop's
-                // basket is held by "a2o-marketBasket-carry", whoever it is
-                // that carries it, and a child's arm isn't an adult's.
-                constexpr size_t kAge = 58;
-                if (table == 0x81 && name.starts_with("a2o-") && whose->person_data.size() > kAge && whose->person_data[kAge] == 3) {
-                    const std::string own = m_library.text(g, 0x82, entry);
-                    if (own == "c2o-" + name.substr(4)) name = own;
+                // A child's own in its place, where its list has one (and a
+                // toddler's or a baby's): a shop's basket is held by an arm
+                // that isn't an adult's, and a child's dance has moves of
+                // its own (an adult's left its arms hanging still).
+                if (const uint16_t own_table = table == 0x81 ? sim_text_table(*whose) : table; own_table != table) {
+                    if (const std::string own = m_library.text(g, own_table, entry); !own.empty()) name = own;
                 }
                 break;
             }
@@ -2816,12 +2850,7 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // children, ...; 0x80: the one for the Sim's age, as the clothes
         // change spin uses) and at 7 where it is (2: the global lists).
         uint16_t table = ins.operands[6];
-        if (table == 0x80) {
-            // Its age (person data 58): 1 baby, 2 toddler, 3 child; else (16
-            // teen, 19 adult, 51 elder) the adults'.
-            const int16_t age = me.person_data.size() > 58 ? me.person_data[58] : 19;
-            table = age == 2 ? 0x89 : age == 3 ? 0x82 : age == 1 ? 0x91 : 0x81;
-        }
+        if (table == 0x80) table = sim_text_table(me);
         uint32_t found_in = 0;
         if (ins.operands[7] == 2) {
             found_in = group_ids::GlobalBehavior;

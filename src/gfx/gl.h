@@ -30,6 +30,7 @@ namespace genie::gl {
 inline constexpr GLenum FALSE_ = 0;
 inline constexpr GLenum TRUE_ = 1;
 inline constexpr GLenum TRIANGLES = 0x0004;
+inline constexpr GLenum TRIANGLE_STRIP = 0x0005;
 inline constexpr GLenum UNSIGNED_BYTE = 0x1401;
 inline constexpr GLenum UNSIGNED_SHORT = 0x1403;
 inline constexpr GLenum UNSIGNED_INT = 0x1405;
@@ -116,6 +117,7 @@ inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
     X(void, BindTexture, GLenum, GLuint) \
     X(void, ActiveTexture, GLenum) \
     X(void, TexImage2D, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) \
+    X(void, CopyTexSubImage2D, GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei) \
     X(void, TexParameteri, GLenum, GLenum, GLint) \
     X(void, TexImage3D, GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) \
     X(void, TexSubImage3D, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void*) \

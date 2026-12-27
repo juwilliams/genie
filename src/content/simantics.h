@@ -126,6 +126,9 @@ public:
     // Runs `tree` as `me`, with the code of `owner` (whose groups the ids
     // resolve in) and `stack_object` as the stack object.
     Result run(uint16_t tree, VmObject& me, const VmObject& owner, int16_t stack_object, std::span<const int16_t> args = {});
+    // Runs a check of `group` as a copy of `me`, and leaves whatever script
+    // is running as it was (what a script does can set off a check).
+    Result check(uint32_t group, uint16_t tree, VmObject me, std::span<const int16_t> args);
     // What the last run's check offered by name (Add/Change the Action
     // String): for each, the pie menu's text ("Have Dinner.../Mac and
     // Cheese") and the arguments the action is run with (the object it's
@@ -483,6 +486,7 @@ public:
 
     // Why the last run was Unknown.
     const std::string& unknown_reason() const { return m_reason; }
+    const std::string& check_reason() const { return m_check_reason; } // the last check()'s
 
     // When set, told each step: script, node, opcode and result (for debugging).
     std::function<void(const std::string&)> trace;
@@ -558,7 +562,7 @@ private:
 
     BehaviorLibrary& m_library;
     ObjectLookup m_objects;
-    std::string m_reason;
+    std::string m_reason, m_check_reason;
     std::string m_last_reason; // the latest unknown's, for on_gap
     int16_t m_running = 0;     // the object whose script runs
     size_t m_steps = 0;

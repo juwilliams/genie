@@ -268,6 +268,19 @@ uint32_t want_age::from_letter(char age)
     }
 }
 
+uint32_t want_age::from_stage(int stage)
+{
+    switch (stage) {
+    case 1: return Baby;
+    case 2: return Toddler;
+    case 3: return Child;
+    case 16: return Teen;
+    case 19: return Adult;
+    case 51: return Elder;
+    default: return 0;
+    }
+}
+
 std::optional<WantDefinition> WantLibrary::parse_definition(std::string_view xml, std::string& error)
 {
     auto doc = parse_xml(xml, error);
@@ -585,7 +598,7 @@ bool SimWants::fits(const WantDefinition& want, const WantProfile& who, const Wa
     const bool romantic = want.folder == "Social_Romantic" || has(check, "Romance Capable") || has(check, "Kiss") ||
         has(check, "Flirt") || has(check, "Fall in Love") || has(check, "Engagement") || has(check, "Get Married") ||
         has(check, "Eligible for Marriage") || has(check, "Go Steady") || has(check, "Get Joined") || has(check, "Lover") ||
-        has(name, "WooHoo") || has(name, "Marry") || has(name, "Engaged") || has(name, "Married");
+        has(check, "Have Child") || has(name, "WooHoo") || has(name, "Marry") || has(name, "Engaged") || has(name, "Married");
     const bool about_family = has(name, "Family") || has(name, "relative") || has(check, "Family");
     if (romantic && !about_family) {
         if (family || !grown || !other_grown || !like_ages) return false;
@@ -792,6 +805,34 @@ bool SimWants::shown(uint32_t want, uint32_t, uint32_t) const
     return false;
 }
 
+namespace {
+
+// One of the Sims a want could be about, those who mean more to the Sim more
+// often: its friends rather than people it has only met, and for romance the
+// one it loves or has a crush on.
+size_t closest_first(const std::vector<const WantProfile::Known*>& sims, const WantDefinition& want, std::mt19937& rng)
+{
+    constexpr float kPerPoint = 1 / 10.0f, kInLove = 4;
+    constexpr uint32_t kCrush = 0x1, kLove = 0x2, kEngaged = 0x4, kMarried = 0x8;
+    const bool romantic = want.folder == "Social_Romantic" || want.folder == "Marriage";
+    std::vector<float> weights;
+    for (const WantProfile::Known* k : sims) {
+        float w = 1 + static_cast<float>(std::abs(k->relationship)) * kPerPoint;
+        if (romantic && (k->flags & (kCrush | kLove | kEngaged | kMarried))) w *= kInLove;
+        weights.push_back(w);
+    }
+    return std::discrete_distribution<size_t>(weights.begin(), weights.end())(rng);
+}
+
+} // namespace
+
+bool SimWants::allowed(const WantDefinition& want, const WantProfile& who, uint32_t sim)
+{
+    if (!who.check || want.check.empty()) return true;
+    if (want.subject != WantDefinition::Subject::Sim && want.subject != WantDefinition::Subject::None) return true;
+    return who.check(want, sim).value_or(true);
+}
+
 void SimWants::fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, bool fear, double now)
 {
     const bool came_true = slot.fulfilled; // the want it replaces came true (the panel flashes)
@@ -800,6 +841,7 @@ void SimWants::fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, 
         uint32_t sim;
         uint32_t object;
         float weight;
+        std::vector<const WantProfile::Known*> others; // the Sims it could be about instead
     };
     std::vector<Choice> choices;
     const auto& nodes = lib.nodes();
@@ -814,6 +856,7 @@ void SimWants::fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, 
         // relationship suits the node.
         uint32_t sim = 0;
         std::optional<int> relationship;
+        std::vector<const WantProfile::Known*> others;
         if (d->subject == WantDefinition::Subject::Sim) {
             sim = open.sim;
             if (sim) {
@@ -832,9 +875,10 @@ void SimWants::fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, 
                     else if (k.relationship >= n.relationship.min && k.relationship <= n.relationship.max) fit.push_back(&k);
                 }
                 if (fit.empty()) continue;
-                const WantProfile::Known* k = fit[std::uniform_int_distribution<size_t>(0, fit.size() - 1)(m_rng)];
+                const WantProfile::Known* k = fit[closest_first(fit, *d, m_rng)];
                 sim = k->sim;
                 relationship = k->relationship;
+                others = fit;
             }
         }
         // What it's about otherwise: the node's own, else one picked.
@@ -860,21 +904,45 @@ void SimWants::fill(const WantLibrary& lib, const WantProfile& who, Slot& slot, 
         if (shown(n.want, object, sim)) continue;
         const float score = advertised(n, who, relationship);
         if (score <= 0) continue;
-        choices.push_back({i, sim, object, score * score});
+        choices.push_back({i, sim, object, score * score, std::move(others)});
     }
     if (choices.empty()) return;
     // Keep the pick independent of the map's order.
     std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) { return a.node < b.node; });
-    float total = 0;
-    for (const Choice& c : choices) total += c.weight;
-    float r = std::uniform_real_distribution<float>(0, total)(m_rng);
-    const Choice* pick = &choices.back();
-    for (const Choice& c : choices) {
-        if (r < c.weight) {
-            pick = &c;
+    // The best advertised most often; one the game's check turns down makes
+    // way for the same about another Sim, else for another want. (Checked
+    // only once picked: there are hundreds open and scripts take time.)
+    const Choice* pick = nullptr;
+    while (!pick) {
+        float total = 0;
+        for (const Choice& c : choices) total += c.weight;
+        if (total <= 0) return;
+        float r = std::uniform_real_distribution<float>(0, total)(m_rng);
+        Choice* drawn = nullptr;
+        for (Choice& c : choices) {
+            if (c.weight <= 0) continue;
+            drawn = &c;
+            if (r < c.weight) break;
+            r -= c.weight;
+        }
+        const WantNode& n = nodes[static_cast<size_t>(drawn->node)];
+        const WantDefinition& d = *lib.find(n.want);
+        if (allowed(d, who, drawn->sim)) {
+            pick = drawn;
             break;
         }
-        r -= c.weight;
+        std::erase_if(drawn->others, [&](const WantProfile::Known* k) { return k->sim == drawn->sim; });
+        drawn->sim = 0;
+        drawn->weight = 0;
+        while (!drawn->others.empty() && !drawn->sim) {
+            const size_t k = closest_first(drawn->others, d, m_rng);
+            const uint32_t sim = drawn->others[k]->sim;
+            const float score = advertised(n, who, drawn->others[k]->relationship);
+            drawn->others.erase(drawn->others.begin() + static_cast<std::ptrdiff_t>(k));
+            if (score <= 0) continue;
+            drawn->sim = sim;
+            drawn->weight = score * score;
+        }
     }
     const WantNode& n = nodes[static_cast<size_t>(pick->node)];
     const WantDefinition* d = lib.find(n.want);
