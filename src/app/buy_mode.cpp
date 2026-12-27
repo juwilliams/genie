@@ -595,6 +595,7 @@ bool NeighborhoodView::place_purchase()
         LotWalkMap::Footprint f;
         f.min[0] = (*h.footprint)[0], f.min[1] = (*h.footprint)[1], f.max[0] = (*h.footprint)[2], f.max[1] = (*h.footprint)[3];
         std::copy(at.m, at.m + 16, f.transform);
+        f.walked_over = LotWalkMap::walked_over(h.resource);
         return f;
     };
     if (h.from_lot) {

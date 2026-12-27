@@ -473,6 +473,38 @@ TEST_CASE("Sims route around walls, through doors and past objects")
     CHECK(!blocked.empty() && blocked.back().y < 2);
 }
 
+TEST_CASE("Sims go through a door in a diagonal wall")
+{
+    auto arch = flat_lot(4, 4, 1);
+    // From corner to corner of the lot, with a door on tile (1, 1).
+    arch.wall_graph.positions = {{1, 0, 0, 0}, {2, 4, 4, 0}};
+    arch.wall_graph.lines = {{7, 1, 0, 2, 0}};
+    arch.wall_layer.walls[7] = {7, genie::WallLayer::Normal, 0, 0};
+    const auto shut = genie::LotWalkMap(arch, {}, {}).find_path(0, {3.5f, 0.5f}, 0, {0.5f, 3.5f});
+    CHECK(shut.empty() || shut.back().x > shut.back().y);
+
+    std::vector<genie::LotWalkMap::Passage> door;
+    genie::LotWalkMap::add_passages(door, "doorQuaintDiagonal", 1.5f, 1.5f, 0, 0);
+    const genie::LotWalkMap map(arch, {}, door);
+    CHECK(map.walkable(0, 1, 1) && !map.walkable(0, 2, 2));
+    const auto path = map.find_path(0, {3.5f, 0.5f}, 0, {0.5f, 3.5f});
+    CHECK(!path.empty() && path.back().x == 0.5f && path.back().y == 3.5f);
+}
+
+TEST_CASE("Sims walk through flowers when they must, and round them otherwise")
+{
+    const auto arch = flat_lot(5, 3, 1);
+    genie::LotWalkMap::Footprint flower;
+    flower.min[0] = flower.min[1] = -0.4f, flower.max[0] = flower.max[1] = 0.4f;
+    flower.transform[12] = 2.5f, flower.transform[13] = 1.5f;
+    flower.walked_over = genie::LotWalkMap::walked_over("flowerPoppy");
+    CHECK(flower.walked_over && !genie::LotWalkMap::walked_over("chairLiving"));
+    const genie::LotWalkMap map(arch, {flower}, {});
+    const auto to_it = map.find_path(0, {0.5f, 1.5f}, 0, {2.5f, 1.5f});
+    CHECK(!to_it.empty() && to_it.back().x == 2.5f && to_it.back().y == 1.5f);
+    CHECK(map.find_path(0, {0.5f, 1.5f}, 0, {4.5f, 1.5f}).size() > 1);
+}
+
 TEST_CASE("Sims keep their shoulders out of corners")
 {
     auto arch = flat_lot(5, 5, 1);

@@ -88,7 +88,7 @@ void NeighborhoodView::start_sweep(SweepOptions options)
             if (item.kind != BuyItem::Kind::Object || item.build || model.empty() || !seen.insert(std::format("{:08X}", item.group)).second) continue;
             if (model.find(m_sweep->only) != std::string::npos) all.push_back(std::move(item));
         }
-        for (size_t i = 0; i < all.size(); ++i) {
+        for (size_t i = static_cast<size_t>(options.from - 1); i < all.size(); ++i) {
             if (static_cast<int>(i % static_cast<size_t>(parts)) == part - 1) m_sweep->catalog.push_back(std::move(all[i]));
         }
     }

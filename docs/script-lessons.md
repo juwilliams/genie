@@ -26,7 +26,7 @@ something wrong or left something out.
 
 `genie --lot N --sweep-catalog out.jsonl` buys everything Buy mode sells, one thing at a time,
 stands each where it can go, does all its pie menu offers, and sells it again. `--sweep` does the
-same for what is on the lot already. `--sweep-part 1/3` splits the work over several runs, and
+same for what is on the lot already. `--sweep-part 1/3` splits the work over several runs, `--sweep-from 290` goes on from an object, and
 `--sweep-only toilet` keeps to models with that in their name. Both end with `out.jsonl.summary.md`:
 what the scripts asked for that genie can't do yet, and what looked wrong, each ranked by how many
 interactions it touches.
@@ -98,11 +98,16 @@ wrong, and none of them could be seen from one object alone:
 | **Social lists leave out the ages** (0x83: "soc-hug-hugger"). | They were ignored, and an adult hugged a child at an adult's height. | The pair's ages make the name, "a2c-", and the nearest pair there is stands in. |
 | **Some interactions run at once** (flag 0x0004 of a TTAB entry). | Lights, Grab a Slice, Clean Up, Harvest and the grill's food weren't offered. | They're offered, and their script runs as they're picked. |
 | **Notices and menu names carry tokens** (`$PrivateString:4:5`, `$Money:11:12`). | A party's score, an aspiration level or "Greet ..." showed the code. | They're filled in from the script's locals: a text list and its entry (from 1), or an amount's two halves. |
+| **A lot keeps the records of removed objects**, under numbers since given to others. | A stair step had a fridge's data (cooking from the stove went to the stairs); beds, stereos and dressers had others'. | A record that isn't where its object stands is dropped, and the object starts from its Init. |
+| **A script may walk the Sim before it shows anything.** | After three seconds, walk included, it was swapped for a plan worked out ahead (telescope, mirror, bookcase). | The wait counts from when the Sim arrives. |
 | **Scripts ask what two Sims are to each other** (Relationship between Sims). | All were strangers to them. | They read, and change, the neighborhood's own. |
 | **Change Light sets a lamp's level.** | "Turn Off" did nothing. | The lamp dims or brightens over the time it's given. |
 | **Not every lamp draws a glow.** | 21 kinds (the loft floor lamp, garden lights, paper shades) gave no light at night. | They're lit from where the model says the bulb is. |
 | **A script passes on what it was given** when it starts another interaction (Push Interaction, operand 14: 0x01 its own parameters, 0x04 temps 4 to 7). | Breakfast picked at the toaster oven, or hot dogs at the grill, came to nothing at the fridge. | The interaction it starts gets them. |
 | **A way that stops short isn't a way.** | A Sim that couldn't get round to a loveseat's side got into it from there all the same, a tile off. | The spot is passed over; with none left the script hears there's no way. |
+| **Doors in diagonal walls** are turned squarely, their model standing from corner to corner of their own tile (a two-tile one's second tile is along +x and +y). | Nobody got into the Pleasants' upstairs bedrooms: wardrobes, beds and desks there did nothing. | `LotWalkMap::add_passages` tells them by "Diagonal" in the model's name; their tile is walked through. |
+| **People may cross flowers** (object flag 0x10). | A flower in the middle of a bed couldn't be watered. | `LotWalkMap::walked_over`: gone through when there's no other way, round otherwise. |
+| **A slot's bone right on the object, with a distance to keep,** is the middle of a ring, not the spot to stand. | Bills on a table couldn't be paid. | `slot_spots` then goes round the object at the slot's distance. |
 
 | | First run | Last run |
 |---|---|---|
