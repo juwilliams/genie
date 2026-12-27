@@ -36,14 +36,12 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
     m_walkable.assign(static_cast<size_t>(m_width) * m_height * m_levels, 0);
     m_near.resize(m_walkable.size());
 
-    // Floors: the ground everywhere but over pools; upper levels where floored.
+    // Floors: the ground everywhere, with water over pools; upper levels where floored.
     for (int l = 0; l < m_levels; ++l) {
         for (int x = 0; x < m_width; ++x) {
             for (int y = 0; y < m_height; ++y) {
-                bool ok = false;
-                if (l == m_ground) ok = !(l > 0 && has_floor(pat, l - 1, x, y));
-                else if (l > m_ground) ok = has_floor(pat, l, x, y);
-                m_walkable[index(l, x, y)] = ok ? 1 : 0;
+                if (l == m_ground) m_walkable[index(l, x, y)] = l > 0 && has_floor(pat, l - 1, x, y) ? Water : Free;
+                else if (l > m_ground) m_walkable[index(l, x, y)] = has_floor(pat, l, x, y) ? Free : Blocked;
             }
         }
     }
@@ -110,9 +108,12 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
     // Objects.
     for (const Footprint& f : objects) {
         const int level = level_at(f.transform[12], f.transform[13], f.transform[14]);
+        const bool in_water = water(level, static_cast<int>(std::floor(f.transform[12])), static_cast<int>(std::floor(f.transform[13])));
         for (const auto& t : covered_tiles(f)) {
             if (t[0] < 0 || t[0] >= m_width || t[1] < 0 || t[1] >= m_height) continue;
             uint8_t& tile = m_walkable[index(level, t[0], t[1])];
+            // (A ladder and a diving board reach out over the water from its edge.)
+            if (tile == Water && !in_water) continue;
             tile = f.walked_over && tile != Blocked ? WalkedOver : Blocked;
         }
         if (f.walked_over) continue;
@@ -314,10 +315,22 @@ void LotWalkMap::add_passages(std::vector<Passage>& out, std::string_view model,
     }
 }
 
-bool LotWalkMap::walkable(int level, int x, int y) const
+uint8_t LotWalkMap::kind(int level, int x, int y) const
 {
-    if (level < 0 || level >= m_levels || x < 0 || x >= m_width || y < 0 || y >= m_height) return false;
-    return m_walkable[index(level, x, y)] != 0;
+    if (level < 0 || level >= m_levels || x < 0 || x >= m_width || y < 0 || y >= m_height) return Blocked;
+    return m_walkable[index(level, x, y)];
+}
+
+bool LotWalkMap::walkable(int level, int x, int y) const { return open_to(false, level, x, y); }
+
+bool LotWalkMap::water(int level, int x, int y) const { return kind(level, x, y) == Water; }
+
+int LotWalkMap::water_tiles() const { return static_cast<int>(std::count(m_walkable.begin(), m_walkable.end(), Water)); }
+
+bool LotWalkMap::open_to(bool swimming, int level, int x, int y) const
+{
+    const uint8_t k = kind(level, x, y);
+    return swimming ? k == Water : k == Free || k == WalkedOver;
 }
 
 bool LotWalkMap::open_edge(int level, int x, int y, int dx, int dy) const
@@ -330,11 +343,12 @@ bool LotWalkMap::open_edge(int level, int x, int y, int dx, int dy) const
 
 bool LotWalkMap::can_step(int level, int x, int y, int dx, int dy) const
 {
-    if (!walkable(level, x + dx, y + dy)) return false;
+    const bool swimming = water(level, x, y);
+    if (!open_to(swimming, level, x + dx, y + dy)) return false;
     if (dx == 0 || dy == 0) return open_edge(level, x, y, dx, dy);
     // Diagonals: both ways around the corner must be open, so Sims don't
     // cut through the end of a wall or squeeze between two objects.
-    return walkable(level, x + dx, y) && walkable(level, x, y + dy) && open_edge(level, x, y, dx, 0) &&
+    return open_to(swimming, level, x + dx, y) && open_to(swimming, level, x, y + dy) && open_edge(level, x, y, dx, 0) &&
            open_edge(level, x + dx, y, 0, dy) && open_edge(level, x, y, 0, dy) && open_edge(level, x, y + dy, dx, 0);
 }
 
@@ -519,11 +533,11 @@ std::vector<LotWalkMap::Waypoint> LotWalkMap::find_path(int from_level, Point fr
     const auto middle = [&](int level, int x, int y) {
         return Raw{{x + 0.5f, y + 0.5f, floor_height(level, x + 0.5f, y + 0.5f), level, false}, false};
     };
-    if (raw.size() > 1 && best == goal && !raw.back().fixed && walkable(to_level, gx, gy)) {
+    if (raw.size() > 1 && best == goal && !raw.back().fixed && kind(to_level, gx, gy) != Blocked) {
         const Waypoint& before = raw[raw.size() - 2].w;
         if (before.level == to_level && !clear_line(to_level, {before.x, before.y}, to)) raw.insert(raw.end() - 1, middle(to_level, gx, gy));
     }
-    if (best != start && raw.front().w.level == from_level && walkable(from_level, sx, sy) &&
+    if (best != start && raw.front().w.level == from_level && kind(from_level, sx, sy) != Blocked &&
         !clear_line(from_level, from, {raw.front().w.x, raw.front().w.y})) {
         raw.insert(raw.begin(), middle(from_level, sx, sy));
     }

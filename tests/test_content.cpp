@@ -473,6 +473,30 @@ TEST_CASE("Sims route around walls, through doors and past objects")
     CHECK(!blocked.empty() && blocked.back().y < 2);
 }
 
+TEST_CASE("a pool is swum in, not walked on, and only its ladder joins it to the land")
+{
+    // A pool over tiles (2..4, 1..3): its floor is a level below the ground's.
+    auto arch = flat_lot(8, 5, 2);
+    arch.base_floor = -1;
+    for (int x = 2; x <= 4; ++x) {
+        for (int y = 1; y <= 3; ++y) arch.floor_patterns.data[static_cast<size_t>(x * 5 + y) * 8] = 1;
+    }
+    const genie::LotWalkMap map(arch, {}, {});
+    CHECK(map.water_tiles() == 9);
+    CHECK(map.water(1, 3, 2) && !map.walkable(1, 3, 2));
+    CHECK(!map.water(1, 1, 2) && map.walkable(1, 1, 2));
+    CHECK(map.can_step(1, 2, 2, 1, 0) && !map.can_step(1, 1, 2, 1, 0) && !map.can_step(1, 4, 2, 1, 0));
+    // On land, round it; in the water, straight on.
+    const auto round = map.find_path(1, {1.5f, 2.5f}, 1, {6.5f, 2.5f});
+    CHECK(!round.empty() && round.back().x == 6.5f);
+    for (const auto& p : round) CHECK(!map.water(1, static_cast<int>(p.x), static_cast<int>(p.y)));
+    const auto swim = map.find_path(1, {2.5f, 1.5f}, 1, {4.5f, 3.5f});
+    CHECK(!swim.empty() && swim.back().x == 4.5f && swim.back().y == 3.5f);
+    // Never from one to the other.
+    const auto out = map.find_path(1, {3.5f, 2.5f}, 1, {6.5f, 2.5f});
+    CHECK(out.empty() || map.water(1, static_cast<int>(out.back().x), static_cast<int>(out.back().y)));
+}
+
 TEST_CASE("Sims go through a door in a diagonal wall")
 {
     auto arch = flat_lot(4, 4, 1);

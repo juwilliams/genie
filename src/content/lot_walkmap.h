@@ -66,6 +66,10 @@ public:
     int ground_level() const { return m_ground; }
 
     bool walkable(int level, int x, int y) const;
+    // Whether it's a pool's water. Sims swim about in it, and get from there
+    // to the ground (or back) only by a ladder or a diving board.
+    bool water(int level, int x, int y) const;
+    int water_tiles() const;
     // Whether a wall or fence stands between a tile and an orthogonal neighbour.
     bool wall_between(int level, int x, int y, int dx, int dy) const { return !open_edge(level, x, y, dx, dy); }
     // Whether a Sim can step from a tile to one of its eight neighbours.
@@ -114,7 +118,11 @@ private:
     size_t index(int level, int x, int y) const { return (static_cast<size_t>(level) * m_width + x) * m_height + y; }
 
     int m_width = 0, m_height = 0, m_levels = 0, m_ground = 0;
-    enum : uint8_t { Blocked, Free, WalkedOver };
+    enum : uint8_t { Blocked, Free, WalkedOver, Water };
+    // What tile (x, y) is, Blocked off the lot; and whether a Sim gets about
+    // on it, swimming or walking.
+    uint8_t kind(int level, int x, int y) const;
+    bool open_to(bool swimming, int level, int x, int y) const;
     std::vector<uint8_t> m_walkable;
     // Unit wall pieces: (level, 0 = along y at x / 1 = along x at y, x, y).
     std::set<std::tuple<int, int, int, int>> m_walls;

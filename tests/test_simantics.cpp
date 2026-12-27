@@ -222,6 +222,15 @@ TEST_CASE("menu entries keep each interaction's check script")
     CHECK(menu[0].guard == 0x1001);
     CHECK(menu[1].action == 0x1002);
     CHECK(menu_names(entries, names, 'a').size() == 1);
+
+    // A placeholder's names come from its check; without one it's a cheat.
+    names.entries[1].value = "*Dynamic Menu";
+    entries[2].flags = 0x0C00;
+    CHECK(menu_entries(entries, names, 'a').size() == 3);
+    CHECK(menu_entries(entries, names, 'a').back().named_by_check);
+    CHECK(menu_names(entries, names, 'a').size() == 1);
+    entries[2].guard = 0;
+    CHECK(menu_entries(entries, names, 'a').size() == 2);
 }
 
 TEST_CASE("a menu leaves out what isn't for the Sim's age")

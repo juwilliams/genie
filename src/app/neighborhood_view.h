@@ -649,6 +649,7 @@ private:
         std::shared_ptr<const Animation> animation;
         std::shared_ptr<const Animation> walk; // null when the Sim can't walk
         float walk_speed = 0;                  // units per second
+        std::shared_ptr<const Animation> swim; // its stroke
         float height = 1.7f;                   // top of the head (hair included), standing
         float phase = 0; // seconds, so Sims don't breathe in step
         float posed_top = 1.7f; // top of the posed body, for the plumbob over a sitting Sim
@@ -1105,8 +1106,10 @@ private:
             uint16_t sim = 0;        // a social with this Sim (its id on the lot), `action` naming it
             int16_t hidden = 0;      // on this object, which isn't on show (`object` unused)
             bool continuation = false; // what's going on now waits for it
+            bool by_ladder = false;  // already went to the pool ladder for it
         };
         std::optional<Queued> queued;
+        std::optional<Queued> swim; // the pool's own Swim, once a script had it do so
         // The rest of the action queue (action_queue.cpp): done in turn once
         // the Sim has nothing else to do.
         std::deque<Queued> later;
@@ -1182,6 +1185,19 @@ private:
     // way back. False when there's no such animation.
     bool get_up(Walker& w);
     void walk_to(Walker& w, int level, float x, float y);
+    // Whether a Sim is in a pool's water; how it gets along there (its
+    // stroke) or on its feet, and how fast.
+    bool swimming(const Walker& w) const;
+    static const std::shared_ptr<const Animation>& gait(const AnimatedSim& sim, bool swimming) { return swimming && sim.swim ? sim.swim : sim.walk; }
+    static constexpr int16_t kPoolRoom = 511; // what scripts take a pool's room number for: past any room's on the ground
+    static constexpr float kSwimSpeed = 0.9f; // tiles a second
+    float standing_height(int level, float x, float y) const; // of the floor, or in a pool of a swimmer's feet
+    // A Sim told to do something out of the pool while in it (or the other
+    // way round) goes by the ladder first; `then` waits its turn. False when
+    // there's none.
+    bool go_by_ladder(Walker& w, Walker::Queued then);
+    bool across_water(const Walker& w, const Walker::Queued& action) const;
+    static bool is_pool_ladder(std::string_view model);
     // Takes up what a live interaction's script waits for now.
     void follow_script(Walker& w);
     // Sends a Sim to the routing slot a script asked for, by its object:
@@ -1329,7 +1345,11 @@ private:
     // field 10). Two single beds of the same kind 15 ids apart were taken
     // for parts of one bed, so the second got no script state and Sleep on
     // it did nothing.
+    // Of a kind the lot has only one of, any number: its parts belong
+    // together however far apart (the Pleasants' pool ladder has 256, 262,
+    // 277 and 282, and Get In found nothing to climb).
     int part_span(uint32_t group, uint16_t part_set);
+    std::set<std::pair<uint32_t, uint16_t>> m_lone_sets;
     std::map<std::pair<uint32_t, uint16_t>, int> m_part_spans;
     // The GUID of the whole of a multi-tile object, which no tile of it has (0: none).
     uint32_t master_guid(uint32_t group, uint16_t part_set) const;

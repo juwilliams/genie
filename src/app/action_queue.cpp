@@ -7,6 +7,8 @@
 
 #include "core/log.h"
 
+#include <algorithm>
+#include <cctype>
 #include <unordered_map>
 #include <utility>
 
@@ -36,9 +38,43 @@ void NeighborhoodView::start_queued(Walker& w, Walker::Queued action)
         start_activity(w);
         return;
     }
+    // In a pool, for something out of it, or the other way round.
+    if (across_water(w, action)) {
+        const std::string name = action.walk ? "Go Here" : action.action;
+        // (Once: a Sim the ladder didn't help would go to it for ever.)
+        if (action.by_ladder || !go_by_ladder(w, std::move(action))) log::info("No way to {}: no ladder it can take", name);
+        return;
+    }
     if (action.sim) approach_sim(w, action.sim, action.action);
     else if (action.walk) walk_to(w, action.level, action.x, action.y);
     else go_to_object(action.object, action.action, action.tree, static_cast<int>(&w - m_walkers.data()), std::move(action.args));
+}
+
+bool NeighborhoodView::is_pool_ladder(std::string_view model)
+{
+    std::string name(model);
+    std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.starts_with("poolladder");
+}
+
+bool NeighborhoodView::across_water(const Walker& w, const Walker::Queued& action) const
+{
+    const auto water = [&](int level, float x, float y) { return m_walk_map.water(level, static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y))); };
+    bool there = false;
+    if (action.walk) {
+        there = water(action.level, action.x, action.y);
+    } else if (action.sim) {
+        const auto other = std::ranges::find_if(m_walkers, [&](const Walker& o) { return o.object_id == action.sim; });
+        if (other == m_walkers.end()) return false;
+        there = swimming(*other);
+    } else {
+        const auto pickables = m_selected < 0 ? m_lot_pickables.end() : m_lot_pickables.find(m_lots[static_cast<size_t>(m_selected)].id);
+        if (pickables == m_lot_pickables.end() || action.object >= pickables->second.size()) return false;
+        const Pickable& p = pickables->second[action.object];
+        if (is_pool_ladder(p.resource)) return false; // reached from either side
+        there = water(m_walk_map.level_at(p.local.m[12], p.local.m[13], p.local.m[14]), p.local.m[12], p.local.m[13]);
+    }
+    return there != swimming(w);
 }
 
 void NeighborhoodView::queue_action(Walker& w, Walker::Queued action)
@@ -190,7 +226,15 @@ void NeighborhoodView::run_action_queues()
             continue;
         }
         w.autonomous = false;
-        if (w.later.empty()) continue;
+        if (w.later.empty()) {
+            // Nothing to do, in a pool: it swims on. (Told to go somewhere in
+            // the water, a Sim stood there upright once it had got there.)
+            if (w.swim && swimming(w)) {
+                start_queued(w, *w.swim);
+                if (!w.activity) w.swim.reset();
+            }
+            continue;
+        }
         Walker::Queued next = std::move(w.later.front());
         w.later.pop_front();
         start_queued(w, std::move(next));

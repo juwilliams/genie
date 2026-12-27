@@ -597,6 +597,13 @@ std::string SimRig::idle_animation() const
     }
 }
 
+std::string SimRig::swim_animation() const
+{
+    if (age == 'b' || age == 'p') return {};
+    if (age == 'c') return "c-swimslow_anim";
+    return gender == 'f' ? "a-female-swimslow_anim" : "a-male-swimslow_anim"; // elders too
+}
+
 std::string SimRig::walk_animation() const
 {
     const char* g = gender == 'f' ? "female" : "male";

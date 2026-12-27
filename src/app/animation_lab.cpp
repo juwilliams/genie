@@ -220,7 +220,9 @@ void NeighborhoodView::lab_update()
             m_vm.action_strings.clear();
         }
         log::warn("Lab: {} has no interaction '{}'; it has:", p.resource, request.interaction);
-        for (const MenuEntry& e : entries) log::warn("  {}", e.name);
+        for (const MenuEntry& e : entries) {
+            if (!e.named_by_check) log::warn("  {}", e.name);
+        }
         for (const std::string& name : offered) log::warn("  {}", name);
         return;
     }

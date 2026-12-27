@@ -64,6 +64,9 @@ struct MenuEntry {
     uint16_t action = 0, guard = 0; // guard 0: always offered
     uint32_t name_index = 0;        // its number, as scripts know it ("ci: Current Interaction Index")
     bool immediate = false;         // InteractionEntry::kRunImmediately
+    // Its own name is only a placeholder ("*Dynamic Menu"): its check gives the
+    // names to show (a pool ladder's "Get In"), and it isn't offered without.
+    bool named_by_check = false;
 };
 std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, char age);
 

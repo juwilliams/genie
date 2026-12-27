@@ -88,6 +88,7 @@ struct SimRig {
     std::string idle_animation() const;
     // The everyday walk for this Sim's age and gender, empty when it can't walk.
     std::string walk_animation() const;
+    std::string swim_animation() const; // empty for those too young to swim
 };
 
 // The skeleton's bones in world space at `tick` of `animation`. Bones the
