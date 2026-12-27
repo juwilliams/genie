@@ -92,6 +92,16 @@ wrong, and none of them could be seen from one object alone:
 | **A Sim's slot 17 is at its feet.** | The stool hung from the child's hand. | What is in it stands where the Sim's animation starts. |
 | **Animate Object can play backwards (0x80 in operand 3) and on its own (0x40).** | A watered flower wilted instead of standing up. | Both are done, and nobody waits for a flower. |
 | **An animation that runs on from the last one drifted.** | Each jump on a sofa started where the last had ended, until the Sim jumped in mid-air. | It starts from the game's place for it when the two are close. |
+| **Every age has its own lists** (0x82 child, 0x89 toddler, 0x8A teen, 0x8B elder; an object's half 0x190 to 0x193). | Teens, elders and toddlers moved as adults. | The Sim's age's entry where it has one, the adults' otherwise. |
+| **0x80 is the global list, whatever the script.** | Turned back from a bath, a Sim played one of the bath's own animations. | It's read from the globals alone. |
+| **An animation says whose list it is in** (operand 7 of Animate Sim, 9 of Animate Object). | The raised hot tub and the phone booth were used as the sunken tub and the table phone are. | The object's own list or the shared one comes first, as asked. |
+| **Social lists leave out the ages** (0x83: "soc-hug-hugger"). | They were ignored, and an adult hugged a child at an adult's height. | The pair's ages make the name, "a2c-", and the nearest pair there is stands in. |
+| **Some interactions run at once** (flag 0x0004 of a TTAB entry). | Lights, Grab a Slice, Clean Up, Harvest and the grill's food weren't offered. | They're offered, and their script runs as they're picked. |
+| **Scripts ask what two Sims are to each other** (Relationship between Sims). | All were strangers to them. | They read, and change, the neighborhood's own. |
+| **Change Light sets a lamp's level.** | "Turn Off" did nothing. | The lamp dims or brightens over the time it's given. |
+| **Not every lamp draws a glow.** | 21 kinds (the loft floor lamp, garden lights, paper shades) gave no light at night. | They're lit from where the model says the bulb is. |
+| **A script passes on what it was given** when it starts another interaction (Push Interaction, operand 14: 0x01 its own parameters, 0x04 temps 4 to 7). | Breakfast picked at the toaster oven, or hot dogs at the grill, came to nothing at the fridge. | The interaction it starts gets them. |
+| **A way that stops short isn't a way.** | A Sim that couldn't get round to a loveseat's side got into it from there all the same, a tile off. | The spot is passed over; with none left the script hears there's no way. |
 
 | | First run | Last run |
 |---|---|---|
@@ -107,7 +117,7 @@ to an earlier interaction. Each run also leaves food on the stove, and so tries 
 Of the 35, nearly all are files the game's own scripts name and the game doesn't have
 (`o-sink-glasspose-getdrink`, `a2o-bed-relax-getout-stop`, `bathtub_steam2tile`).
 
-Still to do, from the same runs: the instructions Change Light, Find Best Interaction and RayTrace,
+Still to do, from the same runs: the instructions Find Best Interaction and RayTrace,
 some Generic Sims Calls and dialogs, the remote control car's driving, and a death that is kept once
 the family's lot is closed for good.
 

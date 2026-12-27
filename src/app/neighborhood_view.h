@@ -133,7 +133,15 @@ public:
     // `path` (a JSON line each) and ranked in "<path>.summary.md".
     // `catalog`: over what Buy mode sells, not the lot's own objects; part
     // `part` of `parts`, and only models with `only` in their name.
-    void start_sweep(std::filesystem::path path, bool catalog = false, int part = 1, int parts = 1, std::string only = {});
+    enum class SweepOver { Lot, Catalog, Socials };
+    struct SweepOptions {
+        std::filesystem::path path;
+        SweepOver over = SweepOver::Lot;
+        int part = 1, parts = 1;
+        std::string only; // part of a model's name, or a social's
+        std::string as;   // the Sim's age: "toddler", "child", "teen", "adult" (also ""), "elder"
+    };
+    void start_sweep(SweepOptions options);
     bool sweep_done() const { return m_sweep_done; }
     // What the lab draws over the lot, in window pixels.
     struct LabOverlay {
@@ -653,6 +661,8 @@ private:
     std::unordered_map<int, AnimatedSim> m_animated_sims;
     std::unordered_map<std::string, std::shared_ptr<const Animation>> m_animations; // by name; null when missing
     std::shared_ptr<const Animation> animation(const std::string& name);
+    // Whether the game has it, without loading it or noting that it's missing.
+    bool has_animation(const std::string& name) const;
     // Poses the open lot's Sims for the current time.
     void animate_sims(double dt);
     double m_animation_time = 0;
@@ -1120,7 +1130,12 @@ private:
     // it, and doing the social once there.
     bool open_social_menu(int other, float nx, float ny);
     void approach_sim(Walker& w, uint16_t other, const std::string& name);
+    // An interaction marked to run at once is run on the spot: true.
+    bool run_at_once(Walker& w, size_t object, const std::string& action, uint16_t tree, const std::vector<int16_t>& args);
     void start_social(Walker& w);
+    // Whether the game would offer a social, if that can be told.
+    std::optional<bool> social_check(const std::string& name, const Walker& w, const Walker& other);
+    std::optional<bool> m_social_answer; // a sweep's: the next social is accepted or rejected
     void adjust_motive(Walker& w, size_t motive, float change);
     Walker* walker_by_id(uint16_t id);
     // The taxi the Sim is to get out of isn't on the road yet (it sets off a
@@ -1490,6 +1505,9 @@ private:
         std::string object, interaction;
         uint16_t tree = 0;
         std::vector<int16_t> args;
+        uint16_t with = 0; // the Sim a social is with
+        bool immediate = false;
+        bool accepted = true;
     };
     struct Sweep {
         std::filesystem::path path;
@@ -1499,6 +1517,8 @@ private:
         size_t bought_first = 0; // the first item of the object bought
         int listed = 0;          // how often its menu was read
         int sim = -1;
+        char age = 'a'; // whose turn it is, as SimRig has it
+        bool over_socials = false;
         enum class Phase { Settling, Buying, Bought, Listing, Starting, Running } phase = Phase::Settling;
         double clock = 0, started = 0, cancelled_at = 0, idle = 0;
         bool began = false, cancelled = false, reset = false;
@@ -1532,6 +1552,10 @@ private:
     bool m_sweep_done = false;
     void sweep_update(double dt);
     void sweep_list();
+    void sweep_list_socials();
+    // The camera close to a place on the lot, walls down.
+    void look_closely_at(int level, const gfx::Vec3& lot_point);
+    bool sweep_picks(const Walker& w) const; // the family's, of the age asked for
     void sweep_finish_item();
     void sweep_note(const std::string& kind, const std::string& detail);
     void sweep_heard(std::string_view message);
@@ -1645,6 +1669,12 @@ private:
     // Every lamp lit at night (none by day): the neighborhood's own (street
     // lamps), the open lot's and those of lots drawn in full. Scene space.
     std::vector<gfx::PointLight> scene_lamps() const;
+    // Lights scripts have changed, by object: how bright, and where that's going.
+    struct ScriptLight {
+        float level = 0, goal = 0, per_second = 0;
+    };
+    std::unordered_map<int16_t, ScriptLight> m_script_lights;
+    void update_script_lights(double dt);
     gfx::LampGrid m_lamp_grid; // those, for the renderers
 
     // The plumbob over the picked Sim, spinning slowly.

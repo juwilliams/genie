@@ -63,6 +63,11 @@ struct LaunchOptions {
     bool sweep_catalog = false;
     int sweep_part = 1, sweep_parts = 1;
     std::string sweep_only;
+    // --sweep-as AGE: by the family's first toddler, child, teen, adult or
+    // elder (an adult otherwise). --sweep-socials: instead, every social with
+    // everyone else at home, accepted and rejected.
+    std::string sweep_as;
+    bool sweep_socials = false;
     int draw_every = 0; // --draw-every: draw the lot only every Nth frame (0: every frame; a sweep, 60)
 };
 

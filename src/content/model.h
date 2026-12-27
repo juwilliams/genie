@@ -3,6 +3,7 @@
 #include "content/resource_index.h"
 #include "content/scenegraph.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -103,6 +104,9 @@ struct Model {
     // of the counter it sits in. Its alpha, read at the counter top's own
     // texture coordinates, is 0 where the hole is. Empty for other objects.
     std::string cutout;
+    // A lamp's bulbs, where they sit. (Doorways, fridges and hot tubs have
+    // lights of their own too, which nothing switches on: not kept.)
+    std::vector<std::array<float, 3>> lights;
     // Swarm effects the model plays (its "EffectsList"): (slot node name,
     // effect name). The slot is a key of `nodes` once lowercased. A
     // neighborhood effect decoration's meshes only mark where it is.

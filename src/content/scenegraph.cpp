@@ -490,12 +490,12 @@ bool read_block(BinaryReader& r, Block& b, std::string& error)
     case block::LightRefNode: {
         renderable_node(r, b);
         if (b.version < 10) {
-            if (r.u32() == 1) ref(r);
+            if (r.u32() == 1) b.location = ref(r);
             const uint8_t count = r.u8();
             const bool has_second = r.u8() != 0;
             if (count == 1 && has_second) ref(r);
         } else {
-            ref(r);
+            b.location = ref(r); // the light: a point, a spot, a room's
             const uint8_t count = r.u8();
             const bool missing = r.u8() != 0;
             if (count == 1 && !missing) ref(r);

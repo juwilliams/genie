@@ -232,6 +232,7 @@ std::shared_ptr<const Model> ModelLibrary::load_with(const DbpfPackage* local, c
     }
     std::string shape_error;
     add_collection(*model, *c, group, Affine{}, 0, shape_error);
+    if (!lower(cres_name).starts_with("lighting")) model->lights.clear();
     if (model->meshes.empty()) {
         return fail(std::format("{}: no drawable meshes{}", cres_name, shape_error.empty() ? "" : " (" + shape_error + ")"));
     }
@@ -310,6 +311,12 @@ void ModelLibrary::add_tree(Model& model, const sg::Collection& c, const sg::Blo
             add_tree(model, c, child, group, m, depth + 1, error, child.bone_id >= 0 && child.bone_id < 1024 ? child.bone_id : joint);
             break;
         case sg::block::LightRefNode:
+            if (const auto light = c.link(child.location, group); light && (light->type == type_ids::ScenegraphPointLight || light->type == type_ids::ScenegraphSpotLight)) {
+                const sg::Transform at = m.transform();
+                model.lights.push_back({at.t[0], at.t[1], at.t[2]});
+            }
+            add_tree(model, c, child, group, m, depth + 1, error, joint);
+            break;
         case sg::block::ViewerRefNodeRecursive:
         case sg::block::ResourceNode:
             add_tree(model, c, child, group, m, depth + 1, error, joint);

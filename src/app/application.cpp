@@ -72,6 +72,12 @@ LaunchOptions parse_command_line(int argc, char** argv)
             if (const auto slash = part.find('/'); slash != std::string::npos) opts.sweep_parts = std::max(1, std::atoi(part.c_str() + slash + 1));
         } else if (arg == "--sweep-only" && i + 1 < argc) {
             opts.sweep_only = argv[++i];
+        } else if (arg == "--sweep-as" && i + 1 < argc) {
+            opts.sweep_as = argv[++i];
+        } else if (arg == "--sweep-socials" && i + 1 < argc) {
+            opts.sweep = argv[++i];
+            opts.sweep_socials = true;
+            if (opts.lab.empty()) opts.lab = "*";
         }
     }
     return opts;
@@ -372,7 +378,18 @@ bool Application::init(const LaunchOptions& options)
         lab.log_path = options.lab_log;
         lab.cancel = options.lab_cancel;
         m_hood_view->start_lab(std::move(lab));
-        if (!options.sweep.empty()) m_hood_view->start_sweep(options.sweep, options.sweep_catalog, options.sweep_part, options.sweep_parts, options.sweep_only);
+        if (!options.sweep.empty()) {
+            NeighborhoodView::SweepOptions sweep;
+            sweep.path = options.sweep;
+            sweep.over = options.sweep_catalog ? NeighborhoodView::SweepOver::Catalog
+                : options.sweep_socials        ? NeighborhoodView::SweepOver::Socials
+                                               : NeighborhoodView::SweepOver::Lot;
+            sweep.part = options.sweep_part;
+            sweep.parts = options.sweep_parts;
+            sweep.only = options.sweep_only;
+            sweep.as = options.sweep_as;
+            m_hood_view->start_sweep(std::move(sweep));
+        }
         if (!options.lab_shots.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(options.lab_shots, ec);

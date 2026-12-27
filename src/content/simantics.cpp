@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <tuple>
 
 namespace genie {
 namespace {
@@ -23,12 +24,58 @@ uint32_t group_for(uint16_t id, uint32_t private_group, uint32_t semi_group)
     return id < 0x1000 ? group_ids::GlobalBehavior : id < 0x2000 ? private_group : semi_group;
 }
 
-// The text list with the animations of a Sim of its age (person data 58): 1
-// baby, 2 toddler, 3 child; else (16 teen, 19 adult, 51 elder) the adults'.
+// A Sim's age (person data 58): 1 baby, 2 toddler, 3 child, 16 teen, 19
+// adult, 51 elder.
+int16_t sim_age(const VmObject& sim) { return sim.person_data.size() > 58 ? sim.person_data[58] : 19; }
+
+// The letter its animations start with ("t2o-swingSet-getIn").
+char age_letter(const VmObject& sim)
+{
+    switch (sim_age(sim)) {
+    case 1: return 'b';
+    case 2: return 'p';
+    case 3: return 'c';
+    case 16: return 't';
+    case 51: return 'e';
+    default: return 'a';
+    }
+}
+
+// The text list with its animations, and the one with what objects do with
+// a Sim of its age. The adults' (0x81, 0x86) have everything, the others
+// what differs, at the same places. 0x80 stands for the global adults' list.
+constexpr uint16_t kAdultAnimations = 0x81, kSocialAnimations = 0x83, kObjectAnimations = 0x86, kGlobalAnimations = 0x80;
 uint16_t sim_text_table(const VmObject& sim)
 {
-    const int16_t age = sim.person_data.size() > 58 ? sim.person_data[58] : 19;
-    return age == 2 ? 0x89 : age == 3 ? 0x82 : age == 1 ? 0x91 : 0x81;
+    switch (age_letter(sim)) {
+    case 'b': return 0x91;
+    case 'p': return 0x89;
+    case 'c': return 0x82;
+    case 't': return 0x8A;
+    case 'e': return 0x8B;
+    default: return kAdultAnimations;
+    }
+}
+uint16_t object_text_table(char age)
+{
+    switch (age) {
+    case 'p': return 0x193;
+    case 'c': return 0x192;
+    case 't': return 0x191;
+    case 'e': return 0x190;
+    default: return kObjectAnimations;
+    }
+}
+
+// Whether a list's entry is an animation's name ("a2o-chair-getIn",
+// "t-idle"): lists also hold blanks, ".", "*" and notes for places the
+// adults' list is meant to fill.
+bool names_animation(std::string_view s)
+{
+    const auto letter = [&](size_t i) { return i < s.size() && std::isalpha(static_cast<unsigned char>(s[i])); };
+    if (!letter(0)) return false;
+    const size_t dash = s.size() > 1 && s[1] == '2' && letter(2) ? 3 : 1;
+    return s.size() > dash + 1 && s[dash] == '-';
 }
 
 // Where an expression reads or writes. The numbering is the game's.
@@ -1026,6 +1073,12 @@ void SimAntics::run_scratch(int16_t id, uint16_t tree, uint32_t private_group, u
     m_reason = outer_reason;
 }
 
+void SimAntics::run_immediately(uint16_t tree, int16_t sim, const VmObject& owner, std::vector<int16_t> args,
+    const std::function<void(const PlanStep&)>& animate)
+{
+    run_scratch(sim, tree, owner.private_group, owner.semi_group, std::move(args), animate, owner.id);
+}
+
 bool SimAntics::function_allowed(uint16_t check, const VmObject& object, VmObject& me)
 {
     // Its parameters are the asking Sim's temps 0 and 1, and what it leaves
@@ -1456,7 +1509,11 @@ std::optional<int16_t> SimAntics::get(uint8_t s, int16_t index, Frame& f, VmObje
         // Live and planning, the values objects haven't saved yet start at 0.
         const bool grows = s == source::MyAttribute || s == source::StackAttribute || s == source::MySemiAttribute ||
             s == source::StackSemiAttribute || s == source::MyData || s == source::StackData;
-        if (m_mode != Mode::Check && grows && index >= 0 && index < 512) return int16_t{0};
+        // (So does a check, about an object whose others are known: Mortimer
+        // had none saved, and what he could be asked couldn't be told.)
+        const bool mine = s == source::MyAttribute || s == source::MySemiAttribute || s == source::MyData;
+        const bool known = mine ? !me.data.empty() : stack && !stack->data.empty();
+        if ((m_mode != Mode::Check || known) && grows && index >= 0 && index < 512) return int16_t{0};
         return fail("out of range or not known");
     }
     return v;
@@ -1638,7 +1695,8 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     case 0x08: { // Random Number: a value from 0 up to (not including) the range
         const auto range = get(static_cast<uint8_t>(ins.operand16(6)), static_cast<int16_t>(ins.operand16(4)), f, me);
         if (!range) return Step::Unknown;
-        if (*range <= 0) return unknown("random number with no range");
+        // Out of nothing: 0. (A teddy bear carried about picks among none.)
+        if (*range <= 0) return set(static_cast<uint8_t>(ins.operand16(2)), static_cast<int16_t>(ins.operand16(0)), 0, f, me) ? Step::True : unknown("can't store a random number");
         m_random ^= m_random << 13;
         m_random ^= m_random >> 17;
         m_random ^= m_random << 5;
@@ -1844,8 +1902,8 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             if (!neighbor_relationship) return unknown("the neighborhood's relationships aren't known");
             for (int16_t n : neighbor_ids) {
                 if (n <= *current || n == me.temps[0]) continue;
-                const bool match = kind == 28 ? neighbor_relationship(me.temps[0], n, 3) != 0
-                                              : (neighbor_relationship(me.temps[0], n, 1) & me.temps[1]) != 0;
+                const bool match = kind == 28 ? neighbor_relationship(me.temps[0], n, 3).value_or(0) != 0
+                                              : (neighbor_relationship(me.temps[0], n, 1).value_or(0) & me.temps[1]) != 0;
                 if (!match) continue;
                 return set(owner, index, n, f, me) ? Step::True : unknown("can't store the next neighbor");
             }
@@ -1895,7 +1953,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
     case 0x25: // Test Sim Interacting With: nothing else runs interactions yet
         return stand_in(ins.opcode, Step::False);
     case 0x1A: { // Relationship: between two objects (or Sims' neighbour ids), one number of it
-        // Operands: which number, the mode (flag 0x04 writes the value,
+        // Operands: which number (between Sims 0 how they feel about each
+        // other from day to day, 1 its state bits, 2 the lasting feeling, 3
+        // how they're related), the mode (flag 0x02: A and B are neighbour
+        // ids, not objects; flag 0x04 writes the value,
         // otherwise it's read: the scripts write constants only with it,
         // and read into temps and locals without it, a taxi call linking
         // its riders to the travel controller with 4, a car asking whether
@@ -1903,6 +1964,28 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         const auto a = get(ins.operands[2], static_cast<int16_t>(ins.operand16(3)), f, me);
         const auto b = get(ins.operands[5], static_cast<int16_t>(ins.operand16(6)), f, me);
         if (!a || !b) return Step::Unknown;
+        const uint8_t value_source = ins.operands[8];
+        const int16_t value_index = static_cast<int16_t>(ins.operand16(9));
+        const bool writes = (ins.operands[1] & 0x04) != 0, must_exist = (ins.operands[1] & 0x01) != 0;
+        const int which = ins.operands[0];
+        const auto feeling = [&](int16_t v) { return which == 0 || which == 2 ? static_cast<int16_t>(std::clamp<int>(v, -100, 100)) : v; };
+        // Two Sims: what they are to each other in the neighborhood.
+        const auto neighbor = [&](int16_t id) -> std::optional<int16_t> {
+            constexpr size_t kNeighborId = 31;
+            if (ins.operands[1] & 0x02) return id;
+            const VmObject* sim = m_objects(id);
+            if (!sim || !sim->person || sim->person_data.size() <= kNeighborId || sim->person_data[kNeighborId] == 0) return std::nullopt;
+            return sim->person_data[kNeighborId];
+        };
+        if (const auto from = neighbor(*a), to = neighbor(*b); from && to && which <= 3 && neighbor_relationship) {
+            const auto now = neighbor_relationship(*from, *to, which);
+            if (!now && must_exist) return Step::False;
+            if (!writes) return set(value_source, value_index, now.value_or(0), f, me) ? Step::True : unknown("can't store a relationship");
+            const auto v = get(value_source, value_index, f, me);
+            if (!v) return Step::Unknown;
+            if (set_neighbor_relationship && m_mode == Mode::Live) set_neighbor_relationship(*from, *to, which, feeling(*v));
+            return Step::True;
+        }
         const uint64_t key = static_cast<uint64_t>(static_cast<uint16_t>(*a)) << 32 | static_cast<uint64_t>(static_cast<uint16_t>(*b)) << 16 |
             ins.operands[0];
         // Flag 0x01, reading: no, if the two have nothing between them, and
@@ -1910,12 +1993,10 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // hired for among those of a category in the same temp.
         if ((ins.operands[1] & 0x05) == 0x01 && !relationships.contains(key)) return Step::False;
         int16_t& r = relationships[key];
-        const uint8_t value_source = ins.operands[8];
-        const int16_t value_index = static_cast<int16_t>(ins.operand16(9));
-        if (ins.operands[1] & 0x04) {
+        if (writes) {
             const auto v = get(value_source, value_index, f, me);
             if (!v) return Step::Unknown;
-            r = static_cast<int16_t>(std::clamp<int>(*v, -100, 100));
+            r = feeling(*v);
             return Step::True;
         }
         return set(value_source, value_index, r, f, me) ? Step::True : unknown("can't store a relationship");
@@ -2375,7 +2456,13 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // taxi's Get Out has. Either way it goes before the rest of this one.)
         const bool own = ins.operands[2] == 0;
         const bool continuation = ins.operands[2] <= 1 && me.person && f.stack_object == me.id;
-        if (!push_interaction(f.stack_object, *object, interaction, continuation)) return Step::False;
+        // What its script is given (operand 14): this one's own parameters
+        // (0x01: the meal picked at a toaster oven, for the fridge's "Have
+        // Meal"), or temps 4 to 7 (0x04: whose grave to mourn at).
+        std::vector<int16_t> args;
+        if (ins.operands[14] & 0x01) args = f.args;
+        else if (ins.operands[14] & 0x04) args.assign(me.temps.begin() + 4, me.temps.begin() + 8);
+        if (!push_interaction(f.stack_object, *object, interaction, continuation, args)) return Step::False;
         // Flag 0x08: this interaction hands over to it at its next idle (a
         // shop's Buy to the register's). Without it, it waits and then goes
         // on (leaving the lot, once the Sim is in the taxi).
@@ -2529,20 +2616,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         uint16_t entry = ins.operand16(0);
         if (ins.operands[2] & 0x04) entry = static_cast<uint16_t>(at(f.args, entry).value_or(0));
         std::string name;
-        if (whose && whose->person && (table == 0x81 || table == 0x82)) {
-            for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
-                if (!g || (name = m_library.text(g, table, entry)).empty()) continue;
-                // A child's own in its place, where its list has one (and a
-                // toddler's or a baby's): a shop's basket is held by an arm
-                // that isn't an adult's, and a child's dance has moves of
-                // its own (an adult's left its arms hanging still).
-                if (const uint16_t own_table = table == 0x81 ? sim_text_table(*whose) : table; own_table != table) {
-                    if (const std::string own = m_library.text(g, own_table, entry); !own.empty()) name = own;
-                }
-                break;
-            }
-            // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
-            name = animation_entry(name);
+        if (whose && whose->person && table != kObjectAnimations && !(table >= 0x190 && table <= 0x193)) {
+            // (A stop's operand 8 says whose list it is; an overlay has none:
+            // the object's own comes first.)
+            name = sim_animation_entry(table, entry, ins.opcode == 0x6C ? ins.operands[8] : uint8_t{0}, f, *whose,
+                other_sim(*whose, f, me)).first;
         }
         if (ins.opcode == 0x6B && !name.empty()) {
             auto& events = m_overlay_events[whose->id];
@@ -2589,7 +2667,7 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             const VmObject* o = object && *object > 0 ? m_objects(*object) : nullptr;
             if (o && !o->person) {
                 std::string name;
-                for (uint32_t g : {o->private_group, f.group, f.private_group, f.semi_group, o->semi_group}) {
+                for (uint32_t g : {o->private_group, f.private_group, f.semi_group, f.group, o->semi_group}) {
                     if (g && !(name = m_library.text(g, table, entry)).empty() && name != ".") break;
                 }
                 name = animation_entry(name);
@@ -2800,8 +2878,18 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         }
         return stand_in(ins.opcode, Step::True);
     }
-    case 0x6F: // Change Light: lights don't change with scripts yet
-        return stand_in(ins.opcode, Step::True);
+    case 0x6F: { // Change Light
+        // The object at operands 2-4, over the ticks at 5-6 (temp 1 with
+        // flag 0x01 in operand 1) to the level at 7 (temp 0 with 0x02).
+        const auto object = get(ins.operands[2], static_cast<int16_t>(ins.operand16(3)), f, me);
+        if (!object) return Step::Unknown;
+        if (m_mode != Mode::Live || !change_light) return Step::True;
+        const uint8_t flags = ins.operands[1];
+        const int level = flags & 0x02 ? me.temps[0] : ins.operands[7];
+        const int ticks = flags & 0x01 ? me.temps[1] : ins.operand16(5);
+        change_light(*object, std::clamp(level, 0, 100), std::max(0, ticks));
+        return Step::True;
+    }
     default: return unknown("not supported yet");
     }
 }
@@ -2833,6 +2921,80 @@ std::string animation_entry(std::string_view entry)
     return out;
 }
 
+std::vector<uint32_t> SimAntics::list_groups(uint8_t where, const Frame& f) const
+{
+    // Where a script says its text list is: 0 the object's own (a raised hot
+    // tub's get-in, a phone booth's dialing), 1 the one it shares, 2 the
+    // global one. A list without the entry leaves it to the others.
+    // (Also for a global script: talking in bed is "Anim - Sim & Object by
+    // Index" with an entry of the bed's list.)
+    switch (where) {
+    case 1: return {f.semi_group, f.private_group, f.group, group_ids::GlobalBehavior};
+    case 2: return {group_ids::GlobalBehavior};
+    default: return {f.private_group, f.semi_group, f.group, group_ids::GlobalBehavior};
+    }
+}
+
+const VmObject* SimAntics::other_sim(const VmObject& sim, Frame& f, VmObject& me)
+{
+    // The one a social is with, for the one playing: the running Sim if it's
+    // another's animation, else the stack object, or one of the two Sims the
+    // social's object keeps (A in its attribute 0, B in 1).
+    if (sim.id != me.id && me.person) return &me;
+    const VmObject* with = m_objects(f.stack_object);
+    if (!with) return nullptr;
+    if (with->person) return with->id == sim.id ? nullptr : with;
+    for (size_t i = 0; i < 2 && i < with->attributes.size(); ++i) {
+        const VmObject* party = with->attributes[i] > 0 ? m_objects(with->attributes[i]) : nullptr;
+        if (party && party->person && party->id != sim.id) return party;
+    }
+    return nullptr;
+}
+
+std::string SimAntics::social_animation(const std::string& name, char mine, char theirs, const std::function<bool(const std::string&)>& exists)
+{
+    // The game's social lists leave out who it's between: "soc-hug-hugger"
+    // is "a2c-soc-hug-hugger" for an adult with a child. Not every pair has
+    // its own: a teen or an elder does as an adult does.
+    const auto named = [&](char a, char b) { return std::string{a, '2', b, '-'} + name; };
+    const auto grown = [](char c) { return c == 't' || c == 'e' ? 'a' : c; };
+    const std::string first = named(mine, theirs);
+    if (!exists) return first;
+    for (const std::string& n : {first, named(mine, grown(theirs)), named(grown(mine), theirs), named(grown(mine), grown(theirs)),
+             std::string{grown(mine), '-'} + name}) {
+        if (exists(n)) return n;
+    }
+    // (A child with an adult where only two children have it, or the other
+    // way round: each as with its own age.)
+    if (const std::string n = named(grown(mine), grown(mine)); exists(n)) return n;
+    return named('a', 'a');
+}
+
+std::pair<std::string, uint32_t> SimAntics::sim_animation_entry(uint16_t table, uint16_t index, uint8_t where, const Frame& f,
+    const VmObject& sim, const VmObject* with)
+{
+    // 0x80 is the global list, wherever the script is ("a-standing-route-
+    // fail", "a-facePose-smile-start"). It and the adults' list (0x81) give a
+    // Sim of another age its own entry, where its list has one: hanging up at a
+    // counter a child does something else than an adult ("c2o-Counter-put"),
+    // whose animation lifted it off the floor.
+    const uint16_t base = table == kGlobalAnimations ? kAdultAnimations : table;
+    const uint16_t own = base == kAdultAnimations ? sim_text_table(sim) : base;
+    for (uint32_t g : list_groups(table == kGlobalAnimations ? 2 : where, f)) {
+        if (!g) continue;
+        // (Entries can carry a note: "a2o-plateDessert-carry(carry)".)
+        const auto entry = [&](uint16_t t) { return animation_entry(m_names ? m_names(g, t, index) : m_library.text(g, t, index)); };
+        if (own != base) {
+            if (std::string n = entry(own); names_animation(n)) return {std::move(n), g};
+        }
+        std::string n = entry(base);
+        if (n.empty() || n == ".") continue;
+        if (table == kSocialAnimations && !names_animation(n)) n = social_animation(n, age_letter(sim), with ? age_letter(*with) : 'a', animation_exists);
+        return {std::move(n), g};
+    }
+    return {};
+}
+
 std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInstruction& ins, Frame& f, VmObject& me, bool sim, bool& failed)
 {
     failed = false;
@@ -2860,28 +3022,18 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // At 6 the text list holding the names (0x81 adults, 0x82
         // children, ...; 0x80: the one for the Sim's age, as the clothes
         // change spin uses) and at 7 where it is (2: the global lists).
-        uint16_t table = ins.operands[6];
-        if (table == 0x80) table = sim_text_table(me);
+        const uint16_t table = ins.operands[6];
+        // The IK object: at 9 where its id is, at 10-11 which (usually the
+        // stack object: the espresso machine whose lever a hand reaches for).
+        // In a social, the other Sim.
+        if (const auto ik = get(ins.operands[9], static_cast<int16_t>(ins.operand16(10)), f, me); ik && *ik > 0) step.ik_object = *ik;
+        const VmObject* with = step.ik_object ? m_objects(step.ik_object) : nullptr;
+        if (!with || !with->person || with->id == me.id) with = other_sim(me, f, me);
         uint32_t found_in = 0;
-        if (ins.operands[7] == 2) {
-            found_in = group_ids::GlobalBehavior;
-            step.sim_animation = names(found_in, table, static_cast<uint16_t>(index));
-        } else {
-            for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
-                if (!g) continue;
-                step.sim_animation = names(g, table, static_cast<uint16_t>(index));
-                // A child's own in its place, where its list has one: hanging
-                // up at a counter a child does something else than an adult
-                // ("c2o-Counter-put"), and the adult's lifted it off the floor.
-                if (const uint16_t own_table = table == 0x81 ? sim_text_table(me) : table; own_table != table) {
-                    if (std::string own = names(g, own_table, static_cast<uint16_t>(index)); own.size() > 1 && own[0] != '~' && own[0] != '*') step.sim_animation = std::move(own);
-                }
-                if (!step.sim_animation.empty() && step.sim_animation != ".") {
-                    found_in = g;
-                    break;
-                }
-            }
-        }
+        std::tie(step.sim_animation, found_in) = sim_animation_entry(table, static_cast<uint16_t>(index), ins.operands[7], f, me, with);
+        // (One entry can list a pose for the hand and one for the arm; the
+        // first is what's played here, the rest is for overlays.)
+        step.sim_animation = step.sim_animation.substr(0, step.sim_animation.find(','));
         if (step.sim_animation.empty() || step.sim_animation == "-" || step.sim_animation == ".") return std::nullopt;
         step.object = f.stack_object; // what it's with (the chair a get-in is into)
         // Played mirrored, left for right: with flag 0x01 in operand 8 if
@@ -2893,11 +3045,8 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // "Event - Serve - Trans" moves the plate): flipped with it, her arms
         // would go the other way from the plate.
         if (step.sim_animation == "a2o-serve-trans-mirror") step.mirrored = !step.mirrored;
-        // The IK object: at 9 where its id is, at 10-11 which (usually the
-        // stack object: the espresso machine whose lever a hand reaches for).
-        if (const auto ik = get(ins.operands[9], static_cast<int16_t>(ins.operand16(10)), f, me); ik && *ik > 0) step.ik_object = *ik;
         // With flag 0x01 in operand 8 the stack object plays its half: the
-        // object list's (adults' 0x81 with 0x86, children's 0x82 with 0x192)
+        // object list's (adults' 0x81 with 0x86, children's 0x82 with 0x192, ...)
         // animation of the same name, "o2a-" for "a2o-". (SimPE's PJSE reads
         // that flag as "flip flag in temp 3", above; the pairing keys off
         // it because the scripts that set it are the ones with an object
@@ -2905,14 +3054,14 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // (a dining chair's get-in is 31 in its Sim list and 11 in its
         // object list, where 31 is "scoot out", which left every chair out).
         const std::string& s = step.sim_animation;
-        if ((ins.operands[8] & 0x01) && (table == 0x81 || table == 0x82) && found_in && s.size() > 4 && s[1] == '2' && s[3] == '-') {
+        if ((ins.operands[8] & 0x01) && table != kSocialAnimations && found_in && s.size() > 4 && s[1] == '2' && s[3] == '-') {
             auto same = [](std::string_view a, std::string_view b) {
                 return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
                     return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
                 });
             };
             // (A child's from the children's object list, or failing that the
-            // adults', played as its own.)
+            // adults', played as its own; so for the other ages.)
             const auto look = [&](uint16_t object_table, const std::string& want) {
                 for (uint16_t i = 0, misses = 0; i < 512 && misses < 16; ++i) {
                     std::string o = names(found_in, object_table, i);
@@ -2924,7 +3073,8 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
                 }
                 return false;
             };
-            if (s[0] != 'c' || !look(0x192, "o2c" + s.substr(3))) look(0x86, "o2a" + s.substr(3));
+            const char age = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+            if (age == 'a' || !look(object_text_table(age), std::string("o2") + age + s.substr(3))) look(kObjectAnimations, "o2a" + s.substr(3));
         }
         return step;
     }
@@ -2945,11 +3095,26 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
     step.on_its_own = (ins.operands[3] & 0x40) != 0;
     // A shared (semi-global) list holds "." where each object's own list
     // names the animation: the animated object's own lists come first, and
-    // "." means look further.
+    // "." means look further. Unless the shared one is meant (1 at operand
+    // 9, 2 for the global one): a bag thrown into a can plays the can's.
+    // With a child, a toddler, a teen or an elder the entry of their own
+    // object list, where it has one.
     const VmObject* animated = m_objects(*object);
-    for (uint32_t g : {animated ? animated->private_group : 0u, f.group, f.private_group, f.semi_group, animated ? animated->semi_group : 0u}) {
+    std::vector<uint32_t> groups = list_groups(ins.operands[9], f);
+    if (animated) {
+        if (ins.operands[9] == 0) groups.insert(groups.begin(), animated->private_group);
+        groups.push_back(animated->semi_group);
+        groups.push_back(animated->private_group);
+    }
+    const uint16_t own = me.person ? object_text_table(age_letter(me)) : kObjectAnimations;
+    for (uint32_t g : groups) {
         if (!g) continue;
-        step.object_animation = names(g, 0x86, static_cast<uint16_t>(index));
+        step.object_animation = names(g, kObjectAnimations, static_cast<uint16_t>(index));
+        // (Only for what an object does with a Sim; what it does by itself is
+        // the same with every age.)
+        if (own != kObjectAnimations && (!names_animation(step.object_animation) || step.object_animation[1] == '2')) {
+            if (std::string theirs = names(g, own, static_cast<uint16_t>(index)); names_animation(theirs)) step.object_animation = std::move(theirs);
+        }
         if (!step.object_animation.empty() && step.object_animation != ".") break;
     }
     if (step.object_animation.empty() || step.object_animation == "-" || step.object_animation == ".") return std::nullopt;

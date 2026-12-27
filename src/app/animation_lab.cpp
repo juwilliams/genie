@@ -68,6 +68,20 @@ Place place_of(const gfx::Mat4& m) { return {m.m[12], m.m[13], std::atan2(-m.m[4
 
 } // namespace
 
+void NeighborhoodView::look_closely_at(int level, const gfx::Vec3& lot_point)
+{
+    const gfx::Vec3 at = m_lot_world.project(lot_point);
+    set_view_level(level);
+    // Walls down and no roof, to see in.
+    set_wall_mode(WallMode::Down);
+    show_roofs(false);
+    m_rig.look_at({at.x, at.y, -at.z});
+    gfx::OrbitCamera goal = m_rig.goal();
+    goal.distance = 7;
+    goal.pitch = 0.75f;
+    m_rig.fly_to(goal, true);
+}
+
 void NeighborhoodView::start_lab(LabRequest request)
 {
     m_lab_shown = true;
@@ -166,17 +180,7 @@ void NeighborhoodView::lab_update()
     lab_note("lab", std::format("\"object\":{},\"interaction\":{},\"sim\":{}", quoted(p.resource), quoted(request.interaction), sim),
         std::format("{} -> {}", p.resource, request.interaction));
 
-    // Look at it from close by.
-    const gfx::Vec3 at = m_lot_world.project({p.local.m[12], p.local.m[13], p.local.m[14] + 0.5f});
-    set_view_level(m_walkers[static_cast<size_t>(sim)].level);
-    // Walls down and no roof, to see in.
-    set_wall_mode(WallMode::Down);
-    show_roofs(false);
-    m_rig.look_at({at.x, at.y, -at.z});
-    gfx::OrbitCamera goal = m_rig.goal();
-    goal.distance = 7;
-    goal.pitch = 0.75f;
-    m_rig.fly_to(goal, true);
+    look_closely_at(m_walkers[static_cast<size_t>(sim)].level, {p.local.m[12], p.local.m[13], p.local.m[14] + 0.5f});
 
     // Its interaction, by name (or the first that starts with it).
     const auto entries = menu_of(p, 'a');
@@ -313,7 +317,10 @@ void NeighborhoodView::lab_animation_started(const Walker& w, const std::string&
     const Place e = place_of(to_lot * a.anchor * root_transform(end));
     const float jump = std::hypot(s.x - before.x, s.y - before.y);
     const float turn = std::remainder(s.yaw - before.yaw, 6.28318531f);
-    if (swept && (jump > 0.35f || std::fabs(turn) > 0.8f)) {
+    // (A social's parts are all played from where the two stand, and what's
+    // known of before each is that, not the last one's end.)
+    const bool social = a.with_sim && !a.thread;
+    if (swept && !social && (jump > 0.35f || std::fabs(turn) > 0.8f)) {
         sweep_note("jumps as an animation starts", std::format("{} {:.1f} tiles, {:.0f} degrees", name, jump, turn * kDegrees));
     }
     lab_note("anim",

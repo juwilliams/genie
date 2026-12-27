@@ -43,6 +43,7 @@ void NeighborhoodView::start_queued(Walker& w, Walker::Queued action)
 
 void NeighborhoodView::queue_action(Walker& w, Walker::Queued action)
 {
+    if (!action.sim && !action.walk && !action.hidden && run_at_once(w, action.object, action.action, action.tree, action.args)) return;
     if (!busy(w) && w.later.empty()) {
         start_queued(w, std::move(action));
         return;
