@@ -136,6 +136,9 @@ public:
     struct ActionString {
         std::string name;
         std::array<int16_t, 4> args{};
+        // What its tokens are filled in from ("Greet $NameLocal:2").
+        std::vector<int16_t> locals;
+        uint32_t private_group = 0;
     };
     std::vector<ActionString> action_strings;
 

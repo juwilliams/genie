@@ -2581,6 +2581,8 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 ActionString a;
                 a.name = std::move(name);
                 a.args = {f.stack_object, me.temps[0], me.temps[1], me.temps[2]};
+                a.locals = f.locals;
+                a.private_group = f.private_group;
                 action_strings.push_back(std::move(a));
             }
         }

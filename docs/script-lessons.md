@@ -97,6 +97,7 @@ wrong, and none of them could be seen from one object alone:
 | **An animation says whose list it is in** (operand 7 of Animate Sim, 9 of Animate Object). | The raised hot tub and the phone booth were used as the sunken tub and the table phone are. | The object's own list or the shared one comes first, as asked. |
 | **Social lists leave out the ages** (0x83: "soc-hug-hugger"). | They were ignored, and an adult hugged a child at an adult's height. | The pair's ages make the name, "a2c-", and the nearest pair there is stands in. |
 | **Some interactions run at once** (flag 0x0004 of a TTAB entry). | Lights, Grab a Slice, Clean Up, Harvest and the grill's food weren't offered. | They're offered, and their script runs as they're picked. |
+| **Notices and menu names carry tokens** (`$PrivateString:4:5`, `$Money:11:12`). | A party's score, an aspiration level or "Greet ..." showed the code. | They're filled in from the script's locals: a text list and its entry (from 1), or an amount's two halves. |
 | **Scripts ask what two Sims are to each other** (Relationship between Sims). | All were strangers to them. | They read, and change, the neighborhood's own. |
 | **Change Light sets a lamp's level.** | "Turn Off" did nothing. | The lamp dims or brightens over the time it's given. |
 | **Not every lamp draws a glow.** | 21 kinds (the loft floor lamp, garden lights, paper shades) gave no light at night. | They're lit from where the model says the bulb is. |

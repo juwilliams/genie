@@ -4466,6 +4466,7 @@ std::string NeighborhoodView::script_object_model(const VmObject& o)
     auto list = StringTable::parse(*data, error);
     if (!list) return {};
     const auto hidden_model = [](const std::string& name) {
+        if (name == "-") return true;  // a list's placeholder entry
         const std::string lower = lowercase(name);
         for (const char* mark : {"null", "placeholder", "marker", "reservetile", "groupconversation", "footprint", "debug", "dummy"}) {
             if (lower.find(mark) != std::string::npos) return true;
