@@ -623,8 +623,15 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     std::unordered_map<int16_t, std::array<float, 16>> motives;
     size_t defined = 0, sims = 0;
     m_vm.object_ids.clear();
+    // Visitors saved on a family's lot were sent home as it opened: scripts
+    // don't find them either. (Don Lothario was offered for a toast at the
+    // Goths', and couldn't be asked over: he was "already here".)
+    const auto went_home = [&](uint32_t guid) {
+        return !lot.household.empty() && people->second.contains(guid) && std::ranges::find(lot.household, guid) == lot.household.end();
+    };
     for (const auto& [id, state] : states) {
         if (!state.guid) continue; // a record of an object no longer on the lot
+        if (went_home(state.guid)) continue;
         VmObject o;
         if (auto p = people->second.find(state.guid); p != people->second.end()) {
             o.person = true;
@@ -665,7 +672,7 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
     for (const auto& [id, guid] : object_guids(*lot.package)) {
         if (states.contains(id) || m_vm_objects.contains(static_cast<int16_t>(id))) continue;
         const auto p = people->second.find(guid);
-        if (p == people->second.end()) continue;
+        if (p == people->second.end() || went_home(guid)) continue;
         VmObject o;
         o.id = static_cast<int16_t>(id);
         o.guid = guid;
@@ -5946,7 +5953,10 @@ bool NeighborhoodView::route_to_slot(Walker& w, const SimAntics::Wait& wait)
                                   footprint_of(p->resource + "_cres").has_value();
             const int cx = static_cast<int>(gx), cy = static_cast<int>(gy);
             const float fx = gx - static_cast<float>(cx), fy = gy - static_cast<float>(cy);
-            constexpr float kEdge = 0.25f, kInside = 0.02f;
+            // (A spot its model marks is stood on however far in: the
+            // urinal's is near the middle of the tile it hangs over.)
+            const float kEdge = is_marked ? 0.5f : 0.25f;
+            constexpr float kInside = 0.02f;
             // (On the very line between a free tile and another thing's, the
             // spot beside a chair at a table is stood on from the free side.)
             float closest = own_tile ? kEdge : 0.06f;
