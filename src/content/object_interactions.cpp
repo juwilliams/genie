@@ -95,12 +95,26 @@ std::optional<std::vector<InteractionEntry>> parse_interaction_table(std::span<c
     return out;
 }
 
-std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, bool grown_up)
+bool InteractionEntry::offered_to(char age) const
+{
+    switch (age) {
+    case 0: return true;
+    case 'b': return false;
+    case 'p': return (flags & kToddlers) != 0;
+    case 'c': return (flags & kNoChildren) == 0;
+    case 't': return (flags & kTeens) != 0;
+    case 'e': return (flags & kElders) != 0;
+    // (Those with neither are for scripts to push.)
+    default: return (flags & kNoAdults) == 0 && (flags & (kTeens | kElders)) != 0;
+    }
+}
+
+std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, char age)
 {
     std::vector<MenuEntry> out;
     for (const InteractionEntry& e : entries) {
         if (e.flags & (InteractionEntry::kRunImmediately | InteractionEntry::kNotShown | InteractionEntry::kDebug | InteractionEntry::kHidden)) continue;
-        if (grown_up && !(e.flags & InteractionEntry::kGrownUps)) continue;
+        if (!e.offered_to(age)) continue;
         auto name = names.get(e.name_index);
         if (!name) continue;
         std::string n = *name;
@@ -113,11 +127,11 @@ std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries
     return out;
 }
 
-std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries, const StringTable& names, bool grown_up)
+std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries, const StringTable& names, char age)
 {
     std::vector<std::string> out;
     std::set<std::string> seen;
-    for (MenuEntry& e : menu_entries(entries, names, grown_up)) {
+    for (MenuEntry& e : menu_entries(entries, names, age)) {
         if (seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
     }
     return out;
@@ -198,7 +212,7 @@ std::optional<uint32_t> ObjectInteractions::semi_global_group(uint32_t group) co
     return group_hash(std::string(reinterpret_cast<const char*>(data->data()) + 65, (*data)[64]));
 }
 
-std::vector<MenuEntry> ObjectInteractions::entries(const std::string& model, bool grown_up)
+std::vector<MenuEntry> ObjectInteractions::entries(const std::string& model, char age)
 {
     index();
     auto it = m_group_of_model.find(lower(model));
@@ -206,22 +220,22 @@ std::vector<MenuEntry> ObjectInteractions::entries(const std::string& model, boo
     // The object's own interactions; objects with none that show use those
     // of the shared behaviour they name.
     std::vector<MenuEntry> out;
-    if (const Table* t = table(it->second)) out = menu_entries(t->entries, t->names, grown_up);
+    if (const Table* t = table(it->second)) out = menu_entries(t->entries, t->names, age);
     if (out.empty()) {
         if (auto shared = semi_global_group(it->second)) {
-            if (const Table* t = table(*shared)) out = menu_entries(t->entries, t->names, grown_up);
+            if (const Table* t = table(*shared)) out = menu_entries(t->entries, t->names, age);
         }
     }
     return out;
 }
 
-std::vector<MenuEntry> ObjectInteractions::entries(uint32_t group, uint32_t shared_group, uint16_t id, bool grown_up)
+std::vector<MenuEntry> ObjectInteractions::entries(uint32_t group, uint32_t shared_group, uint16_t id, char age)
 {
     index();
     if (id == 0 || id == 0xFFFF) return {};
     const Table* t = table(group, id);
     if (!t && shared_group) t = table(shared_group, id);
-    return t ? menu_entries(t->entries, t->names, grown_up) : std::vector<MenuEntry>{};
+    return t ? menu_entries(t->entries, t->names, age) : std::vector<MenuEntry>{};
 }
 
 std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared_group, size_t row, uint16_t id)
@@ -254,11 +268,11 @@ std::optional<MenuEntry> ObjectInteractions::row(uint32_t group, uint32_t shared
     return out;
 }
 
-std::vector<std::string> ObjectInteractions::menu(const std::string& model, bool grown_up)
+std::vector<std::string> ObjectInteractions::menu(const std::string& model, char age)
 {
     std::vector<std::string> out;
     std::set<std::string> seen;
-    for (MenuEntry& e : entries(model, grown_up)) {
+    for (MenuEntry& e : entries(model, age)) {
         if (seen.insert(lower(e.name)).second) out.push_back(std::move(e.name));
     }
     return out;

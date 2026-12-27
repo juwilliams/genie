@@ -151,6 +151,8 @@ public:
         std::string object_animation; // the object's part, empty if none
         int16_t object = 0;           // the object playing it
         bool mirrored = false;        // played left for right
+        bool backwards = false;       // the object's, played from its end (a flower standing up again)
+        bool on_its_own = false;      // the object's: nothing waits for it to end
         int16_t ik_object = 0;        // the object its hand targets may be keyed from
         // Where a hand target keyed from the IK object's "jig" (a node no
         // model has: the game makes it) sits: on this object, at its slot

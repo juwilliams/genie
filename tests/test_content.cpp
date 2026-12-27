@@ -473,6 +473,30 @@ TEST_CASE("Sims route around walls, through doors and past objects")
     CHECK(!blocked.empty() && blocked.back().y < 2);
 }
 
+TEST_CASE("Sims keep their shoulders out of corners")
+{
+    auto arch = flat_lot(5, 5, 1);
+    // A wall along y = 2 from x = 0 to x = 2: its end is a corner to go round.
+    arch.wall_graph.positions = {{1, 0, 2, 0}, {2, 2, 2, 0}};
+    arch.wall_graph.lines = {{7, 1, 0, 2, 0}};
+    arch.wall_layer.walls[7] = {7, genie::WallLayer::Normal, 0, 0};
+    const genie::LotWalkMap map(arch, {}, {});
+    CHECK(map.clearance(0, {1.5f, 2.1f}) < 0.11f);
+    CHECK(map.clearance(0, {3.5f, 3.5f}) >= genie::LotWalkMap::kBody);
+    const auto path = map.find_path(0, {1.5f, 1.5f}, 0, {1.5f, 2.5f});
+    CHECK(!path.empty() && path.back().x == 1.5f && path.back().y == 2.5f);
+    float nearest = 1e9f;
+    genie::LotWalkMap::Point from{1.5f, 1.5f};
+    for (const auto& p : path) {
+        for (int i = 0; i <= 20; ++i) {
+            const float t = static_cast<float>(i) / 20;
+            nearest = std::min(nearest, map.clearance(0, {from[0] + (p.x - from[0]) * t, from[1] + (p.y - from[1]) * t}));
+        }
+        from = {p.x, p.y};
+    }
+    CHECK(nearest > genie::LotWalkMap::kBody - 0.03f);
+}
+
 TEST_CASE("Sims climb straight staircases to the floor above")
 {
     // One tile wide, six long; the upper floor is only past the stairs.

@@ -32,6 +32,7 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
     m_ground = std::clamp(-arch.base_floor, 0, std::max(0, m_levels - 1));
     m_heights = arch.elevation;
     m_walkable.assign(static_cast<size_t>(m_width) * m_height * m_levels, 0);
+    m_near.resize(m_walkable.size());
 
     // Floors: the ground everywhere but over pools; upper levels where floored.
     for (int l = 0; l < m_levels; ++l) {
@@ -69,12 +70,26 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
                 const int tx = x0 + s * sx - (sx < 0 ? 1 : 0), ty = y0 + s * sy - (sy < 0 ? 1 : 0);
                 if (tx >= 0 && tx < m_width && ty >= 0 && ty < m_height) m_walkable[index(level, tx, ty)] = 0;
             }
+            add_wall(level, {static_cast<float>(x0), static_cast<float>(y0)}, {static_cast<float>(x1), static_cast<float>(y1)});
         }
     }
     for (const Passage& d : passages) {
         const int level = level_at(d.x0 + 0.5f, d.y0 + 0.5f, d.z);
-        if (d.y0 == d.y1 && std::abs(d.x1 - d.x0) == 1) m_walls.erase({level, 0, std::max(d.x0, d.x1), d.y0});
-        if (d.x0 == d.x1 && std::abs(d.y1 - d.y0) == 1) m_walls.erase({level, 1, d.x0, std::max(d.y0, d.y1)});
+        // (Its frame stands a little into the tile from either side.)
+        constexpr float kFrame = 0.12f;
+        const auto open = [&](int along, int x, int y) {
+            if (!m_walls.erase({level, along, x, y})) return;
+            const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+            const float ex = along ? 1.0f : 0.0f, ey = along ? 0.0f : 1.0f;
+            add_wall(level, {fx, fy}, {fx + ex * kFrame, fy + ey * kFrame});
+            add_wall(level, {fx + ex * (1 - kFrame), fy + ey * (1 - kFrame)}, {fx + ex, fy + ey});
+        };
+        if (d.y0 == d.y1 && std::abs(d.x1 - d.x0) == 1) open(0, std::max(d.x0, d.x1), d.y0);
+        if (d.x0 == d.x1 && std::abs(d.y1 - d.y0) == 1) open(1, d.x0, std::max(d.y0, d.y1));
+    }
+    for (const auto& [level, along, x, y] : m_walls) {
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        add_wall(level, {fx, fy}, {fx + (along ? 1.0f : 0.0f), fy + (along ? 0.0f : 1.0f)});
     }
 
     // Objects.
@@ -83,8 +98,53 @@ LotWalkMap::LotWalkMap(const LotArchitecture& arch, const std::vector<Footprint>
         for (const auto& t : covered_tiles(f)) {
             if (t[0] >= 0 && t[0] < m_width && t[1] >= 0 && t[1] < m_height) m_walkable[index(level, t[0], t[1])] = 0;
         }
+        const float* m = f.transform;
+        const auto to_lot = [&](float x, float y) { return Point{m[0] * x + m[4] * y + m[12], m[1] * x + m[5] * y + m[13]}; };
+        add_obstacle(level, {{to_lot(f.min[0], f.min[1]), to_lot(f.max[0], f.min[1]), to_lot(f.max[0], f.max[1]), to_lot(f.min[0], f.max[1])}, 4});
     }
     add_flights(stairs);
+}
+
+void LotWalkMap::add_obstacle(int level, const Obstacle& o)
+{
+    if (level < 0 || level >= m_levels) return;
+    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+    for (int i = 0; i < o.count; ++i) {
+        for (int a = 0; a < 2; ++a) {
+            lo[a] = std::min(lo[a], o.corners[static_cast<size_t>(i)][static_cast<size_t>(a)] - kBody);
+            hi[a] = std::max(hi[a], o.corners[static_cast<size_t>(i)][static_cast<size_t>(a)] + kBody);
+        }
+    }
+    const int x0 = std::max(0, static_cast<int>(std::floor(lo[0]))), x1 = std::min(m_width - 1, static_cast<int>(std::floor(hi[0])));
+    const int y0 = std::max(0, static_cast<int>(std::floor(lo[1]))), y1 = std::min(m_height - 1, static_cast<int>(std::floor(hi[1])));
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) m_near[index(level, x, y)].push_back(static_cast<uint32_t>(m_obstacles.size()));
+    }
+    m_obstacles.push_back(o);
+}
+
+float LotWalkMap::distance(const Obstacle& o, Point p)
+{
+    float nearest = 1e9f;
+    int left = 0, right = 0;
+    for (int i = 0; i < (o.count == 2 ? 1 : o.count); ++i) {
+        const Point a = o.corners[static_cast<size_t>(i)], b = o.corners[static_cast<size_t>((i + 1) % o.count)];
+        const float ex = b[0] - a[0], ey = b[1] - a[1], px = p[0] - a[0], py = p[1] - a[1];
+        const float length = ex * ex + ey * ey;
+        const float t = length > 0 ? std::clamp((px * ex + py * ey) / length, 0.0f, 1.0f) : 0.0f;
+        nearest = std::min(nearest, std::hypot(px - ex * t, py - ey * t));
+        (ex * py - ey * px >= 0 ? left : right)++;
+    }
+    return o.count > 2 && (left == 0 || right == 0) ? 0.0f : nearest;
+}
+
+float LotWalkMap::clearance(int level, Point p) const
+{
+    const int x = static_cast<int>(std::floor(p[0])), y = static_cast<int>(std::floor(p[1]));
+    float out = kBody;
+    if (level < 0 || level >= m_levels || x < 0 || x >= m_width || y < 0 || y >= m_height) return out;
+    for (const uint32_t i : m_near[index(level, x, y)]) out = std::min(out, distance(m_obstacles[i], p));
+    return out;
 }
 
 void LotWalkMap::add_flights(const std::vector<StairPiece>& stairs)
@@ -265,10 +325,17 @@ bool LotWalkMap::clear_line(int level, Point a, Point b) const
     int tx = static_cast<int>(std::floor(a[0])), ty = static_cast<int>(std::floor(a[1]));
     const float length = std::hypot(b[0] - a[0], b[1] - a[1]);
     const int samples = std::max(1, static_cast<int>(std::ceil(length / 0.05f)));
+    // With room for the body all the way, but where it starts or ends beside
+    // something: from there it must soon be clear of it.
+    constexpr float kLeave = 0.5f; // how much farther from it, by the distance walked
+    const float room_a = clearance(level, a), room_b = clearance(level, b);
     for (int s = 1; s <= samples; ++s) {
         const float t = static_cast<float>(s) / samples;
-        const int nx = static_cast<int>(std::floor(a[0] + (b[0] - a[0]) * t));
-        const int ny = static_cast<int>(std::floor(a[1] + (b[1] - a[1]) * t));
+        const Point at{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t};
+        const float needed = std::min({kBody, room_a + kLeave * length * t, room_b + kLeave * length * (1 - t)});
+        if (clearance(level, at) < needed - 0.01f) return false;
+        const int nx = static_cast<int>(std::floor(at[0]));
+        const int ny = static_cast<int>(std::floor(at[1]));
         if (nx == tx && ny == ty) continue;
         if (std::abs(nx - tx) > 1 || std::abs(ny - ty) > 1 || !can_step(level, tx, ty, nx - tx, ny - ty)) return false;
         tx = nx;
@@ -342,7 +409,15 @@ std::vector<LotWalkMap::Waypoint> LotWalkMap::find_path(int from_level, Point fr
         };
         for (int dx = -1; dx <= 1; ++dx) {
             for (int dy = -1; dy <= 1; ++dy) {
-                if ((dx != 0 || dy != 0) && can_step(l, x, y, dx, dy)) relax(index(l, x + dx, y + dy), dx != 0 && dy != 0 ? kDiagonalCost : 1.0f, -1);
+                if ((dx == 0 && dy == 0) || !can_step(l, x, y, dx, dy)) continue;
+                const float cx = x + 0.5f, cy = y + 0.5f, fx = static_cast<float>(dx), fy = static_cast<float>(dy);
+                // Between things that reach into the tiles from beside them
+                // (a sofa's arm) only if there's no other way that's near.
+                constexpr float kSqueeze = 4.0f;
+                float room = kBody;
+                for (const float t : {0.25f, 0.5f, 0.75f, 1.0f}) room = std::min(room, clearance(l, {cx + fx * t, cy + fy * t}));
+                const float tight = (kBody - room) / kBody * kSqueeze;
+                relax(index(l, x + dx, y + dy), (dx != 0 && dy != 0 ? kDiagonalCost : 1.0f) + tight, -1);
             }
         }
         auto [lo, hi] = links.equal_range(cur);
@@ -391,6 +466,20 @@ std::vector<LotWalkMap::Waypoint> LotWalkMap::find_path(int from_level, Point fr
         }
     }
     if (raw.empty()) return {};
+
+    // The middle of the tile it starts on, or ends on, where cutting straight
+    // from (or to) the exact spot would clip a corner.
+    const auto middle = [&](int level, int x, int y) {
+        return Raw{{x + 0.5f, y + 0.5f, floor_height(level, x + 0.5f, y + 0.5f), level, false}, false};
+    };
+    if (raw.size() > 1 && best == goal && !raw.back().fixed && walkable(to_level, gx, gy)) {
+        const Waypoint& before = raw[raw.size() - 2].w;
+        if (before.level == to_level && !clear_line(to_level, {before.x, before.y}, to)) raw.insert(raw.end() - 1, middle(to_level, gx, gy));
+    }
+    if (best != start && raw.front().w.level == from_level && walkable(from_level, sx, sy) &&
+        !clear_line(from_level, from, {raw.front().w.x, raw.front().w.y})) {
+        raw.insert(raw.begin(), middle(from_level, sx, sy));
+    }
 
     // Straighten: on one level, skip corners while the straight line stays walkable.
     std::vector<Waypoint> out;
