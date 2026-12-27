@@ -108,6 +108,8 @@ wrong, and none of them could be seen from one object alone:
 | **Doors in diagonal walls** are turned squarely, their model standing from corner to corner of their own tile (a two-tile one's second tile is along +x and +y). | Nobody got into the Pleasants' upstairs bedrooms: wardrobes, beds and desks there did nothing. | `LotWalkMap::add_passages` tells them by "Diagonal" in the model's name; their tile is walked through. |
 | **People may cross flowers** (object flag 0x10). | A flower in the middle of a bed couldn't be watered. | `LotWalkMap::walked_over`: gone through when there's no other way, round otherwise. |
 | **A slot's bone right on the object, with a distance to keep,** is the middle of a ring, not the spot to stand. | Bills on a table couldn't be paid. | `slot_spots` then goes round the object at the slot's distance. |
+| **Visitors saved on a family's lot go home as it opens.** | Their person objects stayed: Don Lothario was offered for a toast at the Goths', and couldn't come when called, being "already here". | `load_vm_objects` leaves them out. |
+| **A spot the model marks is stood on**, even near the middle of the tile its own object takes. | Sims couldn't step up to a urinal. | `route_to_slot` steps in from the free tile beside it. |
 
 | | First run | Last run |
 |---|---|---|
