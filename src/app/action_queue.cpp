@@ -90,6 +90,21 @@ void NeighborhoodView::wind_down(Walker& w)
     }
     // Worked out ahead: what loops or holds a pose ends now; the rest plays out.
     if (a.looping || a.holding) end_activity(w);
+    // A long social leaves out the rounds still to come, for both of them,
+    // and comes to its end (a make out's last kiss, trading places and
+    // stepping back from Punch U).
+    else if (a.with_sim) {
+        const auto shorten = [&](Activity& social) {
+            auto& steps = social.plan.steps;
+            if (social.step + 1 >= steps.size()) return;
+            steps.erase(std::remove_if(steps.begin() + static_cast<std::ptrdiff_t>(social.step) + 1, steps.end(),
+                            [](const SimAntics::PlanStep& s) { return s.sim_animation.find("-loop") != std::string::npos; }),
+                steps.end());
+        };
+        shorten(a);
+        Walker* other = walker_by_id(a.with_sim);
+        if (other && other->activity && other->activity->with_sim == w.object_id) shorten(*other->activity);
+    }
 }
 
 void NeighborhoodView::run_action_queues()

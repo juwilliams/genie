@@ -236,6 +236,18 @@ Animation Animation::with(const Animation& overlay, bool replace) const
         if (mine != out.channels.end()) *mine = std::move(added);
         else out.channels.push_back(std::move(added));
     }
+    // A limb the overlay turns itself, with no target for it, isn't held
+    // where the base has it any more: a child's dance has none for its hands,
+    // and a stance with its hands on its hips kept them there.
+    if (replace && overlay.moves_sim_root()) {
+        std::erase_if(out.ik_chains, [&](const IkChain& m) {
+            if (!out.sim_target(m.target)) return false;
+            if (std::any_of(overlay.ik_chains.begin(), overlay.ik_chains.end(), [&](const IkChain& c) { return c.end == m.end && overlay.sim_target(c.target); })) return false;
+            return std::any_of(overlay.channels.begin(), overlay.channels.end(), [&](const AnimationChannel& c) {
+                return c.attribute == AnimationChannel::Rotation && overlay.sim_target(c.target) && crc32_mpeg2(c.name) == m.begin;
+            });
+        });
+    }
     // A carry pose holds the arm by its hand target (the espresso cup's
     // keeps the hand up by the collarbone): its IK chains come along, in
     // place of the base's for the same limb. (Taking its channels alone

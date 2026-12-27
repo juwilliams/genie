@@ -88,12 +88,12 @@ TEST_CASE("object interactions read from the game's tables, keeping what a pie m
     CHECK((*entries)[1].flags == 0x0040);
     CHECK((*entries)[5].name_index == 5);
     // Grown-ups: not the children's one, the debug one, the hidden step, the repeat or the blank.
-    const auto adult = menu_names(*entries, names, true);
+    const auto adult = menu_names(*entries, names, 'a');
     CHECK(adult.size() == 2);
     CHECK(adult[0] == "Sit");
     CHECK(adult[1] == "Nap");
     // Children also get theirs.
-    CHECK(menu_names(*entries, names, false).size() == 3);
+    CHECK(menu_names(*entries, names, 0).size() == 3);
     // A table cut short is refused.
     std::vector<uint8_t> cut(data.begin(), data.begin() + 200);
     CHECK(!parse_interaction_table(cut, error).has_value());

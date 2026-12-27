@@ -179,7 +179,7 @@ void NeighborhoodView::lab_update()
     m_rig.fly_to(goal, true);
 
     // Its interaction, by name (or the first that starts with it).
-    const auto entries = menu_of(p, true);
+    const auto entries = menu_of(p, 'a');
     const MenuEntry* chosen = nullptr;
     for (const MenuEntry& e : entries) {
         if (lower(e.name) == lower(request.interaction)) chosen = &e;

@@ -216,11 +216,21 @@ TEST_CASE("menu entries keep each interaction's check script")
     entries[2].action = 0x1003; entries[2].guard = 0x1004; entries[2].flags = 0x8C00; entries[2].name_index = 1;
     StringTable names;
     for (const char* n : {"Sit", "Secret"}) names.entries.push_back({1, n, {}});
-    const auto menu = menu_entries(entries, names, true);
+    const auto menu = menu_entries(entries, names, 'a');
     CHECK(menu.size() == 2); // both "Sit"s, not the hidden one
     CHECK(menu[0].guard == 0x1001);
     CHECK(menu[1].action == 0x1002);
-    CHECK(menu_names(entries, names, true).size() == 1);
+    CHECK(menu_names(entries, names, 'a').size() == 1);
+}
+
+TEST_CASE("a menu leaves out what isn't for the Sim's age")
+{
+    genie::InteractionEntry e;
+    e.flags = genie::InteractionEntry::kNoChildren | genie::InteractionEntry::kElders | genie::InteractionEntry::kTeens; // serving dinner
+    CHECK(e.offered_to('a') && e.offered_to('e') && e.offered_to('t') && !e.offered_to('c') && !e.offered_to('p'));
+    e.flags = genie::InteractionEntry::kNoAdults; // homework
+    CHECK(!e.offered_to('a') && e.offered_to('c'));
+    CHECK(e.offered_to(0));
 }
 
 TEST_CASE("planning an interaction lists its animations, through what it can't run yet")
@@ -230,7 +240,7 @@ TEST_CASE("planning an interaction lists its animations, through what it can't r
     // half (operand 8 flag 0x01), then a call to 0x1001 with literal 1.
     const auto action = script("Do It", 0x8007, 0, 0,
         {{0x00EE, 1, F, {}},
-            {0x0069, 2, F, {1, 0, 0, 0x20, 0, 0, 10 /* stack object id */, 0}},
+            {0x0069, 2, F, {1, 0, 0, 0xC0 /* backwards, on its own */, 0, 0, 10 /* stack object id */, 0}},
             {0x006A, 3, F, {0, 0, 0, 0x20, 0, 0, 0x81, 0, 0x01}},
             {0x1001, T, F, {7, 1, 0, 7, 0, 0, 7, 0, 0, 7, 0, 0, 1}}});
     // Private 0x1001: Animate Sim with the index in parameter 0 (flag 0x04).
@@ -272,6 +282,8 @@ TEST_CASE("planning an interaction lists its animations, through what it can't r
     if (plan.steps.size() == 3) {
         CHECK(plan.steps[0].sim_animation.empty());
         CHECK(plan.steps[0].object_animation == "o-thing-open");
+        CHECK(plan.steps[0].backwards && plan.steps[0].on_its_own);
+        CHECK(!plan.steps[1].backwards && !plan.steps[1].on_its_own);
         CHECK(plan.steps[1].sim_animation == "a2o-thing-start");
         CHECK(plan.steps[1].object_animation == "o2a-thing-start");
         CHECK(plan.steps[2].sim_animation == "a2o-thing-use");

@@ -141,7 +141,7 @@ void NeighborhoodView::sweep_list()
         if (!p.object_id || !seen.insert(lower_text(p.resource)).second) continue;
         const auto owner = m_vm_objects.find(static_cast<int16_t>(p.object_id));
         if (owner == m_vm_objects.end() || owner->second.person) continue;
-        for (const MenuEntry& e : menu_of(p, true)) {
+        for (const MenuEntry& e : menu_of(p, 'a')) {
             m_vm.action_strings.clear();
             bool offered = true;
             if (e.guard && me != m_vm_objects.end() && owner->second.guid) {

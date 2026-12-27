@@ -33,17 +33,28 @@ struct InteractionEntry {
     static constexpr uint16_t kRunImmediately = 0x0004;
     static constexpr uint16_t kNotShown = 0x0020; // offered by other objects' scripts (being shooed away, ...)
     static constexpr uint16_t kDebug = 0x0080;
-    static constexpr uint16_t kGrownUps = 0x0C00; // teens, adults and elders
+    // Whose they are: children and adults have a bit that leaves them out
+    // (Repair and serving dinner: no children; homework: no adults), the
+    // others one that lets them in.
+    static constexpr uint16_t kNoChildren = 0x0010;
+    static constexpr uint16_t kNoAdults = 0x0040;
+    static constexpr uint16_t kToddlers = 0x0200;
+    static constexpr uint16_t kElders = 0x0400;
+    static constexpr uint16_t kTeens = 0x0800;
     static constexpr uint16_t kHidden = 0x8000;   // sub-steps of other interactions
+
+    // Whether a Sim of an age (the letter its animations start with, 0 for
+    // anyone) may do it.
+    bool offered_to(char age) const;
 };
 
 // Parses a TTAB. Formats 0x44 and newer are read; older ones give nullopt.
 std::optional<std::vector<InteractionEntry>> parse_interaction_table(std::span<const uint8_t> data, std::string& error);
 
 // The names a Sim's pie menu shows for these interactions: without debug,
-// cheat ("*...") or hidden ones, once each, in table order. `grown_up` is a
-// teen, adult or elder; those only get interactions meant for them.
-std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries, const StringTable& names, bool grown_up);
+// cheat ("*...") or hidden ones, once each, in table order: those for a Sim
+// of that age (InteractionEntry::offered_to).
+std::vector<std::string> menu_names(const std::vector<InteractionEntry>& entries, const StringTable& names, char age);
 
 // A pie menu entry with the scripts behind it.
 struct MenuEntry {
@@ -51,7 +62,7 @@ struct MenuEntry {
     uint16_t action = 0, guard = 0; // guard 0: always offered
     uint32_t name_index = 0;        // its number, as scripts know it ("ci: Current Interaction Index")
 };
-std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, bool grown_up);
+std::vector<MenuEntry> menu_entries(const std::vector<InteractionEntry>& entries, const StringTable& names, char age);
 
 // Finds a placed object's interactions from its model name, through the
 // game's object definitions.
@@ -61,14 +72,14 @@ public:
 
     // Pie menu names for the object drawn with `model` (a CRES name without
     // "_cres"); empty when it has none or isn't known.
-    std::vector<std::string> menu(const std::string& model, bool grown_up);
-    std::vector<MenuEntry> entries(const std::string& model, bool grown_up);
+    std::vector<std::string> menu(const std::string& model, char age);
+    std::vector<MenuEntry> entries(const std::string& model, char age);
     // The interactions of the object's own kind: table `id` (its definition's
     // field 7), in its own group or else in the behaviour it shares. Several
     // kinds share a model, or a group: by model alone the teddy bear had the
     // menu of a walking test that borrows its looks.
     static constexpr size_t kTableField = 7;
-    std::vector<MenuEntry> entries(uint32_t group, uint32_t shared_group, uint16_t id, bool grown_up);
+    std::vector<MenuEntry> entries(uint32_t group, uint32_t shared_group, uint16_t id, char age);
 
     size_t known_models() { index(); return m_group_of_model.size(); }
     // Interaction number `row` of an object group's own interaction table

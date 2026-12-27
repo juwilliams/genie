@@ -726,6 +726,31 @@ TEST_CASE("a child's animation moves the child, and an adult's pose can be laid 
     CHECK(!car.moves_sim_root());
 }
 
+TEST_CASE("a dance frees the hand the stance under it held")
+{
+    genie::Animation stance;
+    stance.targets = {"cuSkel"};
+    genie::Animation::IkChain hand;
+    hand.begin = genie::crc32_mpeg2("l_upperarm"), hand.end = genie::crc32_mpeg2("l_hand");
+    genie::Animation::IkChain other = hand;
+    other.begin = genie::crc32_mpeg2("r_upperarm"), other.end = genie::crc32_mpeg2("r_hand");
+    stance.ik_chains = {hand, other};
+    auto turn = [](const char* node) {
+        genie::AnimationChannel c;
+        c.name = node;
+        c.target = 0;
+        c.attribute = genie::AnimationChannel::Rotation;
+        c.components = {{{0, 10}}, {{0, 0}}, {{0, 0}}};
+        return c;
+    };
+    genie::Animation dance;
+    dance.targets = {"cuSkel"};
+    dance.channels = {turn("root_rot"), turn("l_upperarm")};
+    const genie::Animation both = stance.with(dance, true);
+    CHECK(both.ik_chains.size() == 1);
+    CHECK(both.ik_chains[0].end == other.end); // the arm it leaves alone
+}
+
 TEST_CASE("an arm turned joint by joint isn't held to where the pose under it reaches")
 {
     auto turn = [](const char* node) {

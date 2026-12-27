@@ -123,6 +123,55 @@ const Social kSocials[] = {
 };
 // clang-format on
 
+// How the longer socials go on once accepted: the asker's and the other's
+// animations, a pair at a time, as the game's own objects for them play them.
+using AnimationPair = std::pair<std::string, std::string>;
+std::vector<AnimationPair> goes_on(std::string_view social, std::mt19937& rng)
+{
+    const auto between = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    std::vector<AnimationPair> out;
+    // One of the numbered loops after another, then its end.
+    const auto loops = [&](const std::string& asker, const std::string& other, int count) {
+        constexpr int kLoops = 3;
+        for (int i = 0; i < count; ++i) {
+            const std::string loop = "-loop" + std::to_string(between(1, kLoops));
+            out.emplace_back(asker + loop, other + loop);
+        }
+        out.emplace_back(asker + "-stop", other + "-stop");
+    };
+    if (social == "Appreciate.../Backrub") {
+        loops("a2a-soc-backrub-backrubber", "a2a-soc-backrub-backrubbee", between(4, 6));
+    } else if (social == "Kiss.../Make Out") {
+        loops("a2a-soc-kissMakeOut-kisser", "a2a-soc-kissMakeOut-kissee", between(2, 3));
+    } else if (social == "Play.../Punch U - Punch Me") {
+        // The one asked punches first; then they swap over, and each ends as
+        // the other began. (The last loop of a turn is a breather, a sore arm
+        // only for the one that took a hard punch.)
+        const std::string punch = "a2a-soc-playPunchU-";
+        const std::string hit = punch + "player", hitter = punch + "playee";
+        const auto turn = [&](bool asker_hit) {
+            const auto add = [&](const char* taking, const char* giving) {
+                const std::string a = hit + taking, b = hitter + giving;
+                out.emplace_back(asker_hit ? a : b, asker_hit ? b : a);
+            };
+            for (int i = between(3, 5); i > 0; --i) {
+                if (between(0, 2)) {
+                    add("-loopSoft", "-loopSoft");
+                } else {
+                    add("-loopHard", "-loopHard");
+                    add("-loopHurt", "-loopBreath");
+                }
+            }
+            add("-loopBreath", "-loopBreath");
+        };
+        turn(true);
+        out.emplace_back(punch + "transPunching", punch + "transReceiving");
+        turn(false);
+        out.emplace_back(hit + "-stop", hitter + "-stop");
+    }
+    return out;
+}
+
 // The game's relationship bits (see Relationship::flags).
 constexpr uint32_t kCrush = 0x1, kLove = 0x2, kMarried = 0x8, kFriends = 0x10, kBestFriends = 0x20, kEnemies = 0x80,
                    kKnown = 0x8000;
@@ -359,6 +408,12 @@ void NeighborhoodView::start_social(Walker& w)
     Activity mine_a = activity_for(my_anim, other_id);
     std::optional<Activity> theirs_a;
     if (other_free) theirs_a = activity_for(their_anim, w.object_id);
+    if (accepted) {
+        for (const auto& [asker, asked] : goes_on(name, social_rng())) {
+            mine_a.plan.steps.push_back({pick(asker.c_str(), "", my_age), "", 0});
+            if (theirs_a) theirs_a->plan.steps.push_back({pick(asked.c_str(), "", their_age), "", 0});
+        }
+    }
     // A pair made together plays from one place: where the asker stands.
     auto rig = m_animated_sims.find(w.model);
     auto other_rig = m_animated_sims.find(other->model);

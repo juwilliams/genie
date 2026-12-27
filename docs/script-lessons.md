@@ -84,6 +84,14 @@ wrong, and none of them could be seen from one object alone:
 | **Children were given the adults' overlays.** | A child danced with its arms hanging still. | The list for the Sim's age has the word, where it has the entry. |
 | **The game checks a want before it shows it** (its `checkTree`). | Sims feared being turned down for a first kiss by people of no known age, or longed for ones they hardly knew. | The check scripts run, and Sims who mean more to the Sim are picked more often. |
 | **Scripts say what to hide of a Sim** (person data 30). | Nobody hid anything in the shower or on the toilet. | A mosaic over those parts, for as long as the flags are set. |
+| **Menus say who an interaction is for** (flags 0x10 and 0x40 of a TTAB entry; 0x200, 0x400 and 0x800 for toddlers, elders and teens). | A child was offered dinner to cook, which no animation of a child's shows. | Each Sim sees what is for its age. |
+| **A shared script's menu text is each object's own** (Add/Change the Action String with none of 0x01, 0x04 and 0x08). | The fridge offered "Clean Up", once, for juice, cookies and chips. | The list of the thing it runs for comes first. |
+| **Children have their own entries where a script names an adult's.** | A child put the phone back with an adult's reach, off the floor. | The list for the Sim's age has the word for a Sim's own animations too, and for an object's half. |
+| **Some animations exist for one side only.** | A child got into an armchair from the east with the adult's, and sat with its legs in it. | The other side's, mirrored; the adult's only if there is neither. |
+| **Reach At has entries past its sixteen, and events of its own** ("CT - Reach - Events"). | No stool appeared under a child at a counter. | From 16 on, operand 15 is the entry; the script of that name hears the events. |
+| **A Sim's slot 17 is at its feet.** | The stool hung from the child's hand. | What is in it stands where the Sim's animation starts. |
+| **Animate Object can play backwards (0x80 in operand 3) and on its own (0x40).** | A watered flower wilted instead of standing up. | Both are done, and nobody waits for a flower. |
+| **An animation that runs on from the last one drifted.** | Each jump on a sofa started where the last had ended, until the Sim jumped in mid-air. | It starts from the game's place for it when the two are close. |
 
 | | First run | Last run |
 |---|---|---|

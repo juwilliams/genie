@@ -74,6 +74,11 @@ public:
 
     const std::vector<Flight>& flights() const { return m_flights; }
 
+    // How far (x, y) is from the nearest wall or object on a level, up to
+    // kBody: closer than that a Sim's shoulders go into it. 0 inside one.
+    float clearance(int level, Point p) const;
+    static constexpr float kBody = 0.3f;
+
     // A walkable route from `from` on one level to `to` on another (or the
     // same): points after `from`, ending at `to` or, when it can't be
     // reached, at the reachable point nearest it. Empty when there's nowhere to go.
@@ -86,6 +91,15 @@ public:
 private:
     bool open_edge(int level, int x, int y, int dx, int dy) const; // orthogonal neighbours only
     bool clear_line(int level, Point a, Point b) const;
+    // What a Sim's body mustn't go through, beside the tiles it can't stand
+    // on: a wall (or a door's side) from a to b, or an object's rectangle.
+    struct Obstacle {
+        std::array<Point, 4> corners{};
+        int count = 0; // 2: a wall, 4: an object
+    };
+    void add_obstacle(int level, const Obstacle& o);
+    void add_wall(int level, Point a, Point b) { add_obstacle(level, {{a, b}, 2}); }
+    static float distance(const Obstacle& o, Point p);
     void add_flights(const std::vector<StairPiece>& stairs);
     size_t index(int level, int x, int y) const { return (static_cast<size_t>(level) * m_width + x) * m_height + y; }
 
@@ -95,6 +109,8 @@ private:
     std::set<std::tuple<int, int, int, int>> m_walls;
     Array3D m_heights; // copy of the elevation grid
     std::vector<Flight> m_flights;
+    std::vector<Obstacle> m_obstacles;
+    std::vector<std::vector<uint32_t>> m_near; // by tile: those within kBody of it
 };
 
 } // namespace genie

@@ -2318,11 +2318,13 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
         // "Reach Anims" list (0x92): the takes first, the puts from entry 8,
         // which way by the low three bits of operand 15 (a chess piece taken
         // from or put on its square by the board's side the Sim reaches to;
-        // the scripts set bit 3 for some takes too, which would play a put).
+        // the scripts set bit 3 for some takes too, which would play a put);
+        // past those sixteen, the entry itself (a child's own at a counter,
+        // 18 and 19: "c2o-Counter-put", for which it steps on a stool).
         // The Sim plays it, and the take or put happens at its "event=0"
         // (the hand at the piece), not as it starts.
         if ((ins.operands[9] & 0x08) && m_thread && !m_thread->stack.empty() && me.person) {
-            const uint16_t entry = static_cast<uint16_t>((ins.operands[15] & 7) + (put ? 8 : 0));
+            const uint16_t entry = ins.operands[15] >= 16 ? ins.operands[15] : static_cast<uint16_t>((ins.operands[15] & 7) + (put ? 8 : 0));
             std::string name;
             for (uint32_t g : {f.private_group, f.group, f.semi_group}) {
                 if (!g) continue;
@@ -2339,6 +2341,11 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
                 // Its hand reaches for what it takes, or for the slot it puts it in.
                 w.animation.ik_jig = *target;
                 w.animation.ik_jig_slot = put ? slot : -1;
+                // Its other events ("show stepstool") are for the script
+                // beside it named for them, which no script calls.
+                for (uint32_t g : {f.private_group, f.semi_group}) {
+                    if (g && !w.event_tree) w.event_tree = m_library.find_by_name(g, "CT - Reach - Events");
+                }
                 w.reach_pending = true;
                 w.reach_put = put;
                 w.reach_target = *target;
@@ -2473,9 +2480,13 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             // the stack object's, the object's own and its kind's. Unless
             // it says whose: with 0x04 in operand 2 the global scripts' (a
             // sofa's "Sit", where its own list has "Snuggle" in that
-            // place), with 0x08 its kind's.
+            // place), with 0x08 its kind's. A script that serves many kinds
+            // of thing, run for one of them, takes that one's own list first
+            // where it says neither, nor 0x01: every food's menu comes from
+            // one script, whose own list has "Clean Up" where juice has
+            // "Have a Snack.../Juice".
             std::string name;
-            const uint32_t asked = (ins.operands[2] & 0x04) ? group_ids::GlobalBehavior : (ins.operands[2] & 0x08) ? f.semi_group : 0u;
+            const uint32_t asked = (ins.operands[2] & 0x04) ? group_ids::GlobalBehavior : (ins.operands[2] & 0x08) ? f.semi_group : (ins.operands[2] & 0x0D) == 0 ? f.private_group : 0u;
             for (uint32_t group : {asked, f.group, about ? about->private_group : 0u, f.private_group, f.semi_group}) {
                 if (group && (name = m_library.text(group, table, static_cast<uint16_t>(ins.operands[4] - 1))).size()) break;
             }
@@ -2859,6 +2870,12 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
             for (uint32_t g : {f.group, f.private_group, f.semi_group}) {
                 if (!g) continue;
                 step.sim_animation = names(g, table, static_cast<uint16_t>(index));
+                // A child's own in its place, where its list has one: hanging
+                // up at a counter a child does something else than an adult
+                // ("c2o-Counter-put"), and the adult's lifted it off the floor.
+                if (const uint16_t own_table = table == 0x81 ? sim_text_table(me) : table; own_table != table) {
+                    if (std::string own = names(g, own_table, static_cast<uint16_t>(index)); own.size() > 1 && own[0] != '~' && own[0] != '*') step.sim_animation = std::move(own);
+                }
                 if (!step.sim_animation.empty() && step.sim_animation != ".") {
                     found_in = g;
                     break;
@@ -2887,23 +2904,27 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
         // half.) Not the entry at the same place: the lists don't line up
         // (a dining chair's get-in is 31 in its Sim list and 11 in its
         // object list, where 31 is "scoot out", which left every chair out).
-        const uint16_t object_table = table == 0x81 ? 0x86 : table == 0x82 ? 0x192 : 0;
         const std::string& s = step.sim_animation;
-        if ((ins.operands[8] & 0x01) && object_table && found_in && s.size() > 4 && s[1] == '2' && s[3] == '-') {
-            const std::string want = std::string("o2") + s[0] + s.substr(3);
+        if ((ins.operands[8] & 0x01) && (table == 0x81 || table == 0x82) && found_in && s.size() > 4 && s[1] == '2' && s[3] == '-') {
             auto same = [](std::string_view a, std::string_view b) {
                 return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
                     return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
                 });
             };
-            for (uint16_t i = 0, misses = 0; i < 512 && misses < 16; ++i) {
-                std::string o = names(found_in, object_table, i);
-                misses = o.empty() ? misses + 1 : 0;
-                if (!same(o, want)) continue;
-                step.object_animation = std::move(o);
-                step.object = f.stack_object;
-                break;
-            }
+            // (A child's from the children's object list, or failing that the
+            // adults', played as its own.)
+            const auto look = [&](uint16_t object_table, const std::string& want) {
+                for (uint16_t i = 0, misses = 0; i < 512 && misses < 16; ++i) {
+                    std::string o = names(found_in, object_table, i);
+                    misses = o.empty() ? misses + 1 : 0;
+                    if (!same(o, want)) continue;
+                    step.object_animation = std::move(o);
+                    step.object = f.stack_object;
+                    return true;
+                }
+                return false;
+            };
+            if (s[0] != 'c' || !look(0x192, "o2c" + s.substr(3))) look(0x86, "o2a" + s.substr(3));
         }
         return step;
     }
@@ -2916,6 +2937,12 @@ std::optional<SimAntics::PlanStep> SimAntics::animation_names(const BehaviorInst
     // Played mirrored: with flag 0x01 in operand 10 if temp 3 says so, else
     // with flag 0x01 in operand 2 (as Animate Sim's flip flag).
     step.mirrored = (ins.operands[10] & 0x01) ? me.temps[3] != 0 : (ins.operands[2] & 0x01) != 0;
+    // Flag 0x80 in operand 3: played backwards (flowers "unwilt" with their
+    // wilting; a coffee pot empties as it filled). 0x40: nothing waits for it
+    // (a watered flower droops or stands up as the Sim goes on to the next;
+    // its events script hears it end).
+    step.backwards = (ins.operands[3] & 0x80) != 0;
+    step.on_its_own = (ins.operands[3] & 0x40) != 0;
     // A shared (semi-global) list holds "." where each object's own list
     // names the animation: the animated object's own lists come first, and
     // "." means look further.

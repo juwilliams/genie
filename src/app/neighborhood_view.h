@@ -1175,6 +1175,9 @@ private:
     // down (puts a cup away) sets that mark, so its own routes still walk.
     bool stops_routing(const Walker& w) const;
     // Plays an animation a script asked for; false when it takes no time.
+    // The animation a Sim of its age plays for the one a script names, and
+    // whether left for right.
+    std::pair<std::string, bool> played_by(const Walker& w, const std::string& name, bool mirrored);
     bool play_script_animation(Walker& w, const SimAntics::PlanStep& step);
     // Where objects and Sims are, for scripts; objects scripts made.
     void set_up_script_hooks();
@@ -1258,7 +1261,7 @@ private:
     const Pickable* pickable_of(int16_t object_id) const;
     // What an object's pie menu can offer, before its checks.
     int16_t m_bought_tile = 0; // being set up: the tile of a bigger object that stands for it
-    std::vector<MenuEntry> menu_of(const Pickable& p, bool grown_up);
+    std::vector<MenuEntry> menu_of(const Pickable& p, char age);
     // The drawn object a part of a multi-tile object is shown by: the part
     // itself, else a drawn part of the same object (the far end of a dining
     // table isn't drawn; the near end's model has both ends' slots), with
@@ -1393,7 +1396,15 @@ private:
         bool loop = false;
         bool settled = true; // the pose shown is the animation's last
         bool mirrored = false; // played left for right
+        bool backwards = false; // played from its end to its start
         std::string name;      // the animation's
+        // How far into the animation it shows, in seconds.
+        double shown() const
+        {
+            const double length = animation ? animation->seconds() : 0;
+            const double t = loop && length > 0 ? std::fmod(time, length) : std::min(time, length);
+            return backwards ? length - t : t;
+        }
         // A script's overlay (Animate Overlay on an object), over whatever
         // it plays, and the two together as played.
         std::shared_ptr<const Animation> overlay, played;
@@ -1405,8 +1416,8 @@ private:
     std::unordered_map<uint64_t, AnimatedObject> m_animated_objects; // by lot id << 32 | offset
     // Starts an object (by its offset in the open lot's contents) playing an
     // animation; false when the object can't move that way.
-    bool play_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop = false, bool mirrored = false);
-    bool start_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop, bool mirrored);
+    bool play_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop = false, bool mirrored = false, bool backwards = false);
+    bool start_object_animation(size_t offset, const std::string& resource, const std::string& animation, bool loop, bool mirrored, bool backwards);
     // Lays a script's overlay over what a script object plays (none: takes it off).
     void overlay_script_object(int16_t id, const std::string& animation);
     // Which object an object animation is for: the one named when the
