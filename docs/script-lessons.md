@@ -41,6 +41,8 @@ interactions it touches.
 | An effect still playing on what is gone | 3, 9 |
 | A Sim that jumps or turns as an animation starts, or jumps into a slot | 5, 6 |
 | A Sim that ends inside something, or out of the world | 3, 5 |
+| A Sim left in a seat with no way to get up | 5 |
+| A second animation that turns or moves the hips well away from the pose under it | 5, 7 |
 | An animation, model, effect, sound, material or text that wasn't found | 1, 9, 10 |
 
 What no check sees yet, and still takes someone looking: a hand that misses what it reaches for, an
@@ -109,12 +111,13 @@ wrong, and none of them could be seen from one object alone:
 | **People may cross flowers** (object flag 0x10). | A flower in the middle of a bed couldn't be watered. | `LotWalkMap::walked_over`: gone through when there's no other way, round otherwise. |
 | **A name that starts with `*` is only a placeholder when its check gives the names** ("*Dynamic Menu"). | The pool ladder had no menu at all. | The entry is offered under the names its check adds, and left out when it adds none. |
 | **A pool is water, not a hole nobody crosses.** | Sims who dived in trod water in one spot. | `LotWalkMap` has water tiles: Sims swim in them with their own strokes, and go between water and land by the ladder. A pool is a room to scripts (room data 4). |
-| **Parts of one object can have numbers far apart** (a ladder's 256, 262, 277 and 282). | Its scripts found one part of four. | Where the lot has only one of a kind, its parts belong together (`part_span`). |
+| **Parts of one object can have numbers far apart** (a ladder's 256, 262, 277 and 282). | Its scripts found one part of four. | Where the lot has only one of a kind, its parts belong together (`part_span`). For scripts going round them (Set to Next), `whole_objects` puts each lot's parts together by where they stand, then by their ids: the Goths' piano, four parts from 184 to 206, couldn't be played. |
 | **An animation can leave an effect going for another to stop.** | A swimmer's ripples stayed by the ladder. | It goes along with the Sim's bone. |
 | **A script can sit a Sim down without a get-in** (the last bounce of playing on a sofa). | The Sim stood up inside the sofa. | One snapped into a seat when its script ends is sat there, and gets up from it when next asked to do something (`sat_down`). |
 | **What an animation is made for shows in its keys, not only in its name.** | Children and adults talking at the table tipped forward. | An upper-body animation that bends the spine forward by itself is made for a seat, and is laid over the seated pose as it is (`keyed_for_a_seat`). |
 | **Every Sim's object has five slots, whether or not the lot saved it with any** (object data 67). | Mortimer Goth picked up a dirty plate, found nothing in his hands, and put it down again. | Set for every Sim, saved, moved in or visiting (`number_person`). |
-| **A whole-body idle in a seat turns by its own heading offset, not the get-in's.** | A child swinging its legs at the table faced out through the chair's back. | It's turned from the way the seat faces (`seat_turn`). |
+| **An older save has fewer attributes and slots than the object's scripts use**, and a new object starts with numbers of its own (object data 3, 4, 43, 49, 72 to 75 and 78). | 337 saved objects couldn't keep what their scripts gave them. | `room_for_scripts` makes up what is missing from the definition; `start_object_data` is the one place for what everything starts with. |
+| **A whole-body idle in a seat turns by its own heading offset, not the get-in's.** | A child swinging its legs at the table faced out through the chair's back; a Sim who sat down with a plate idled half a metre off. | It's placed and turned by the seat (`in_seat`). |
 | **A slot's bone right on the object, with a distance to keep,** is the middle of a ring, not the spot to stand. | Bills on a table couldn't be paid. | `slot_spots` then goes round the object at the slot's distance. |
 | **Visitors saved on a family's lot go home as it opens.** | Their person objects stayed: Don Lothario was offered for a toast at the Goths', and couldn't come when called, being "already here". | `load_vm_objects` leaves them out. |
 | **A spot the model marks is stood on**, even near the middle of the tile its own object takes. | Sims couldn't step up to a urinal. | `route_to_slot` steps in from the free tile beside it. |

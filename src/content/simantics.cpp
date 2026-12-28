@@ -1736,13 +1736,22 @@ SimAntics::Step SimAntics::primitive(const BehaviorInstruction& ins, std::vector
             const VmObject* o = *current ? m_objects(*current) : nullptr;
             if (!o || !o->private_group || o->definition[kMasterId] == 0) return Step::False;
             const auto here = where ? where(o->id) : std::nullopt;
+            // (Ids alone don't do: a piano's four were 184, 185, 201 and 206.
+            // Gone round from the first, it never came back to it, and nobody
+            // could play.)
+            constexpr int kNear = 16;
+            const auto whole = whole_of ? whole_of(o->id) : std::nullopt;
             std::vector<int16_t> parts;
             for (int16_t id : object_ids) {
                 const VmObject* p = m_objects(id);
                 const int16_t lead = o->part_of ? o->part_of : o->id;
                 const bool together = p && (p->part_of ? p->part_of : p->id) == lead;
                 if (!p || p->person || p->private_group != o->private_group || p->definition[kMasterId] != o->definition[kMasterId] ||
-                    (!together && std::abs(id - o->id) > 16)) {
+                    (!whole && !together && std::abs(id - o->id) > kNear)) {
+                    continue;
+                }
+                if (whole) {
+                    if (whole_of(id) == whole) parts.push_back(id);
                     continue;
                 }
                 if (here) {

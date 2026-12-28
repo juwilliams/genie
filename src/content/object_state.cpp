@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstring>
 #include <format>
 
@@ -332,6 +333,54 @@ void for_each_sim_description(const DbpfPackage& neighborhood, Fn&& fn)
 }
 
 } // namespace
+
+std::unordered_map<int16_t, int16_t> whole_objects(const std::vector<PlacedPart>& parts)
+{
+    struct Pair {
+        bool unplaced;
+        int apart; // in ids
+        size_t a, b;
+        auto operator<=>(const Pair&) const = default;
+    };
+    const auto fits = [&](size_t a, size_t b) {
+        constexpr float kSlack = 0.3f;
+        const PlacedPart &p = parts[a], &q = parts[b];
+        if (p.guid == q.guid) return false;
+        if (!p.placed || !q.placed) return true;
+        const float across = static_cast<float>((p.section >> 8) - (q.section >> 8)), along = static_cast<float>((p.section & 0xFF) - (q.section & 0xFF));
+        return std::fabs(std::hypot(p.x - q.x, p.y - q.y) - std::hypot(across, along)) < kSlack;
+    };
+    std::unordered_map<uint64_t, std::vector<size_t>> kinds;
+    for (size_t i = 0; i < parts.size(); ++i) kinds[parts[i].kind].push_back(i);
+    std::vector<Pair> pairs;
+    for (const auto& [kind, of] : kinds) {
+        for (size_t i = 0; i < of.size(); ++i) {
+            for (size_t j = i + 1; j < of.size(); ++j) {
+                if (!fits(of[i], of[j])) continue;
+                pairs.push_back({!parts[of[i]].placed || !parts[of[j]].placed, std::abs(parts[of[i]].id - parts[of[j]].id), of[i], of[j]});
+            }
+        }
+    }
+    std::ranges::sort(pairs);
+    std::vector<std::vector<size_t>> wholes(parts.size());
+    std::vector<size_t> in(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) wholes[i] = {i}, in[i] = i;
+    for (const Pair& pair : pairs) {
+        const size_t a = in[pair.a], b = in[pair.b];
+        if (a == b) continue;
+        const bool all = std::ranges::all_of(wholes[a], [&](size_t p) { return std::ranges::all_of(wholes[b], [&](size_t q) { return fits(p, q); }); });
+        if (!all) continue;
+        for (const size_t q : wholes[b]) wholes[a].push_back(q), in[q] = a;
+        wholes[b].clear();
+    }
+    std::unordered_map<int16_t, int16_t> out;
+    for (const auto& whole : wholes) {
+        int16_t lead = 0x7FFF;
+        for (const size_t p : whole) lead = std::min(lead, parts[p].id);
+        for (const size_t p : whole) out[parts[p].id] = lead;
+    }
+    return out;
+}
 
 std::unordered_map<uint32_t, std::vector<int16_t>> load_person_data(const DbpfPackage& neighborhood)
 {

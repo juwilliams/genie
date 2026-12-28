@@ -937,6 +937,10 @@ private:
     // What the game keeps about any Sim's object, however it came to be on the
     // lot: its own number (object data 11 and 19) and how many things it can hold (67).
     static void number_person(VmObject& o);
+    // At least as many attributes and places for things as its definition says.
+    void room_for_scripts(VmObject& o, const ObjectDefinition& def);
+    // The object data one just made starts with.
+    static void start_object_data(VmObject& o);
     VmObject new_vm_object(const ObjectDefinition& def, uint32_t guid, int16_t id);
     bool is_bought(int16_t object_id, int32_t lot) const;
     std::unordered_map<int32_t, std::unordered_set<uint16_t>> m_lot_sold; // object ids, by lot id
@@ -1356,6 +1360,7 @@ private:
     // 277 and 282, and Get In found nothing to climb).
     int part_span(uint32_t group, uint16_t part_set);
     std::set<std::pair<uint32_t, uint16_t>> m_lone_sets;
+    std::unordered_map<int16_t, int16_t> m_wholes; // the open lot's multi-tile parts, each with its whole's lowest id
     std::map<std::pair<uint32_t, uint16_t>, int> m_part_spans;
     // The GUID of the whole of a multi-tile object, which no tile of it has (0: none).
     uint32_t master_guid(uint32_t group, uint16_t part_set) const;
@@ -1549,8 +1554,8 @@ private:
         char age = 'a'; // whose turn it is, as SimRig has it
         bool over_socials = false;
         enum class Phase { Settling, Buying, Bought, Listing, Starting, Running } phase = Phase::Settling;
-        double clock = 0, started = 0, cancelled_at = 0, idle = 0;
-        bool began = false, cancelled = false, reset = false;
+        double clock = 0, started = 0, cancelled_at = 0, settled_at = 0, idle = 0;
+        bool began = false, cancelled = false, was_settled = false, reset = false;
         float home_x = 0, home_y = 0, home_yaw = 0; // where the Sim starts, to go back to when stuck
         int home_level = 0;
         int animations = 0;
@@ -1586,6 +1591,8 @@ private:
     void look_closely_at(int level, const gfx::Vec3& lot_point);
     bool sweep_picks(const Walker& w) const; // the family's, of the age asked for
     void sweep_finish_item();
+    // Whether an overlay that moves the whole Sim keeps it where the pose under it left it.
+    void sweep_check_laid_over(const SimSkeleton& skeleton, const Animation& base, bool mirrored, const std::vector<SimTransform>& pose, const std::string& name);
     void sweep_note(const std::string& kind, const std::string& detail);
     void sweep_heard(std::string_view message);
     void sweep_begin_checks();
