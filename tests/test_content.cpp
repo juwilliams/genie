@@ -794,3 +794,18 @@ TEST_CASE("an object's menu is the table its definition names, its own or its ki
     CHECK(interactions.row(own, shared, 0, 0x80)->name == "Hug");
     CHECK(interactions.row(own, shared, 0)->name == "Walk To All"); // none named: the first
 }
+
+TEST_CASE("the parts of multi-tile objects are put together by where they stand")
+{
+    constexpr uint64_t kPiano = 7, kStall = 8;
+    const auto wholes = whole_objects({
+        // The one piano: ids far apart, two parts without a place.
+        {184, kPiano, 1, 0x0001}, {185, kPiano, 2, 0x0101}, {201, kPiano, 3, 0x0000, true, 5.5f, 5.5f}, {206, kPiano, 4, 0x0100, true, 6.5f, 5.5f},
+        // Two stalls side by side, their ids mixed up.
+        {50, kStall, 5, 0, true, 10.5f, 3.5f}, {90, kStall, 6, 1, true, 10.5f, 4.5f},
+        {52, kStall, 5, 0, true, 14.5f, 3.5f}, {51, kStall, 6, 1, true, 14.5f, 4.5f},
+    });
+    for (const int16_t id : {184, 185, 201, 206}) CHECK(wholes.at(id) == 184);
+    CHECK(wholes.at(50) == 50 && wholes.at(90) == 50);
+    CHECK(wholes.at(51) == 51 && wholes.at(52) == 51);
+}

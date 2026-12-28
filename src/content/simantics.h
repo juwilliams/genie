@@ -358,6 +358,11 @@ public:
         int level = 0;
     };
     std::function<std::optional<Place>(int16_t id)> where;
+
+    // Which whole multi-tile object a part belongs to (any number that is the
+    // same for all its parts), if known. Else parts are told by their ids
+    // being close and their standing together.
+    std::function<std::optional<int16_t>(int16_t id)> whole_of;
     // The room an object or Sim is in (its object data 29, "room"), read
     // where it is now: the scripts compare rooms ("Route - Drop Location -
     // Same Room" looks for a spot in the Sim's room to drop a book on).

@@ -60,6 +60,7 @@ constexpr double kSettle = 2.0;    // seconds after the lot opens before the fir
 constexpr double kNeverStarted = 15.0; // nothing happening this long: it didn't start
 constexpr double kIdleDone = 1.5;   // idle this long after doing something: done
 constexpr double kCancelAfter = 150.0; // still going: cancel it
+constexpr double kSettledFor = 20.0;   // sat down and left at that this long: get up
 constexpr double kCancelCatalogAfter = 40.0; // over the catalog, sooner: there is so much of it
 constexpr double kResetAfter = 60.0;   // after the cancel: take it off the Sim
 
@@ -250,7 +251,7 @@ void NeighborhoodView::sweep_finish_item()
         outcome = "never started";
     } else if (s.reset) {
         outcome = "stuck (taken off the Sim)";
-    } else if (s.cancelled) {
+    } else if (s.cancelled && !s.was_settled) {
         outcome = "ran too long (cancelled)";
     } else if (s.activities.empty()) {
         outcome = item.immediate ? "done at once" : "no script ran";
@@ -410,7 +411,7 @@ void NeighborhoodView::sweep_update(double dt)
             return;
         }
         const SweepItem& item = s.items[s.next];
-        s.began = s.cancelled = s.reset = false;
+        s.began = s.cancelled = s.reset = s.was_settled = false;
         s.idle = 0;
         s.animations = 0;
         s.activities.clear();
@@ -493,8 +494,13 @@ void NeighborhoodView::sweep_update(double dt)
         }
         const double running = s.clock - s.started;
         bool done = (s.began && s.idle >= kIdleDone) || (!s.began && running >= kNeverStarted);
-        if (!done && busy && !s.cancelled && running >= (s.over_catalog ? kCancelCatalogAfter : kCancelAfter)) {
+        // Sat or lying there with its script over: long enough to see its idles.
+        const bool settled = w.activity && w.activity->holding && w.activity->thread && w.activity->thread->done && !w.queued && w.later.empty();
+        if (!settled) s.settled_at = s.clock;
+        if (!done && busy && !s.cancelled &&
+            (s.clock - s.settled_at >= kSettledFor || running >= (s.over_catalog ? kCancelCatalogAfter : kCancelAfter))) {
             s.cancelled = true;
+            s.was_settled = settled;
             s.cancelled_at = s.clock;
             select_sim(s.sim);
             w.later.clear();

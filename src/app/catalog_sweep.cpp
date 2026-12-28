@@ -61,6 +61,25 @@ void NeighborhoodView::sweep_note(const std::string& kind, const std::string& de
     if (all.size() < 8) all.insert(detail);
 }
 
+void NeighborhoodView::sweep_check_laid_over(const SimSkeleton& skeleton, const Animation& base, bool mirrored,
+    const std::vector<SimTransform>& pose, const std::string& name)
+{
+    const int left = skeleton.find("l_thigh"), right = skeleton.find("r_thigh");
+    if (left < 0 || right < 0 || pose.size() < skeleton.bones.size()) return;
+    std::vector<SimTransform> under = pose_skeleton(skeleton, base, static_cast<float>(base.duration_ticks), Animation::Skeletons::Sim);
+    if (mirrored) mirror_pose(skeleton, under);
+    // Where the hips are, and which way they face.
+    const auto hips = [&](const std::vector<SimTransform>& p) {
+        const auto &l = p[static_cast<size_t>(left)], &r = p[static_cast<size_t>(right)];
+        return std::array<float, 4>{(l.m[0][3] + r.m[0][3]) / 2, (l.m[1][3] + r.m[1][3]) / 2, (l.m[2][3] + r.m[2][3]) / 2,
+            std::atan2(l.m[1][3] - r.m[1][3], l.m[0][3] - r.m[0][3])};
+    };
+    const auto was = hips(under), is = hips(pose);
+    const float turned = std::fabs(std::remainder(is[3] - was[3], 2 * kPi)) * 180 / kPi;
+    const float moved = std::hypot(is[0] - was[0], is[1] - was[1], is[2] - was[2]);
+    if (turned > 50 || moved > 0.3f) sweep_note("laid over the pose somewhere else", std::format("{}: turned {:.0f}, moved {:.2f}", name, turned, moved));
+}
+
 void NeighborhoodView::sweep_heard(std::string_view message)
 {
     if (!m_sweep || m_sweep->phase != Sweep::Phase::Running || !says_missing(message)) return;

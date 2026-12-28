@@ -42,6 +42,24 @@ std::unordered_map<uint16_t, ObjectState> load_object_states(const DbpfPackage& 
 // (objects saved without a state of their own, such as chimney pieces, too).
 std::unordered_map<uint16_t, uint32_t> object_guids(const DbpfPackage& lot);
 
+// A placed part of a multi-tile object: which kind (its definitions' group and
+// master id), which part of it, where that part is in the whole (its
+// definition's section: x in the high byte, y in the low), and where it stands
+// on the lot, if the lot says.
+struct PlacedPart {
+    int16_t id = 0;
+    uint64_t kind = 0;
+    uint32_t guid = 0;
+    uint16_t section = 0;
+    bool placed = false;
+    float x = 0, y = 0;
+};
+// The parts put together into whole objects: each part's id with the lowest of
+// its whole's. Parts belong together when they stand as far apart as their
+// sections do and no two are the same part; of those that could, the ones
+// with the closest ids.
+std::unordered_map<int16_t, int16_t> whole_objects(const std::vector<PlacedPart>& parts);
+
 // Sims' person data (age, gender, skills, personality, job, ...) from the
 // neighbourhood's Sim descriptions, by the Sim's GUID.
 std::unordered_map<uint32_t, std::vector<int16_t>> load_person_data(const DbpfPackage& neighborhood);

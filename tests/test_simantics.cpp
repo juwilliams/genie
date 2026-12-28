@@ -1074,6 +1074,37 @@ TEST_CASE("a tile of a multi-tile object is of the whole object's kind too")
     CHECK(!vm.start(0x1000, me, tile, 2).result); // part of another kind
 }
 
+TEST_CASE("the next part of an object is found however far apart the parts' numbers are")
+{
+    std::string error;
+    auto pkg = DbpfPackage::from_memory(
+        package_of({{ResourceKey{type_ids::Behavior, kGroup, 0x1000, 0},
+            script("Next part", 0x8007, 0, 0, {{0x001F, 1, F, {0, 0, 0, 0, 3 /* next part of the stack object */, 0, 0, 0}},
+                                          {0x0002, T, F, expression(0, 0, kAssign, 0, 10 /* the stack object's id */)}})}}),
+        error);
+    CHECK(pkg.has_value());
+    ResourceIndex index;
+    index.add_package(std::move(*pkg));
+    BehaviorLibrary library(index);
+    std::map<int16_t, VmObject> objects;
+    for (const int16_t id : {1, 184, 185, 190, 206}) {
+        objects[id].id = id;
+        objects[id].private_group = kGroup;
+        objects[id].definition[10] = id == 1 ? 0 : 7;
+    }
+    objects[1].attributes = {0};
+    SimAntics vm(library, [&](int16_t id) -> VmObject* { return objects.contains(id) ? &objects[id] : nullptr; });
+    vm.object_ids = {1, 184, 185, 190, 206};
+    const auto next = [&](int16_t id) { return vm.start(0x1000, objects[1], objects[id], id).result ? objects[1].attributes[0] : int16_t{0}; };
+    CHECK(next(185) == 190);
+    CHECK(next(190) == 206);
+    CHECK(next(206) == 190); // too far from the first to be sure
+    // Told which belong together: 190 is another's.
+    vm.whole_of = [](int16_t id) -> std::optional<int16_t> { return id == 190 ? 190 : 184; };
+    CHECK(next(185) == 206);
+    CHECK(next(206) == 184);
+}
+
 TEST_CASE("an animation list's entry can carry notes and name several")
 {
     CHECK(animation_entry("a-react-laughStrong-start-standing(reaction)") == "a-react-laughStrong-start-standing");
