@@ -163,6 +163,11 @@ inline RootPlacement mirrored(RootPlacement r)
 // it was. `layered` is `top` over the pose (Animation::over).
 void stand_root_up(const SimSkeleton& skeleton, const Animation& top, Animation& layered);
 
+// Whether such an animation is made for a seated Sim, to be left on its
+// tipped-back root: on an upright one it bends the Sim well forward. Talk at a
+// table, clapping in a chair and reading a magazine all do.
+bool keyed_for_a_seat(const SimSkeleton& skeleton, const Animation& top);
+
 std::vector<SimTransform> object_joint_deltas(const SimSkeleton& skeleton, const Animation& animation, float tick, bool mirrored = false);
 
 // Moves an object mesh's parts: each vertex of `rest` (as the model library

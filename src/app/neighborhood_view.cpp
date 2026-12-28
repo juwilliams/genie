@@ -676,6 +676,7 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
         o.attributes = state.attributes;
         o.semi_attributes = state.semi_attributes;
         o.data = state.data;
+        if (o.person) number_person(o);
         m_vm.object_ids.push_back(o.id);
         m_vm_objects.emplace(o.id, std::move(o));
     }
@@ -714,6 +715,7 @@ void NeighborhoodView::load_vm_objects(const LotRecord& lot)
             o.data.assign(s.data.size(), 0);
             break;
         }
+        number_person(o);
         m_vm.object_ids.push_back(o.id);
         m_vm_objects.emplace(o.id, std::move(o));
         ++sims;
@@ -1279,10 +1281,17 @@ Animation with_basket_on_counter(const Animation& animation)
 
 // An animation made for a seated Sim: a dining chair's "DN", a lounge
 // chair's "LN", "sit".
-bool made_seated(const std::string& name)
+bool made_seated(const std::string& name, const SimSkeleton& skeleton, const Animation& animation)
 {
-    return name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos ||
-           name.ends_with("-table"); // eating at one, seated: stood up, a Sim's face hung over the bowl
+    if (name.find("-dn") != std::string::npos || name.find("-ln") != std::string::npos || name.find("sit") != std::string::npos ||
+        name.ends_with("-table")) { // eating at one, seated: stood up, a Sim's face hung over the bowl
+        return true;
+    }
+    // Most don't say so ("talkMe-seatedDining", "magazine-read"): a child
+    // talking at the table tipped forward over its plate.
+    static std::unordered_map<std::string, bool> known;
+    const auto it = known.find(name);
+    return it != known.end() ? it->second : known[name] = keyed_for_a_seat(skeleton, animation);
 }
 
 // An overlay at one moment, mirrored the other way than what it's laid over.
@@ -1349,6 +1358,7 @@ void NeighborhoodView::animate_sims(double dt)
         const bool base_mirrored = doing && doing->mirrored;
         std::optional<Animation> laid;     // `base` with the overlays on
         std::vector<OverlayPose> other_way; // those mirrored where it isn't (or the reverse): posed apart
+        float seat_turn = 0; // of a whole-body overlay in a seat, from the pose under it
         if (carrier) {
             const bool holding = std::any_of(m_script_held.begin(), m_script_held.end(),
                 [&](const auto& held) { return held.second == static_cast<int16_t>(carrier->object_id); });
@@ -1371,6 +1381,17 @@ void NeighborhoodView::animate_sims(double dt)
                 // stands there.)
                 const bool only_this = !doing && !walker && carrier->activity;
                 if (o.whole_body && !over && !only_this) continue;
+                if (o.whole_body && over && carrier->seated_in) {
+                    // Played from the seat by its own heading offset, not by
+                    // that of the animation that got the Sim there: a child
+                    // sat in a dining chair by its corner (45) swings its
+                    // legs, looks around and just sits by 180, and turned
+                    // right round through the chair's back.
+                    const gfx::Mat4 from = m_lot_world.inverse() * m_instances[i].world;
+                    const float seat = carrier->yaw - carrier->pending_turn;
+                    const float offset = o.mirrored ? -o.animation->heading_offset : o.animation->heading_offset;
+                    seat_turn = std::remainder(seat + offset - std::atan2(from.m[1], from.m[0]), 6.28318531f);
+                }
                 const double long_ = std::max(o.animation->seconds(), 1e-3f);
                 const double at = o.loop || o.whole_body ? std::fmod(m_animation_time - o.since, long_) : std::min(m_animation_time - o.since, long_);
                 const float at_tick = static_cast<float>(at / Animation::kSecondsPerTick);
@@ -1382,7 +1403,7 @@ void NeighborhoodView::animate_sims(double dt)
                     continue;
                 }
                 Animation next = shown->with(held, replace);
-                if (over && !o.whole_body && !made_seated(o.name)) stand_root_up(sim.rig.skeleton, *o.animation, next);
+                if (over && !o.whole_body && !made_seated(o.name, sim.rig.skeleton, *o.animation)) stand_root_up(sim.rig.skeleton, *o.animation, next);
                 laid = std::move(next);
                 shown = &*laid;
             }
@@ -1449,6 +1470,11 @@ void NeighborhoodView::animate_sims(double dt)
                 const std::vector<SimTransform>& from = from_over[b] ? over : under;
                 pose[b] = pose[static_cast<size_t>(parent)] * (from[static_cast<size_t>(parent)].inverse() * from[b]);
             }
+        }
+        if (std::fabs(seat_turn) > 1e-3f) {
+            static constexpr float kUp[3] = {0, 0, 1}, kSeat[3] = {0, 0, 0};
+            const SimTransform turn = SimTransform::rotation(kUp, seat_turn, kSeat);
+            for (SimTransform& bone : pose) bone = turn * bone;
         }
         const auto by_bone = joint_transforms(sim.rig.skeleton, pose);
         sim.last_pose = pose;
@@ -3564,6 +3590,7 @@ void NeighborhoodView::set_up_walkers(const LotRecord& lot)
                 o.data.assign(s.data.size(), 0);
                 break;
             }
+            number_person(o);
             o.motives = w.motives;
             o.motives_known = w.motives_known;
             w.object_id = static_cast<uint16_t>(id);
@@ -4481,6 +4508,25 @@ bool NeighborhoodView::interrupt_activity(Walker& w, Walker::Queued next)
     return true;
 }
 
+std::optional<SimAntics::PlanStep> NeighborhoodView::sat_down(const Walker& w)
+{
+    if (!w.activity || w.activity->plan.steps.empty()) return std::nullopt;
+    if (lowercase(w.activity->plan.steps.back().sim_animation).find("getout") != std::string::npos) return std::nullopt;
+    const auto seat = m_vm_objects.find(w.seated_in);
+    if (seat == m_vm_objects.end()) return std::nullopt;
+    for (const uint32_t group : {seat->second.private_group, seat->second.semi_group}) {
+        if (!group) continue;
+        for (const std::string& name : text_list(group, 0x81)) {
+            if (!lowercase(name).ends_with("-getin-n")) continue; // from the front
+            SimAntics::PlanStep in;
+            in.sim_animation = name;
+            in.object = w.seated_in;
+            return in;
+        }
+    }
+    return std::nullopt;
+}
+
 bool NeighborhoodView::get_up(Walker& w)
 {
     Activity& a = *w.activity;
@@ -5108,6 +5154,21 @@ bool NeighborhoodView::adopt_lot_object(int16_t id)
     return true;
 }
 
+void NeighborhoodView::number_person(VmObject& o)
+{
+    // Two hands and three places more, as the game saves a Sim it was running.
+    // Most are saved with none, and those made here had none: a script looking
+    // through a Sim's hands went round none of them. Mortimer Goth, clearing
+    // the table, wasn't holding the plate he'd just picked up, so he put it
+    // down on the nearest counter and left it at that.
+    constexpr size_t kObjectId = 11, kLeadTile = 19, kSlotCount = 0x43;
+    constexpr int16_t kSlots = 5;
+    if (o.data.size() <= kSlotCount) o.data.resize(0x72, 0);
+    o.data[kObjectId] = o.id;
+    o.data[kLeadTile] = o.id;
+    o.data[kSlotCount] = std::max(o.data[kSlotCount], kSlots);
+}
+
 VmObject NeighborhoodView::new_vm_object(const ObjectDefinition& def, uint32_t guid, int16_t id)
 {
     VmObject o;
@@ -5726,6 +5787,10 @@ void NeighborhoodView::follow_script(Walker& w)
             // to do something else.
             // (Seated by a get-in earlier on counts too: eating at a table
             // ends with the Sim still in its chair.)
+            // (So does playing on a sofa, whose last bounce sits the Sim down
+            // and snaps it into the seat with no get-in: the Sim stood up
+            // inside the sofa.)
+            if (!a.seated && w.seated_in) a.seated = sat_down(w);
             const bool seated = a.placed && !a.plan.steps.empty() &&
                 (a.seated || lowercase(a.plan.steps.back().sim_animation).find("getin") != std::string::npos);
             if (seated && a.animation) {
@@ -6362,7 +6427,9 @@ void NeighborhoodView::start_sim_animation(Walker& w, std::shared_ptr<const Anim
         // One made for a seated Sim (a dining chair's "DN", a lounge
         // chair's "LN", "sit") keys its spine from the seated root, as the
         // game plays it: left on it (stood up, it hunched over).
-        if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end() && !made_seated(name)) stand_root_up(sim->second.rig.skeleton, *next, layered);
+        if (auto sim = m_animated_sims.find(w.model); sim != m_animated_sims.end() && !made_seated(name, sim->second.rig.skeleton, *next)) {
+            stand_root_up(sim->second.rig.skeleton, *next, layered);
+        }
         a.animation = std::make_shared<const Animation>(std::move(layered));
         a.animation_name = name;
         // It plays left for right as its own script says, whatever the pose

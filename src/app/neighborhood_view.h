@@ -934,6 +934,9 @@ private:
     };
     std::unordered_map<int32_t, std::vector<Bought>> m_lot_bought;        // by lot id
     // An object as the game makes one: its numbers before its Init runs.
+    // What the game keeps about any Sim's object, however it came to be on the
+    // lot: its own number (object data 11 and 19) and how many things it can hold (67).
+    static void number_person(VmObject& o);
     VmObject new_vm_object(const ObjectDefinition& def, uint32_t guid, int16_t id);
     bool is_bought(int16_t object_id, int32_t lot) const;
     std::unordered_map<int32_t, std::unordered_set<uint16_t>> m_lot_sold; // object ids, by lot id
@@ -1183,6 +1186,9 @@ private:
     std::vector<HudInfo::Action> action_queue(const Walker& w) const;
     // A Sim left seated (or lying down) by its script gets up: the get-in's
     // way back. False when there's no such animation.
+    // How a Sim its script snapped into a seat without a get-in would have
+    // got into it from the front, for getting up again the same way.
+    std::optional<SimAntics::PlanStep> sat_down(const Walker& w);
     bool get_up(Walker& w);
     void walk_to(Walker& w, int level, float x, float y);
     // Whether a Sim is in a pool's water; how it gets along there (its
