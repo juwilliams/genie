@@ -1454,6 +1454,24 @@ void hold_turn(Animation& a, AnimationChannel* keyed, const SimSkeleton::Bone& b
 }
 } // namespace
 
+bool keyed_for_a_seat(const SimSkeleton& skeleton, const Animation& top)
+{
+    const int head = skeleton.find("head"), spine = skeleton.find("spine0");
+    if (head < 0 || spine < 0) return false;
+    // (Those made for standing stay within 15 degrees, near enough; those
+    // for a seat, tipped back 23 degrees, make that up and more.)
+    constexpr int kLooks = 4;
+    constexpr float kBent = 16 * 0.0174533f;
+    float lean = 0;
+    for (int k = 0; k < kLooks; ++k) {
+        const float tick = static_cast<float>(top.duration_ticks * k) / kLooks;
+        const auto pose = pose_skeleton(skeleton, top, tick, Animation::Skeletons::Sim);
+        const auto &h = pose[static_cast<size_t>(head)], &s = pose[static_cast<size_t>(spine)];
+        lean += std::atan2(std::hypot(h.m[0][3] - s.m[0][3], h.m[1][3] - s.m[1][3]), h.m[2][3] - s.m[2][3]) / kLooks;
+    }
+    return lean >= kBent;
+}
+
 void stand_root_up(const SimSkeleton& skeleton, const Animation& top, Animation& layered)
 {
     const int rr = skeleton.find("root_rot");

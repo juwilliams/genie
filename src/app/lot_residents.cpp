@@ -224,8 +224,7 @@ std::optional<int16_t> NeighborhoodView::add_neighbor_sim(int16_t neighbor)
     constexpr size_t kAttributes = 64;
     o.attributes.assign(std::max(like->attributes.size(), kAttributes), 0);
     o.data.assign(like->data.size(), 0);
-    constexpr size_t kObjectId = 11;
-    if (o.data.size() > kObjectId) o.data[kObjectId] = o.id;
+    number_person(o);
     if (auto people = m_person_data.find(m_hood_folder); people != m_person_data.end()) {
         if (auto p = people->second.find(guid); p != people->second.end()) o.person_data = p->second;
     }

@@ -830,6 +830,34 @@ TEST_CASE("lot imposter materials draw as the game's imposters.matShad says")
     CHECK(plain.filter == Filter::Mipmapped && !plain.clamp_uv && !plain.blend_with_opaque);
 }
 
+TEST_CASE("an animation that bends the spine by itself is made for a seat")
+{
+    SimSkeleton sk;
+    for (const char* name : {"root_rot", "spine0", "head"}) {
+        SimSkeleton::Bone b;
+        b.name = name;
+        b.parent = static_cast<int>(sk.bones.size()) - 1;
+        if (b.parent > 0) b.local.t[2] = 1; // the head, above the spine
+        sk.bones.push_back(b);
+    }
+    const auto bent = [&](float degrees) {
+        Animation a;
+        a.duration_ticks = 100;
+        a.targets = {"*"};
+        AnimationChannel spine;
+        spine.name = "spine0";
+        spine.target = 0;
+        spine.attribute = AnimationChannel::Rotation;
+        spine.kind = AnimationChannel::EulerDegrees;
+        spine.components = {{{0, degrees}}, {{0, 0}}, {{0, 0}}};
+        a.channels.push_back(spine);
+        return keyed_for_a_seat(sk, a);
+    };
+    CHECK(!bent(0));
+    CHECK(!bent(10)); // as far as one made for standing goes
+    CHECK(bent(25));
+}
+
 TEST_CASE("a mirrored pose swaps left and right bones, reflected across X")
 {
     CHECK(mirrored_bone("l_hand") == "r_hand");
